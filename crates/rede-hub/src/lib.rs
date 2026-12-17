@@ -790,6 +790,12 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
         .with_state(state)
 }
 
+/// Tailscale reparte direcciones del rango 100.64.0.0/10 (el de CGNAT).
+fn is_tailscale(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..128).contains(&b)
+}
+
 /// Nombres con los que se puede llegar al hub, además de por IP: este equipo y los que dé el dueño.
 fn host_names(extra: Vec<String>) -> Vec<String> {
     let mut names = extra;
@@ -809,7 +815,12 @@ pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()
     println!("hub escuchando (Ctrl-C para parar). Ábrelo en el navegador con:");
     if bind.is_unspecified() {
         for ip in config::local_ipv4s() {
-            println!("  https://{ip}:{port}");
+            let note = if is_tailscale(ip) {
+                "  (Tailscale: para entrar desde fuera de casa)"
+            } else {
+                ""
+            };
+            println!("  https://{ip}:{port}{note}");
         }
         if let Some(n) = names.iter().find(|n| n.ends_with(".local")) {
             println!("  https://{n}:{port}");
@@ -1718,5 +1729,14 @@ mod tests {
                     .starts_with("http/1.1 200")
             );
         });
+    }
+
+    #[test]
+    fn reconoce_las_ips_de_tailscale() {
+        assert!(is_tailscale("100.101.102.103".parse().unwrap()));
+        assert!(is_tailscale("100.64.0.1".parse().unwrap()));
+        for no in ["100.63.0.1", "100.128.0.1", "192.168.1.5", "10.0.0.1"] {
+            assert!(!is_tailscale(no.parse().unwrap()), "{no}");
+        }
     }
 }

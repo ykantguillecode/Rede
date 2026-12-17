@@ -71,8 +71,8 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: HTML/JS mínimo, MIME. Prueba: abrirla en el móvil y ver un vídeo.
 - [x] **6. HTTPS propio** (`rustls` + `ring`, certificado autofirmado del hub; el agente fija la huella de su clave).
       Aprendes: TLS, certificados, fijar huellas (pinning). Prueba: `curl -k https://IP:7070/`.
-- [ ] **6b. Tailscale** (opcional, para entrar desde fuera de casa): guía y prueba con datos móviles.
-      Rede no depende de él: solo hay que dar de alta su nombre con `rede hub --name`. El hub podría imprimir la IP `100.x` de Tailscale al arrancar.
+- [x] **6b. Tailscale** (opcional, para entrar desde fuera de casa): guía y prueba con datos móviles.
+      Rede no depende de él: solo hay que dar de alta su nombre con `rede hub --name`. El hub marca la IP `100.x` de Tailscale al arrancar. Guía: `docs/TAILSCALE.md` (probar con datos móviles queda por hacer).
 - [ ] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer.
 - [ ] **8. Arranque automático**: systemd y launchd. Prueba: reiniciar el equipo.
 - [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
