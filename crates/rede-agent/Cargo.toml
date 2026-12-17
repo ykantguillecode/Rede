@@ -19,6 +19,7 @@ tokio = { version = "1.54.2", features = ["rt", "time", "signal", "macros", "syn
 walkdir = "2.5.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

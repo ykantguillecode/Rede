@@ -73,7 +73,10 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: TLS, certificados, fijar huellas (pinning). Prueba: `curl -k https://IP:7070/`.
 - [x] **6b. Tailscale** (opcional, para entrar desde fuera de casa): guía y prueba con datos móviles.
       Rede no depende de él: solo hay que dar de alta su nombre con `rede hub --name`. El hub marca la IP `100.x` de Tailscale al arrancar. Guía: `docs/TAILSCALE.md` (probar con datos móviles queda por hacer).
-- [ ] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer.
+- [x] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer (~0,5 s).
+      El agente vigila con inotify/FSEvents, espera 0,4 s a que se calme y reescanea. Se mantiene el reescaneo cada 10 s
+      como red de seguridad (cambios de config, avisos perdidos). Sin probar en macOS (FSEvents) ni con más de ~8000 carpetas
+      en Linux (límite `fs.inotify.max_user_watches`: avisa y sigue con el reescaneo de 10 s).
 - [ ] **8. Arranque automático**: systemd y launchd. Prueba: reiniciar el equipo.
 - [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
       equipos con Rede sin emparejar. Encontrar no es confiar: unirse sigue pidiendo un código. Por Tailscale

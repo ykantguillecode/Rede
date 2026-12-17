@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -29,6 +29,8 @@ use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 const EVERY: Duration = Duration::from_secs(10);
 const DEAD_AFTER: Duration = Duration::from_secs(35);
+/// Silencio que se espera tras un aviso de cambio antes de reescanear.
+const SETTLE: Duration = Duration::from_millis(400);
 /// Subidas a la vez. El hub ya limita el total; esto protege a este equipo.
 const MAX_UPLOADS: usize = 4;
 
@@ -183,14 +185,65 @@ fn snapshot(home: &Path, user_home: &Path) -> io::Result<Snapshot> {
     )))
 }
 
-/// Relee la config y las carpetas cada 10 s, en su propia tarea: un disco lento no para el socket.
-// shortcut: reescanea el árbol entero cada vez, la fase 7 (notify) lo cambia por eventos.
+/// Vigila las carpetas compartidas con los avisos del sistema (inotify en Linux, FSEvents en macOS).
+/// Si falla (por ejemplo, demasiados archivos vigilados en Linux), el reescaneo periódico sigue valiendo.
+struct Watch {
+    roots: Vec<PathBuf>,
+    _watcher: Option<notify::RecommendedWatcher>,
+}
+
+impl Watch {
+    fn new(roots: Vec<PathBuf>, wake: Arc<Notify>) -> Self {
+        use notify::{RecursiveMode, Watcher};
+        let handler = move |_event: notify::Result<notify::Event>| wake.notify_one();
+        let watcher = notify::recommended_watcher(handler).ok().map(|mut w| {
+            for root in &roots {
+                if let Err(e) = w.watch(root, RecursiveMode::Recursive) {
+                    eprintln!(
+                        "aviso: no puedo vigilar {}: {e} (se mirará cada {EVERY:?})",
+                        root.display()
+                    );
+                }
+            }
+            w
+        });
+        Watch {
+            roots,
+            _watcher: watcher,
+        }
+    }
+}
+
+/// Reescanea cuando el sistema avisa de un cambio (esperando a que se calme) y, de todos modos,
+/// cada 10 s: así también se enteran los cambios de config y los avisos que se pierdan.
 async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>) {
+    let wake = Arc::new(Notify::new());
+    let mut watch = Watch::new(Vec::new(), wake.clone());
+    // La primera vuelta no espera: así se empieza a vigilar en el acto.
+    let mut pause = Duration::ZERO;
     loop {
-        tokio::time::sleep(EVERY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = wake.notified() => {
+                // Una copia grande manda miles de avisos: se espera a que pare para escanear una vez.
+                while timeout(SETTLE, wake.notified()).await.is_ok() {}
+            }
+        }
+        pause = EVERY;
         let (h, u) = (home.clone(), user_home.clone());
-        match tokio::task::spawn_blocking(move || snapshot(&h, &u)).await {
-            Ok(Ok(new)) => {
+        match tokio::task::spawn_blocking(move || {
+            let cfg = Config::load(&h, &u)?;
+            Ok::<_, io::Error>((
+                Snapshot::new(scan::scan(&cfg.shares)),
+                cfg.shares.into_values().collect::<Vec<_>>(),
+            ))
+        })
+        .await
+        {
+            Ok(Ok((new, roots))) => {
+                if roots != watch.roots {
+                    watch = Watch::new(roots, wake.clone());
+                }
                 tx.send_if_modified(|old| {
                     let changed = old.hash != new.hash;
                     if changed {

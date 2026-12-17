@@ -379,3 +379,33 @@ async fn el_hub_se_apaga_con_una_descarga_a_medias() {
         .unwrap();
     drop(s);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn un_archivo_nuevo_aparece_en_segundos() {
+    let w = world().await;
+    let world = &w;
+    let listed = |name: &'static str| async move {
+        let (_, _, body) = world.http("GET", "/api/files/pc", "").await;
+        String::from_utf8_lossy(&body).contains(name)
+    };
+    let start = std::time::Instant::now();
+    fs::write(w.docs.join("recien_llegado.txt"), "hola").unwrap();
+    // El reescaneo periódico tarda hasta 10 s: si sale antes, es por el aviso del sistema.
+    timeout(Duration::from_secs(6), async {
+        while !listed("recien_llegado.txt").await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no apareció en 6 s");
+    assert!(start.elapsed() < Duration::from_secs(6));
+    fs::remove_file(w.docs.join("recien_llegado.txt")).unwrap();
+    timeout(Duration::from_secs(6), async {
+        while listed("recien_llegado.txt").await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no desapareció en 6 s");
+}
