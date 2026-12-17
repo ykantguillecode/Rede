@@ -81,6 +81,12 @@ fn normalize(code: &str) -> String {
 }
 
 pub fn set_password(home: &Path, password: &str) -> io::Result<()> {
+    if password.chars().count() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usa al menos 8 caracteres",
+        ));
+    }
     let salt = SaltString::encode_b64(&random_bytes::<16>()?)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let phc = Argon2::default()
@@ -123,6 +129,10 @@ pub fn issue_code(home: &Path) -> io::Result<String> {
         Ok(())
     })?;
     Ok(format!("{}-{}", &chars[..4], &chars[4..]))
+}
+
+pub fn has_password(home: &Path) -> bool {
+    read(home).is_ok_and(|a| a.password.is_some())
 }
 
 /// (nombre, desde cuándo) de cada equipo emparejado.
@@ -270,7 +280,10 @@ mod tests {
             forget(t.path(), "mac").unwrap_err().kind(),
             ErrorKind::NotFound
         );
+        assert!(!has_password(t.path()));
+        assert!(set_password(t.path(), "corta").is_err());
         set_password(t.path(), "correcta-123").unwrap();
+        assert!(has_password(t.path()));
         let phc = read(t.path()).unwrap().password.unwrap();
         assert!(verify(&phc, "correcta-123") && !verify(&phc, "otra") && !verify("basura", "x"));
     }

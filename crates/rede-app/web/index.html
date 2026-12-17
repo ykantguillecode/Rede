@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rede</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <p id="aviso" role="status"></p>
+
+  <section>
+    <h2>Mis carpetas compartidas</h2>
+    <ul id="carpetas"></ul>
+    <button id="anadir">Añadir carpeta…</button>
+  </section>
+
+  <section>
+    <h2>Compartir desde este equipo (agente)</h2>
+    <p id="agente-estado"></p>
+    <button id="agente-boton" disabled>Encender</button>
+    <details id="emparejar-caja">
+      <summary>Emparejar con un hub</summary>
+      <p>En el hub, pulsa «Invitar un equipo» (o ejecuta <code>rede invite</code>) y copia aquí lo que salga.</p>
+      <form id="emparejar">
+        <label>Código <input name="codigo" required autocomplete="off"></label>
+        <label>Huella del hub <input name="huella" required autocomplete="off" spellcheck="false"></label>
+        <label>Dirección (vacía: se busca sola, y la huella debe ir entera)
+          <input name="direccion" placeholder="192.168.1.50:7070"></label>
+        <label>Nombre de este equipo (opcional) <input name="nombre"></label>
+        <button type="submit">Emparejar</button>
+      </form>
+      <button id="buscar">Ver hubs en la red</button>
+      <ul id="hubs"></ul>
+    </details>
+  </section>
+
+  <section id="hub-caja">
+    <h2>Este equipo como hub</h2>
+    <p id="hub-estado"></p>
+    <form id="contrasena">
+      <label>Contraseña de la web (8 caracteres o más)
+        <input name="texto" type="password" required minlength="8" autocomplete="new-password"></label>
+      <button type="submit">Guardar contraseña</button>
+    </form>
+    <label class="linea"><input type="checkbox" id="red"> Visible para la red de casa (pide contraseña)</label>
+    <button id="hub-boton" disabled>Encender</button>
+    <div id="hub-panel" hidden>
+      <ul id="direcciones"></ul>
+      <button id="invitar">Invitar un equipo</button>
+      <dl id="invitacion" hidden>
+        <dt>Código (10 minutos, un solo uso)</dt><dd id="codigo"></dd>
+        <dt>Huella del hub</dt><dd id="huella"></dd>
+      </dl>
+      <button id="aqui">Compartir también desde este equipo</button>
+      <h3>Equipos emparejados</h3>
+      <ul id="equipos"></ul>
+    </div>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

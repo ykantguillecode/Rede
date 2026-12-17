@@ -34,7 +34,7 @@ async fn hub() -> (tempfile::TempDir, PathBuf, u16) {
 #[tokio::test]
 async fn otro_hub_con_otra_clave_se_rechaza() {
     let (_a, home_a, port_a) = hub().await;
-    let (_b, _home_b, port_b) = hub().await;
+    let (_b, home_b, port_b) = hub().await;
     let pin_a = rede_hub::tls::pin(&home_a).unwrap();
     // Con la huella correcta se conecta...
     rede_agent::tls::connect(&format!("127.0.0.1:{port_a}"), Some(pin_a))
@@ -50,6 +50,9 @@ async fn otro_hub_con_otra_clave_se_rechaza() {
         err.to_string().contains("ha cambiado de identidad"),
         "{err}"
     );
+    // La app enseña este mensaje: si llevara la huella del impostor, alguien la copiaría.
+    let other = rede_core::auth::hex(&rede_hub::tls::pin(&home_b).unwrap());
+    assert!(!err.to_string().contains(&other), "{err}");
 }
 
 #[tokio::test]
@@ -118,4 +121,29 @@ async fn http_en_claro_no_recibe_respuesta() {
         !String::from_utf8_lossy(&out).contains("HTTP/1.1 200"),
         "no debe servir nada en claro"
     );
+}
+
+#[tokio::test]
+async fn sin_direccion_el_codigo_solo_va_al_hub_de_la_huella() {
+    let (_a, home_a, port_a) = hub().await;
+    let (_b, home_b, port_b) = hub().await;
+    let found = |port: u16| rede_core::discover::Found {
+        name: "pi".into(),
+        addr: format!("127.0.0.1:{port}").parse().unwrap(),
+    };
+    let pin_a = rede_core::auth::hex(&rede_hub::tls::pin(&home_a).unwrap());
+    let code_a = rede_hub::auth::issue_code(&home_a).unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    // El hub equivocado va primero: se descarta sin mandarle nada.
+    rede_agent::join_found(
+        agent.path(),
+        &[found(port_b), found(port_a)],
+        Some("pc".into()),
+        &code_a,
+        &pin_a,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rede_hub::auth::paired(&home_a).unwrap().len(), 1);
+    assert!(rede_hub::auth::paired(&home_b).unwrap().is_empty());
 }

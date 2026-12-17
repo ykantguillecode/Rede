@@ -1,0 +1,18 @@
+body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 40rem; padding: 0 1rem 2rem; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+section { border-top: 1px solid #ccc; }
+ul { padding-left: 1.2rem; }
+li, dd { overflow-wrap: anywhere; }
+li button { margin-left: .5rem; }
+label { display: block; margin: .5rem 0; }
+label.linea input { width: auto; margin-right: .4rem; }
+input { box-sizing: border-box; display: block; width: 100%; padding: .3rem; }
+label.linea input { display: inline; }
+button { font: inherit; padding: .3rem .8rem; margin: .25rem 0; }
+dd { font-family: monospace; margin: 0 0 .5rem; user-select: all; -webkit-user-select: all; }
+#aviso { position: -webkit-sticky; position: sticky; top: 0; margin: 0; padding: .5rem; background: #fff3cd; color: #222; }
+#aviso:empty { display: none; }
+@media (prefers-color-scheme: dark) {
+  body { background: #1e1e1e; color: #eee; }
+  section { border-color: #444; }
+}

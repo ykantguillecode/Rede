@@ -1,7 +1,7 @@
 //! Conexión TLS al hub. No se usa ninguna autoridad de certificados: el agente fija la huella de la
 //! clave pública del hub al emparejarse (`rede join`) y desde entonces solo habla con quien la tenga.
 
-use rede_core::auth::{cert_pin, hex};
+use rede_core::auth::cert_pin;
 use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -139,14 +139,10 @@ pub async fn connect(
         Ok(Err(e)) => match (want, seen.get()) {
             (Some(want), Some(got)) if *got != want => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                format!(
-                    "el hub ha cambiado de identidad (huella {} en vez de la guardada {}). \
+                "el hub ha cambiado de identidad (no es el de la huella guardada). \
                      Puede ser que reinstalaras el hub o borraras su ~/.rede, pero también alguien que se hace pasar por él. \
                      Para volver a emparejar: en el hub `rede forget` y `rede invite`, y aquí `rede join <hub> --fingerprint <la huella que \
                      imprime `rede invite` EN EL HUB>`. No aceptes ninguna huella que no hayas leído en el propio hub. No se ha enviado el pase.",
-                    hex(got),
-                    hex(&want)
-                ),
             )),
             _ => Err(io::Error::new(
                 e.kind(),

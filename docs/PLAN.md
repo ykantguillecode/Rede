@@ -92,8 +92,14 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       red aún puede gastar memoria en ese intervalo; `--no-mdns` lo evita); si cambia la IP del hub el agente no la busca solo (usar
       `nombre.local:7070` o reservar la IP en el router). Por Tailscale no hay mDNS. Sin probar: entre dos equipos, las
       dos interfaces de la Raspberry, el aviso del cortafuegos de Windows y Big Sur.
-- [ ] **10. App con Tauri**: elegir desde la GUI si este equipo es hub, agente o ambos, emparejar con un hub
-      encontrado, elegir carpetas, icono en la bandeja. Aprendes: apps de escritorio.
+- [x] **10. App con Tauri** (`crates/rede-app`): carpetas, encender/apagar agente y hub (instalan el arranque
+      automático de la fase 8), emparejar, invitar y olvidar equipos, icono en la bandeja. La ventana es solo un panel:
+      el agente y el hub corren aparte (`rede-app agent|hub`). Probar: `cargo run -p rede-app`.
+      Sin probar: pulsar los botones en pantalla, instalar el servicio desde la app, bandeja, selector de carpetas,
+      Big Sur, Windows y emparejar entre dos equipos. Pendiente: instaladores (necesitan `tauri-cli`), icono de verdad
+      (el actual es provisional), traer la ventana al frente al abrirla otra vez, elegir puerto.
+      Aceptado: la dirección de un hub listado, escrita a mano, admite 16 caracteres de huella (64 bits no se falsifican).
+      El servicio apunta al binario de la app: si se borra `target/` (`cargo clean`), deja de arrancar.
 
 ## Notas para fases futuras (de las revisiones de seguridad)
 

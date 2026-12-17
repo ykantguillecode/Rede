@@ -31,6 +31,7 @@ Workspace de Cargo, edición 2024. Un solo binario, `rede`.
 - `crates/rede-agent`: escaneo y conexión con el hub.
 - `crates/rede-hub`: servidor axum y web.
 - `crates/rede`: CLI.
+- `crates/rede-app`: app de escritorio (Tauri, web sin node). Fuera de `default-members`.
 
 `rede-agent` y `rede-hub` no dependen uno del otro; lo compartido va a `rede-core`.
 Añade cada dependencia en la fase que la use.
@@ -43,6 +44,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 cargo run -p rede -- <subcomando>
+cargo run -p rede-app
+cargo test -p rede-app && cargo clippy -p rede-app --all-targets -- -D warnings
 ```
 
 Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath .githooks` (escaneo de secretos antes de cada commit).

@@ -115,13 +115,7 @@ fn secret(prompt: &str) -> io::Result<String> {
 }
 
 fn password(home: &std::path::Path) -> io::Result<()> {
-    let first = secret("Nueva contraseña para la web: ")?;
-    if first.chars().count() < 8 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "usa al menos 8 caracteres",
-        ));
-    }
+    let first = secret("Nueva contraseña para la web (8 caracteres o más): ")?;
     if first != secret("Repítela: ")? {
         return Err(io::Error::new(ErrorKind::InvalidInput, "no coinciden"));
     }
@@ -155,43 +149,6 @@ fn discover_all(home: &std::path::Path) -> io::Result<()> {
     }
     println!("{NOT_TRUST}");
     Ok(())
-}
-
-/// Sin dirección: se prueban los hubs que aparezcan y solo el de la huella dada recibe el código.
-/// Cualquiera puede anunciarse, así que aquí no vale preguntar al usuario cuál es.
-async fn join_found(home: &std::path::Path, name: Option<String>, pin: &str) -> io::Result<String> {
-    eprintln!("buscando el hub en la red...");
-    let hubs = discover::browse(Kind::Hub, SEARCH)?;
-    if hubs.is_empty() {
-        return Err(io::Error::new(
-            ErrorKind::NotFound,
-            "no aparece ningún hub (¿cortafuegos?). Escribe su dirección: rede join 192.168.1.50:7070",
-        ));
-    }
-    let code = ask("Código que te dio `rede invite`: ")?;
-    let mut last = String::new();
-    for hub in hubs {
-        let addr = hub.addr.to_string();
-        let mut ours = false;
-        let confirm = |seen: &str| {
-            ours = pin.trim().eq_ignore_ascii_case(seen);
-            ours
-        };
-        let attempt = rede_agent::join(home, &addr, name.clone(), &code, confirm);
-        match tokio::time::timeout(std::time::Duration::from_secs(15), attempt).await {
-            Ok(Ok(name)) => return Ok(name),
-            // Era el hub bueno y ha fallado otra cosa (código caducado...): no seguir probando.
-            Ok(Err(e)) if ours => return Err(e),
-            Ok(Err(e)) => last = format!("{addr}: {e}"),
-            Err(_) => last = format!("{addr}: no contesta"),
-        }
-    }
-    Err(io::Error::new(
-        ErrorKind::NotFound,
-        format!(
-            "no encuentro el hub con esa huella; {last}. Escribe su dirección: rede join 192.168.1.50:7070"
-        ),
-    ))
 }
 
 fn run(cmd: Cmd) -> io::Result<()> {
@@ -298,19 +255,28 @@ fn run(cmd: Cmd) -> io::Result<()> {
                         "sin dirección hace falta --fingerprint: usa la línea que muestra `rede invite` en el hub",
                     ));
                 };
+                eprintln!("buscando el hub en la red...");
+                let hubs = discover::browse(Kind::Hub, SEARCH)?;
+                if hubs.is_empty() {
+                    return Err(io::Error::new(
+                        ErrorKind::NotFound,
+                        "no aparece ningún hub (¿cortafuegos?). Escribe su dirección: rede join 192.168.1.50:7070",
+                    ));
+                }
+                let code = ask("Código que te dio `rede invite`: ")?;
                 return run_async(async {
-                    done(join_found(&home, name, &pin).await?);
+                    done(rede_agent::join_found(&home, &hubs, name, &code, &pin).await?);
                     Ok(())
                 });
             };
             let code = ask("Código que te dio `rede invite`: ")?;
             let confirm = |seen: &str| match &fingerprint {
-                Some(f) => f.trim().eq_ignore_ascii_case(seen),
+                Some(f) => rede_agent::pin_matches(f, seen, true),
                 None if io::stdin().is_terminal() => {
                     // Teclear la huella evita aceptarla pulsando "s" sin leerla. No se enseña la que ve
                     // este equipo para que no se copie de ahí, y 16 caracteres no se pueden falsificar.
                     ask("Escribe los 16 últimos caracteres de la huella que muestra `rede invite` en el hub: ")
-                        .is_ok_and(|a| a.len() == 16 && seen.ends_with(&a.to_ascii_lowercase()))
+                        .is_ok_and(|a| rede_agent::pin_matches(&a, seen, false))
                 }
                 None => false,
             };

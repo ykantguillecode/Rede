@@ -1,8 +1,11 @@
 //! Arranque automático: los archivos de cada sistema (systemd, launchd, Programador de tareas)
 //! y lo poco que hace falta en Windows. Solo llevan rutas y opciones fijas, nunca secretos.
 
+use crate::config;
+use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn clean(text: &str) -> io::Result<&str> {
     if text.chars().any(char::is_control) {
@@ -97,6 +100,218 @@ pub fn task_xml(user: &str, exe: &Path, args: &[String]) -> io::Result<String> {
   <Settings>\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>999</Count>\n    </RestartOnFailure>\n  </Settings>\n\
   <Actions Context=\"Author\">\n    <Exec>\n      <Command>{exe}</Command>\n      <Arguments>{args}</Arguments>\n    </Exec>\n  </Actions>\n</Task>\n"
     ))
+}
+
+/// Nombre con el que cada sistema conoce al servicio (`role` es "agent" o "hub").
+fn label(role: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("local.rede.{role}")
+    } else if cfg!(windows) {
+        format!("Rede {role}")
+    } else {
+        format!("rede-{role}.service")
+    }
+}
+
+/// El archivo que describe el servicio, y su registro (vacío en Linux: lo lleva journald).
+fn files(role: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let home = config::user_home()?;
+    Ok(if cfg!(target_os = "macos") {
+        (
+            home.join("Library/LaunchAgents")
+                .join(format!("{}.plist", label(role))),
+            home.join("Library/Logs").join(format!("rede-{role}.log")),
+        )
+    } else if cfg!(windows) {
+        (
+            config::rede_home()?.join(format!("task-{role}.xml")),
+            config::rede_home()?.join(format!("{role}.log")),
+        )
+    } else {
+        let base =
+            std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+        (base.join("systemd/user").join(label(role)), PathBuf::new())
+    })
+}
+
+#[cfg(unix)]
+fn owner(file: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(file)?.uid())
+}
+
+#[cfg(not(unix))]
+fn owner(_: &Path) -> io::Result<u32> {
+    Ok(0)
+}
+
+fn command(program: &str) -> Command {
+    let command = Command::new(program);
+    // Sin esto, la app de Windows abriría una consola un instante cada vez que pregunta el estado.
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    command
+}
+
+fn run(program: &str, args: &[&str]) -> io::Result<()> {
+    let status = command(program)
+        .args(args)
+        .status()
+        .map_err(|e| io::Error::new(e.kind(), format!("no puedo ejecutar {program}: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "`{program} {}` falló ({status})",
+            args.join(" ")
+        )))
+    }
+}
+
+/// Ejecuta sin enseñar nada: solo interesa si ha ido bien.
+fn succeeds(program: &str, args: &[&str]) -> bool {
+    command(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// ¿Arranca solo al iniciar sesión?
+pub fn installed(role: &str) -> bool {
+    if cfg!(windows) {
+        succeeds("schtasks", &["/Query", "/TN", &label(role)])
+    } else {
+        files(role).is_ok_and(|(file, _)| file.exists())
+    }
+}
+
+/// ¿Está en marcha ahora? `None` si no hay forma fiable de saberlo (Windows).
+pub fn running(role: &str) -> Option<bool> {
+    if cfg!(windows) {
+        None
+    } else if cfg!(target_os = "macos") {
+        let (file, _) = files(role).ok()?;
+        let target = owner(&file).map(|uid| format!("gui/{uid}/{}", label(role)));
+        Some(target.is_ok_and(|t| succeeds("launchctl", &["print", &t])))
+    } else {
+        Some(succeeds(
+            "systemctl",
+            &["--user", "is-active", &label(role)],
+        ))
+    }
+}
+
+fn contents(role: &str, exe: &Path, args: &[String], log: &Path) -> io::Result<String> {
+    if cfg!(target_os = "macos") {
+        launchd_plist(&label(role), exe, args, log)
+    } else if cfg!(windows) {
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap_or_default(),
+            std::env::var("USERNAME").unwrap_or_default()
+        );
+        task_xml(&user, &PathBuf::from(config::display_path(exe)), args)
+    } else {
+        systemd_unit(role, exe, args)
+    }
+}
+
+/// Hace que `exe args` arranque solo, por usuario. Con `print` solo enseña el archivo.
+pub fn install(role: &str, exe: &Path, args: &[String], print: bool) -> io::Result<()> {
+    if cfg!(windows) && role == "hub" {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "el hub no se ejecuta en Windows",
+        ));
+    }
+    let (file, log) = files(role)?;
+    let label = label(role);
+    let text = contents(role, exe, args, &log)?;
+    if print {
+        println!("# {}\n{text}", file.display());
+        return Ok(());
+    }
+    if std::env::var_os("REDE_HOME").is_some() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "tienes REDE_HOME definida y el servicio no la heredaría; quítala (se usará ~/.rede)",
+        ));
+    }
+    if role == "agent" && !config::rede_home()?.join("agent.json").exists() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            "este equipo no está emparejado: primero `rede join`",
+        ));
+    }
+    if exe.components().any(|c| c.as_os_str() == "target") {
+        eprintln!(
+            "aviso: este binario está en `target/`; mejor instálalo con `cargo install --path crates/rede`"
+        );
+    }
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if cfg!(windows) {
+        config::create_home(&config::rede_home()?)?;
+        // El Programador de tareas quiere UTF-16 con marca de orden de bytes.
+        let bytes: Vec<u8> = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&file, bytes)?;
+        let path = file.to_string_lossy().into_owned();
+        let created = run("schtasks", &["/Create", "/XML", &path, "/TN", &label, "/F"]);
+        let _ = fs::remove_file(&file);
+        created?;
+        run("schtasks", &["/Run", "/TN", &label])?;
+        println!("Listo. Registro: {}", log.display());
+    } else if cfg!(target_os = "macos") {
+        fs::write(&file, text)?;
+        let domain = format!("gui/{}", owner(&file)?);
+        // Si ya estaba cargado, primero se descarga (si no lo estaba, falla y no importa).
+        let _ = succeeds("launchctl", &["bootout", &format!("{domain}/{label}")]);
+        run(
+            "launchctl",
+            &["bootstrap", &domain, &file.to_string_lossy()],
+        )?;
+        println!("Listo. Registro: {}", log.display());
+    } else {
+        fs::write(&file, text)?;
+        run("systemctl", &["--user", "daemon-reload"])?;
+        run("systemctl", &["--user", "enable", &label])?;
+        // `restart` y no `start`: si ya corría con opciones viejas, que las cambie.
+        run("systemctl", &["--user", "restart", &label])?;
+        println!("Listo. Para ver lo que hace: journalctl --user -u {label} -f");
+        println!(
+            "Para que arranque sin que nadie inicie sesión (la Raspberry): loginctl enable-linger $USER"
+        );
+    }
+    Ok(())
+}
+
+pub fn uninstall(role: &str) -> io::Result<()> {
+    let (file, _) = files(role)?;
+    let label = label(role);
+    if cfg!(windows) {
+        let _ = succeeds("schtasks", &["/End", "/TN", &label]);
+        run("schtasks", &["/Delete", "/TN", &label, "/F"])?;
+    } else if cfg!(target_os = "macos") {
+        let domain = format!("gui/{}", owner(&file)?);
+        let _ = succeeds("launchctl", &["bootout", &format!("{domain}/{label}")]);
+        fs::remove_file(&file)?;
+    } else {
+        run("systemctl", &["--user", "disable", "--now", &label])?;
+        fs::remove_file(&file)?;
+        run("systemctl", &["--user", "daemon-reload"])?;
+    }
+    Ok(())
 }
 
 /// Windows: suelta la ventana de consola y manda la salida a un archivo. En otros sistemas no hace nada.

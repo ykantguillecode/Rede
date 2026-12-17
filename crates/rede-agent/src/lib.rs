@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
+use rede_core::discover::Found;
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
@@ -134,6 +135,49 @@ pub async fn join(
     })?;
     write_atomic(&home.join("agent.json"), &key)?;
     Ok(name)
+}
+
+/// ¿La huella que ha dado la persona es la del hub que contesta? Entera, o (solo si la dirección la
+/// puso ella) sus últimos 16 caracteres o más: con menos se puede fabricar una que coincida.
+pub fn pin_matches(typed: &str, seen: &str, full_only: bool) -> bool {
+    let typed = typed.trim().to_ascii_lowercase();
+    if full_only {
+        typed.len() == 64 && typed == seen
+    } else {
+        typed.len() >= 16 && seen.ends_with(&typed)
+    }
+}
+
+/// Sin dirección: prueba los hubs encontrados en la red y solo el de la huella dada recibe el código.
+/// Cualquiera puede anunciarse, así que aquí no vale dejar que alguien elija de una lista.
+pub async fn join_found(
+    home: &Path,
+    hubs: &[Found],
+    name: Option<String>,
+    code: &str,
+    pin: &str,
+) -> io::Result<String> {
+    let mut last = String::from("no aparece ninguno (¿cortafuegos?)");
+    for hub in hubs {
+        let addr = hub.addr.to_string();
+        let mut ours = false;
+        let confirm = |seen: &str| {
+            ours = pin_matches(pin, seen, true);
+            ours
+        };
+        let attempt = join(home, &addr, name.clone(), code, confirm);
+        match timeout(Duration::from_secs(15), attempt).await {
+            Ok(Ok(name)) => return Ok(name),
+            // Era el hub bueno y ha fallado otra cosa (código caducado...): no seguir probando.
+            Ok(Err(e)) if ours => return Err(e),
+            Ok(Err(e)) => last = format!("{addr}: {e}"),
+            Err(_) => last = format!("{addr}: no contesta"),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::NotFound,
+        format!("no encuentro el hub con esa huella; {last}. Prueba escribiendo su dirección"),
+    ))
 }
 
 async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io::Result<String> {
@@ -295,9 +339,12 @@ async fn connect_loop(
 ) {
     let mut wait = 1;
     let mut last_status = String::new();
+    // Para que la app enseñe en qué está el agente, que corre en otro proceso.
+    let status_file = home.join("agent-status.txt");
     let mut say = |status: String| {
         if status != last_status {
             println!("{status}");
+            let _ = write_atomic(&status_file, status.as_bytes());
             last_status = status;
         }
     };
@@ -496,5 +543,24 @@ mod tests {
         let e = read_key(t.path()).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NotFound);
         assert!(e.to_string().contains("rede join"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::pin_matches;
+
+    #[test]
+    fn la_huella_se_acepta_entera_o_por_su_final_largo() {
+        let seen = format!("{}{}", "a".repeat(48), "0123456789abcdef");
+        assert!(pin_matches(&seen.to_uppercase(), &seen, true));
+        assert!(!pin_matches("0123456789abcdef", &seen, true));
+        assert!(pin_matches(" 0123456789ABCDEF ", &seen, false));
+        assert!(
+            !pin_matches("123456789abcdef", &seen, false),
+            "15 no bastan"
+        );
+        assert!(!pin_matches("0123456789abcdee", &seen, false));
+        assert!(!pin_matches("", &seen, false));
     }
 }
