@@ -2,6 +2,7 @@
 
 use rede_core::path::rel_ok;
 use rede_core::protocol::{FileEntry, Shares};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -11,6 +12,17 @@ use walkdir::WalkDir;
 const MAX_FILES: usize = 100_000;
 // Por debajo de los 32 MiB que acepta el hub por latido, o contestaría 413 para siempre.
 const MAX_BYTES: usize = 30 << 20;
+
+/// Lo que ocupa una ruta ya en el JSON: comillas y caracteres de control se escapan y crecen.
+fn json_len(path: &str) -> usize {
+    serde_json::to_string(path).map_or(usize::MAX / 2, |s| s.len())
+}
+
+/// Huella del índice. Estable: los mapas están ordenados y las listas también.
+pub fn index_hash(shares: &Shares) -> String {
+    let json = serde_json::to_vec(shares).expect("un índice siempre se puede serializar");
+    format!("{:x}", Sha256::digest(json))
+}
 
 pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
     let mut out = Shares::new();
@@ -55,7 +67,7 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
                 continue;
             };
             // 80: lo que ocupan en el JSON las claves, el tamaño y la fecha de una entrada.
-            bytes += rel.len() + 80;
+            bytes += json_len(rel) + 80;
             if total == MAX_FILES || bytes > MAX_BYTES {
                 eprintln!("aviso: hay demasiados archivos, el resto no se lista");
                 break;
@@ -114,6 +126,25 @@ mod tests {
         let paths: Vec<_> = got["s"].iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "sub/canción.mp3"]);
         assert_eq!(got["s"][0].size, 4);
+    }
+
+    #[test]
+    fn la_huella_cambia_con_el_indice() {
+        let file = |mtime| FileEntry {
+            path: "a.txt".into(),
+            size: 4,
+            mtime,
+        };
+        let index = |mtime| Shares::from([("s".into(), vec![file(mtime)])]);
+        assert_eq!(index_hash(&index(1)), index_hash(&index(1)));
+        assert_ne!(index_hash(&index(1)), index_hash(&index(2)));
+        assert_eq!(index_hash(&index(1)).len(), 64);
+    }
+
+    #[test]
+    fn el_tamano_cuenta_los_escapes() {
+        assert_eq!(json_len("ab"), 4);
+        assert_eq!(json_len("a\u{1}\""), 11);
     }
 
     #[test]

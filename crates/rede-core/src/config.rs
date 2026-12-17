@@ -37,9 +37,9 @@ pub fn rede_home() -> io::Result<PathBuf> {
     }
 }
 
-/// El nombre acabará siendo un trozo de una URL.
+/// El nombre acabará siendo un trozo de una URL y el nombre de un archivo (límite en bytes).
 pub fn validate_name(name: &str) -> io::Result<()> {
-    let ok = (1..=64).contains(&name.chars().count())
+    let ok = (1..=64).contains(&name.len())
         && !name.starts_with('-')
         && name
             .chars()
@@ -323,7 +323,15 @@ mod tests {
 
     #[test]
     fn nombres() {
-        for bad in ["", "a/b", "-x", "a b", "..", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "a/b",
+            "-x",
+            "a b",
+            "..",
+            &"a".repeat(65),
+            &"ñ".repeat(33),
+        ] {
             assert!(validate_name(bad).is_err(), "{bad:?}");
         }
         for good in ["Música", "apuntes_2026", "a-b"] {

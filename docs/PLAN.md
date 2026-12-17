@@ -61,7 +61,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: crates, serde, path traversal. Prueba: `cargo test`, `rede share ~/Música && rede list`.
 - [x] **1. Hub y heartbeat** (solo en `127.0.0.1`): lista de equipos, gris a los 35 s.
       Aprendes: cliente/servidor, HTTP, JSON. Prueba: `curl localhost:7070/api/devices`, matar el agente.
-- [ ] **2. WebSocket de control** + hash del índice.
+- [x] **2. WebSocket de control** + hash del índice.
       Aprendes: conexiones persistentes, reconexión. Prueba: reiniciar el hub y ver volver al agente.
 - [ ] **3. Descargas** en streaming con Range.
       Aprendes: streaming, códigos 206 y 504. Prueba: `curl -r 0-99 -i ...`; `curl --path-as-is .../../../etc/passwd` debe dar 403.
@@ -80,12 +80,17 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 
 ## Notas para fases futuras (de las revisiones de seguridad)
 
-- Fase 2: separar latido e índice; guardar el índice por equipo (menos escrituras en la SD de la Pi).
-  `last_seen` solo se persiste cuando cambia el índice.
+- `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
+  (el `hub.json` de la fase 1 ya no se usa).
+- Fase 3: reañadir `reqwest` (feature `stream`, sin TLS) para `POST /upload`. Las órdenes al agente salen por
+  `Conn::orders`, como una variante nueva de `HubMsg`.
 - Fase 4: el nombre del equipo sale del token, no del JSON. Auth como middleware, antes de leer el cuerpo.
   Falta un comando para olvidar un equipo.
 - Fase 5: al escuchar en la LAN, ampliar a la vez la lista de `Host` permitidos y limitar peticiones simultáneas.
   Pintar nombres con `textContent`, nunca `innerHTML`. Nombres NFC (Linux) frente a NFD (macOS).
+
+- Si algún día el hub corre en macOS: APFS no distingue mayúsculas y `Mac` / `mac` compartirían archivo en `devices/`.
+- Fase 5: `/api/devices` copia todos los índices en cada GET; usar `Arc<Shares>` antes de que la web lo consulte a menudo.
 
 ## Descartado para la v1
 

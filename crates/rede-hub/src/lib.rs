@@ -1,107 +1,259 @@
-//! Hub: recuerda qué equipos hay, qué comparten y cuándo dieron señales de vida.
+//! Hub: acepta el WebSocket de cada agente, recuerda qué comparte y sabe quién está conectado.
 
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::path::rel_ok;
-use rede_core::protocol::{Beat, Shares};
+use rede_core::protocol::{AgentMsg, HubMsg, Shares};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, ErrorKind};
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Instant, timeout};
 
-const OFFLINE_AFTER: Duration = Duration::from_secs(35);
+const DEAD_AFTER: Duration = Duration::from_secs(35);
+const MAX_MESSAGE: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Device {
+    hash: String,
     last_seen: u64,
     shares: Shares,
 }
 
+struct Conn {
+    id: u64,
+    /// Por aquí se le mandarán órdenes al agente. Soltarlo cierra su conexión.
+    #[expect(dead_code, reason = "se usa para enviar a partir de la fase 3")]
+    orders: mpsc::Sender<HubMsg>,
+}
+
 struct Hub {
     devices: BTreeMap<String, Device>,
-    /// Solo en memoria: tras reiniciar, nadie está encendido hasta que vuelva a llamar.
-    seen: HashMap<String, Instant>,
-    file: PathBuf,
+    /// Quién está conectado ahora mismo. Solo en memoria.
+    conns: HashMap<String, Conn>,
+    next_id: u64,
+    dir: PathBuf,
 }
 
 type Shared = Arc<Mutex<Hub>>;
 
-fn load(file: PathBuf) -> io::Result<Shared> {
-    let devices = match std::fs::read(&file) {
-        // Un archivo corrupto es un error: arrancar vacío acabaría sobrescribiéndolo.
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", file.display()))
-        })?,
-        Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e),
-    };
+fn load(dir: PathBuf) -> io::Result<Shared> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let mut devices = BTreeMap::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+        if path.extension().is_none_or(|e| e != "json") || validate_name(name).is_err() {
+            continue;
+        }
+        let read = std::fs::read(&path).map_err(|e| e.to_string());
+        match read.and_then(|b| serde_json::from_slice::<Device>(&b).map_err(|e| e.to_string())) {
+            Ok(device) => {
+                devices.insert(name.to_owned(), device);
+            }
+            // No es grave: cuando ese agente conecte, se le vuelve a pedir el índice.
+            Err(e) => eprintln!("aviso: ignoro {}: {e}", path.display()),
+        }
+    }
     Ok(Arc::new(Mutex::new(Hub {
         devices,
-        seen: HashMap::new(),
-        file,
+        conns: HashMap::new(),
+        next_id: 0,
+        dir,
     })))
 }
 
-fn is_online(last: Option<Instant>, now: Instant) -> bool {
-    last.is_some_and(|t| now.duration_since(t) < OFFLINE_AFTER)
-}
-
-fn valid(beat: &Beat) -> bool {
-    validate_name(&beat.name).is_ok()
-        && beat.shares.iter().all(|(name, files)| {
-            validate_name(name).is_ok() && files.iter().all(|f| rel_ok(&f.path))
-        })
-}
-
-async fn heartbeat(State(state): State<Shared>, Json(beat): Json<Beat>) -> Response {
-    if !valid(&beat) {
-        return (StatusCode::BAD_REQUEST, "nombre o ruta no válidos").into_response();
-    }
-    // El mutex se mantiene durante la escritura: así no hay dos guardados a la vez.
-    let mut hub = state.lock().await;
-    let last_seen = SystemTime::now()
+fn now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let changed = hub.devices.get(&beat.name).map(|d| &d.shares) != Some(&beat.shares);
-    if changed {
-        // Primero a disco y luego a memoria: si falla, el siguiente latido lo reintenta.
-        let mut next = hub.devices.clone();
-        next.insert(
-            beat.name.clone(),
-            Device {
-                last_seen,
-                shares: beat.shares,
-            },
-        );
-        let file = hub.file.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            write_atomic(&file, &serde_json::to_vec(&next)?)?;
-            Ok::<_, io::Error>(next)
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|r| r);
-        match saved {
-            Ok(next) => hub.devices = next,
-            Err(e) => {
-                eprintln!("no puedo guardar el índice: {e}");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        .map_or(0, |d| d.as_secs())
+}
+
+fn valid(shares: &Shares) -> bool {
+    shares
+        .iter()
+        .all(|(name, files)| validate_name(name).is_ok() && files.iter().all(|f| rel_ok(&f.path)))
+}
+
+fn save(dir: &Path, name: &str, device: &Device) -> io::Result<()> {
+    write_atomic(
+        &dir.join(format!("{name}.json")),
+        &serde_json::to_vec(device)?,
+    )
+}
+
+async fn send(ws: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        timeout(Duration::from_secs(10), ws.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn order(ws: &mut WebSocket, msg: &HubMsg) -> bool {
+    match serde_json::to_string(msg) {
+        Ok(json) => send(ws, Message::text(json)).await,
+        Err(_) => false,
+    }
+}
+
+async fn read_hello(ws: &mut WebSocket) -> Option<(String, String)> {
+    let first = async {
+        loop {
+            match ws.recv().await?.ok()? {
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Text(t) => return serde_json::from_str::<AgentMsg>(&t).ok(),
+                _ => return None,
             }
         }
-    } else if let Some(d) = hub.devices.get_mut(&beat.name) {
-        d.last_seen = last_seen;
+    };
+    match timeout(Duration::from_secs(10), first).await.ok()?? {
+        AgentMsg::Hello { name, hash } if validate_name(&name).is_ok() && hash.len() <= 64 => {
+            Some((name, hash))
+        }
+        _ => None,
     }
-    hub.seen.insert(beat.name, Instant::now());
-    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn conn(state: Shared, mut ws: WebSocket) {
+    let Some((name, hash)) = read_hello(&mut ws).await else {
+        return;
+    };
+    let (tx, mut orders) = mpsc::channel(16);
+    let (id, mut need) = {
+        let mut hub = state.lock().await;
+        let id = hub.next_id;
+        hub.next_id += 1;
+        // Si ya había una conexión con este nombre, esto suelta su `orders` y la cierra.
+        hub.conns.insert(name.clone(), Conn { id, orders: tx });
+        let need = match hub.devices.get_mut(&name) {
+            Some(d) => {
+                d.last_seen = now();
+                d.hash != hash
+            }
+            None => true,
+        };
+        (id, need)
+    };
+    // La huella que ya hemos pedido, para no pedir el mismo índice en cada latido.
+    let mut asked = hash;
+    // shortcut: un índice de 30 MB por una wifi muy lenta puede tardar más que este plazo.
+    let mut deadline = Instant::now() + DEAD_AFTER;
+    loop {
+        if need && !order(&mut ws, &HubMsg::NeedIndex).await {
+            break;
+        }
+        need = false;
+        let incoming = tokio::select! {
+            msg = ws.recv() => msg,
+            cmd = orders.recv() => match cmd {
+                Some(cmd) => {
+                    if !order(&mut ws, &cmd).await {
+                        break;
+                    }
+                    continue;
+                }
+                None => {
+                    let frame = CloseFrame {
+                        code: 4000,
+                        reason: "el hub cerró la conexión (se ha parado, u otro equipo usa este nombre)".into(),
+                    };
+                    send(&mut ws, Message::Close(Some(frame))).await;
+                    break;
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => break,
+        };
+        deadline = Instant::now() + DEAD_AFTER;
+        let text = match incoming {
+            Some(Ok(Message::Text(t))) => t,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => break,
+        };
+        match serde_json::from_str::<AgentMsg>(&text) {
+            Ok(AgentMsg::Beat { hash }) if hash.len() <= 64 => {
+                let mut hub = state.lock().await;
+                let stale = match hub.devices.get_mut(&name) {
+                    Some(d) => {
+                        d.last_seen = now();
+                        d.hash != hash
+                    }
+                    None => true,
+                };
+                need = stale && asked != hash;
+                asked = hash;
+            }
+            Ok(AgentMsg::Index { hash, shares }) if hash.len() <= 64 && valid(&shares) => {
+                // El mutex se mantiene durante la escritura: no hay dos guardados a la vez.
+                let mut hub = state.lock().await;
+                if hub.conns.get(&name).is_none_or(|c| c.id != id) {
+                    continue; // otra conexión nos ha sustituido; su índice es el bueno
+                }
+                let device = Device {
+                    hash,
+                    last_seen: now(),
+                    shares,
+                };
+                let (dir, n) = (hub.dir.clone(), name.clone());
+                let saved = tokio::task::spawn_blocking(move || {
+                    save(&dir, &n, &device)?;
+                    Ok::<_, io::Error>(device)
+                })
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r);
+                match saved {
+                    // Primero a disco y luego a memoria.
+                    Ok(device) => {
+                        hub.devices.insert(name.clone(), device);
+                        println!("índice de {name} actualizado");
+                    }
+                    Err(e) => {
+                        // `asked` se queda como está: con la SD llena, volver a pedirlo en cada
+                        // latido sería un bucle. Se reintentará al cambiar la huella o reconectar.
+                        eprintln!("no puedo guardar el índice de {name}: {e}");
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut hub = state.lock().await;
+    // Solo si seguimos siendo nosotros: una conexión vieja no debe apagar a la nueva.
+    if hub.conns.get(&name).is_some_and(|c| c.id == id) {
+        hub.conns.remove(&name);
+    }
+}
+
+async fn agent_ws(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    // Cualquier web puede abrir un WebSocket a 127.0.0.1, y aquí no hay preflight que lo pare.
+    // Pero el navegador siempre manda Origin, y nuestro agente nunca.
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    upgrade
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |ws| conn(state, ws))
 }
 
 #[derive(Serialize)]
@@ -114,13 +266,12 @@ struct DeviceView {
 
 async fn devices(State(state): State<Shared>) -> Json<Vec<DeviceView>> {
     let hub = state.lock().await;
-    let now = Instant::now();
     Json(
         hub.devices
             .iter()
             .map(|(name, d)| DeviceView {
                 name: name.clone(),
-                online: is_online(hub.seen.get(name).copied(), now),
+                online: hub.conns.contains_key(name),
                 last_seen: d.last_seen,
                 shares: d.shares.clone(),
             })
@@ -131,9 +282,8 @@ async fn devices(State(state): State<Shared>) -> Json<Vec<DeviceView>> {
 fn router(state: Shared, port: u16) -> Router {
     let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     Router::new()
-        .route("/api/heartbeat", post(heartbeat))
+        .route("/api/agent", get(agent_ws))
         .route("/api/devices", get(devices))
-        .layer(DefaultBodyLimit::max(32 << 20))
         // Contra DNS rebinding: una web maliciosa puede apuntar su dominio a 127.0.0.1,
         // pero el navegador seguirá mandando ese dominio en la cabecera Host.
         .layer(middleware::from_fn(move |req: Request, next: Next| {
@@ -156,86 +306,143 @@ fn router(state: Shared, port: u16) -> Router {
 pub async fn serve(port: u16) -> io::Result<()> {
     let home = config::rede_home()?;
     drop(config::lock(&home)?); // crea la carpeta con sus permisos
-    let state = load(home.join("hub.json"))?;
     // Fijo en loopback hasta que exista auth (fase 4).
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
     println!("hub escuchando en http://127.0.0.1:{port} (Ctrl-C para parar)");
-    axum::serve(listener, router(state, port))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    serve_on(listener, home.join("devices"), async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+pub async fn serve_on(
+    listener: TcpListener,
+    dir: PathBuf,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let port = listener.local_addr()?.port();
+    let state = load(dir)?;
+    axum::serve(listener, router(state.clone(), port))
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    // axum no espera a los WebSockets: soltar sus `orders` hace que cada uno se despida.
+    state.lock().await.conns.clear();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, to_bytes};
-    use tower::ServiceExt;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::{Error as WsError, Message as Msg};
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-    async fn call(state: &Shared, host: &str, beat: Option<&str>) -> (StatusCode, String) {
-        let req = Request::builder().header("host", host);
-        let req = match beat {
-            Some(json) => req
-                .method("POST")
-                .uri("/api/heartbeat")
-                .header("content-type", "application/json")
-                .body(Body::from(json.to_owned())),
-            None => req.uri("/api/devices").body(Body::empty()),
-        };
-        let res = router(state.clone(), 7070)
-            .oneshot(req.unwrap())
-            .await
-            .unwrap();
-        let status = res.status();
-        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
-    }
+    type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
     fn run(f: impl Future<Output = ()>) {
-        tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
-            .unwrap()
-            .block_on(f);
+            .unwrap();
+        rt.block_on(async {
+            timeout(Duration::from_secs(20), f)
+                .await
+                .expect("test colgado")
+        });
     }
 
-    const HOST: &str = "127.0.0.1:7070";
-    const BEAT: &str = r#"{"name":"mac","shares":{"docs":[{"path":"a.txt","size":4,"mtime":0}]}}"#;
+    async fn start(dir: &Path) -> (Shared, u16) {
+        let state = load(dir.to_owned()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(state.clone(), port);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (state, port)
+    }
+
+    async fn connect(port: u16, name: &str, hash: &str) -> Client {
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/api/agent"))
+            .await
+            .unwrap();
+        say(
+            &mut ws,
+            &AgentMsg::Hello {
+                name: name.into(),
+                hash: hash.into(),
+            },
+        )
+        .await;
+        ws
+    }
+
+    async fn say(ws: &mut Client, msg: &AgentMsg) {
+        ws.send(Msg::text(serde_json::to_string(msg).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    fn index(path: &str) -> AgentMsg {
+        let file = rede_core::protocol::FileEntry {
+            path: path.into(),
+            size: 4,
+            mtime: 0,
+        };
+        AgentMsg::Index {
+            hash: "h1".into(),
+            shares: Shares::from([("docs".into(), vec![file])]),
+        }
+    }
+
+    async fn expect_need_index(ws: &mut Client) {
+        let msg = ws.next().await.unwrap().unwrap();
+        assert_eq!(msg, Msg::text(r#"{"type":"need_index"}"#));
+    }
+
+    async fn until(state: &Shared, what: impl Fn(&Hub) -> bool) {
+        while !what(&*state.lock().await) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[test]
-    fn latido_listado_y_reinicio() {
+    fn pide_el_indice_solo_si_no_lo_tiene() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let file = t.path().join("hub.json");
-            let state = load(file.clone()).unwrap();
-            assert_eq!(
-                call(&state, HOST, Some(BEAT)).await.0,
-                StatusCode::NO_CONTENT
-            );
-            let (_, body) = call(&state, HOST, None).await;
-            assert!(
-                body.contains(r#""online":true"#) && body.contains("a.txt"),
-                "{body}"
-            );
-            let restarted = load(file).unwrap();
-            let (_, body) = call(&restarted, HOST, None).await;
-            assert!(
-                body.contains(r#""online":false"#) && body.contains("a.txt"),
-                "{body}"
-            );
+            let (state, port) = start(t.path()).await;
+            let mut ws = connect(port, "mac", "h1").await;
+            expect_need_index(&mut ws).await;
+            say(&mut ws, &index("a.txt")).await;
+            until(&state, |h| h.devices.contains_key("mac")).await;
+            assert!(t.path().join("mac.json").exists());
+            drop(ws);
+            until(&state, |h| h.conns.is_empty()).await;
+
+            // Misma huella: lo primero que llega es la respuesta al ping, no un need_index.
+            let mut ws = connect(port, "mac", "h1").await;
+            ws.send(Msg::Ping("x".into())).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Msg::Pong("x".into()));
+            // Huella nueva en un latido: ahora sí lo pide.
+            say(&mut ws, &AgentMsg::Beat { hash: "h2".into() }).await;
+            expect_need_index(&mut ws).await;
         });
     }
 
     #[test]
-    fn rechaza_host_ajeno() {
+    fn rechaza_origin_y_host_ajeno() {
         run(async {
-            let state = load(PathBuf::from("/no/existe/hub.json")).unwrap();
-            for host in ["evil.example", "evil.example:7070"] {
-                assert_eq!(call(&state, host, None).await.0, StatusCode::FORBIDDEN);
-                assert_eq!(
-                    call(&state, host, Some(BEAT)).await.0,
-                    StatusCode::FORBIDDEN
-                );
+            let t = tempfile::tempdir().unwrap();
+            let (_state, port) = start(t.path()).await;
+            for (name, value) in [("origin", "http://evil.example"), ("host", "evil.example")] {
+                let mut req = format!("ws://127.0.0.1:{port}/api/agent")
+                    .into_client_request()
+                    .unwrap();
+                req.headers_mut().insert(name, value.parse().unwrap());
+                match connect_async(req).await {
+                    Err(WsError::Http(res)) => assert_eq!(res.status(), 403, "{name}"),
+                    other => panic!("{name}: {other:?}"),
+                }
             }
         });
     }
@@ -244,52 +451,81 @@ mod tests {
     fn rechaza_nombres_y_rutas_malas() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let state = load(t.path().join("hub.json")).unwrap();
-            for bad in [
-                BEAT.replace("mac", "../mac"),
-                BEAT.replace("docs", "a/b"),
-                BEAT.replace("a.txt", "../x"),
-            ] {
-                assert_eq!(
-                    call(&state, HOST, Some(&bad)).await.0,
-                    StatusCode::BAD_REQUEST
-                );
-            }
-            assert_eq!(call(&state, HOST, None).await.1, "[]");
+            let dir = t.path().join("devices");
+            let (state, port) = start(&dir).await;
+
+            let mut ws = connect(port, "../mac", "h1").await;
+            assert!(!matches!(ws.next().await, Some(Ok(Msg::Text(_)))));
+            let mut ws = connect(port, "mac", "h1").await;
+            expect_need_index(&mut ws).await;
+            say(&mut ws, &index("../x")).await;
+            assert!(!matches!(ws.next().await, Some(Ok(Msg::Text(_)))));
+
+            until(&state, |h| h.conns.is_empty()).await;
+            assert!(state.lock().await.devices.is_empty());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
         });
     }
 
-    /// Cualquier web puede hacer POST a 127.0.0.1 con text/plain. Exigir application/json
-    /// obliga al navegador a pedir permiso antes (preflight), y no se lo damos.
     #[test]
-    fn rechaza_post_sin_content_type_json() {
+    fn la_conexion_nueva_sustituye_a_la_vieja() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let state = load(t.path().join("hub.json")).unwrap();
-            let req = Request::post("/api/heartbeat")
-                .header("host", HOST)
-                .header("content-type", "text/plain")
-                .body(Body::from(BEAT))
-                .unwrap();
-            let res = router(state.clone(), 7070).oneshot(req).await.unwrap();
-            assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            assert_eq!(call(&state, HOST, None).await.1, "[]");
+            let (state, port) = start(t.path()).await;
+            let mut old = connect(port, "mac", "h1").await;
+            expect_need_index(&mut old).await;
+            let mut new = connect(port, "mac", "h1").await;
+            expect_need_index(&mut new).await;
+            match old.next().await {
+                Some(Ok(Msg::Close(Some(f)))) => assert_eq!(u16::from(f.code), 4000),
+                other => panic!("{other:?}"),
+            }
+            drop(old);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(state.lock().await.conns.contains_key("mac"));
+            drop(new);
+            until(&state, |h| h.conns.is_empty()).await;
         });
     }
 
     #[test]
-    fn indice_corrupto_no_arranca() {
-        let t = tempfile::tempdir().unwrap();
-        let file = t.path().join("hub.json");
-        std::fs::write(&file, "{a medias").unwrap();
-        assert!(load(file).is_err());
+    fn al_parar_el_hub_se_despide() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(serve_on(listener, t.path().to_owned(), async {
+                let _ = stopped.await;
+            }));
+            let mut ws = connect(port, "mac", "h1").await;
+            expect_need_index(&mut ws).await;
+            stop.send(()).unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Msg::Close(_)))));
+            timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        });
     }
 
     #[test]
-    fn gris_a_los_35_segundos() {
-        let t = Instant::now();
-        assert!(is_online(Some(t), t + Duration::from_secs(34)));
-        assert!(!is_online(Some(t), t + Duration::from_secs(36)));
-        assert!(!is_online(None, t));
+    fn tras_reiniciar_se_acuerda() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let device = Device {
+                hash: "h1".into(),
+                last_seen: 1,
+                shares: Shares::new(),
+            };
+            save(t.path(), "mac", &device).unwrap();
+            std::fs::write(t.path().join("roto.json"), "{a medias").unwrap();
+            let state = load(t.path().to_owned()).unwrap();
+            let Json(list) = devices(State(state)).await;
+            assert_eq!(list.len(), 1);
+            assert!(list[0].name == "mac" && !list[0].online);
+        });
     }
 }

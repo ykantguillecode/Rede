@@ -5,11 +5,12 @@ edition = "2024"
 
 [dependencies]
 rede-core = { path = "../rede-core" }
-axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json", "ws"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt", "net", "signal", "sync", "macros"] }
+tokio = { version = "1.54.2", features = ["rt", "net", "signal", "sync", "macros", "time"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tower = { version = "0.5.3", features = ["util"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect"] }
