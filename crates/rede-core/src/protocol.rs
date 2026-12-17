@@ -35,6 +35,18 @@ pub enum AgentMsg {
 pub enum HubMsg {
     /// "No tengo el índice con esa huella, mándamelo".
     NeedIndex,
+    /// "Súbeme este archivo a `/upload/{req_id}`".
+    Fetch(Fetch),
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct Fetch {
+    pub req_id: String,
+    pub share: String,
+    pub path: String,
+    /// La cabecera `Range` del navegador tal cual. La interpreta el agente, que sabe el tamaño.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
 }
 
 #[cfg(test)]
@@ -70,5 +82,14 @@ mod tests {
             serde_json::to_string(&HubMsg::NeedIndex).unwrap(),
             r#"{"type":"need_index"}"#
         );
+        let fetch = HubMsg::Fetch(Fetch {
+            req_id: "x7".into(),
+            share: "docs".into(),
+            path: "sub/canción.mp3".into(),
+            range: None,
+        });
+        let json = r#"{"type":"fetch","req_id":"x7","share":"docs","path":"sub/canción.mp3"}"#;
+        assert_eq!(serde_json::to_string(&fetch).unwrap(), json);
+        assert_eq!(serde_json::from_str::<HubMsg>(json).unwrap(), fetch);
     }
 }

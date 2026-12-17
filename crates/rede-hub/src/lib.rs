@@ -1,11 +1,13 @@
 //! Hub: acepta el WebSocket de cada agente, recuerda qué comparte y sabe quién está conectado.
 
+mod download;
+
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::path::rel_ok;
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::time::{Instant, timeout};
 
 const DEAD_AFTER: Duration = Duration::from_secs(35);
@@ -36,7 +38,6 @@ struct Device {
 struct Conn {
     id: u64,
     /// Por aquí se le mandarán órdenes al agente. Soltarlo cierra su conexión.
-    #[expect(dead_code, reason = "se usa para enviar a partir de la fase 3")]
     orders: mpsc::Sender<HubMsg>,
 }
 
@@ -46,6 +47,9 @@ struct Hub {
     conns: HashMap<String, Conn>,
     next_id: u64,
     dir: PathBuf,
+    /// Descargas pedidas a un agente que todavía no ha empezado a subirlas, por `req_id`.
+    pending: HashMap<String, download::Pending>,
+    slots: Arc<Semaphore>,
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -76,6 +80,8 @@ fn load(dir: PathBuf) -> io::Result<Shared> {
         conns: HashMap::new(),
         next_id: 0,
         dir,
+        pending: HashMap::new(),
+        slots: Arc::new(Semaphore::new(download::MAX_DOWNLOADS)),
     })))
 }
 
@@ -284,6 +290,8 @@ fn router(state: Shared, port: u16) -> Router {
     Router::new()
         .route("/api/agent", get(agent_ws))
         .route("/api/devices", get(devices))
+        .route("/dl/{device}/{share}/{*path}", get(download::download))
+        .route("/upload/{req_id}", post(download::upload))
         // Contra DNS rebinding: una web maliciosa puede apuntar su dominio a 127.0.0.1,
         // pero el navegador seguirá mandando ese dominio en la cabecera Host.
         .layer(middleware::from_fn(move |req: Request, next: Next| {
@@ -291,7 +299,12 @@ fn router(state: Shared, port: u16) -> Router {
                 .headers()
                 .get(header::HOST)
                 .and_then(|h| h.to_str().ok())
-                .is_some_and(|h| allowed.iter().any(|a| a == h));
+                .is_some_and(|h| allowed.iter().any(|a| a == h))
+                // Si el navegador dice que la petición la provoca otra web, fuera.
+                && req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .is_none_or(|v| v == "same-origin" || v == "none");
             async move {
                 if ok {
                     next.run(req).await
@@ -322,9 +335,30 @@ pub async fn serve_on(
 ) -> io::Result<()> {
     let port = listener.local_addr()?.port();
     let state = load(dir)?;
-    axum::serve(listener, router(state.clone(), port))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    let (signal, mut stopping) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = signal.send(true);
+    });
+    let mut graceful = stopping.clone();
+    let server =
+        axum::serve(listener, router(state.clone(), port)).with_graceful_shutdown(async move {
+            let _ = graceful.wait_for(|stop| *stop).await;
+        });
+    // axum espera a que acaben las respuestas en curso, y una descarga puede durar horas.
+    let cut = async {
+        let _ = stopping.wait_for(|stop| *stop).await;
+        {
+            let mut hub = state.lock().await;
+            hub.conns.clear();
+            hub.pending.clear();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::select! {
+        r = async { server.await } => r?,
+        _ = cut => {}
+    }
     // axum no espera a los WebSockets: soltar sus `orders` hace que cada uno se despida.
     state.lock().await.conns.clear();
     tokio::time::sleep(Duration::from_millis(200)).await;

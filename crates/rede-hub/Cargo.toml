@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 rede-core = { path = "../rede-core" }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json", "ws"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = "0.3.4"
+percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt", "net", "signal", "sync", "macros", "time"] }

@@ -52,7 +52,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 ## Librerías (se añaden en la fase que las use)
 
 `clap` CLI · `serde` + `serde_json` + `toml` datos y config · `tokio` async · `axum` (ws) servidor ·
-`tokio-tungstenite` cliente WebSocket · `reqwest` (rustls) cliente HTTP · `tokio-util` streaming ·
+`tokio-tungstenite` cliente WebSocket · `hyper` cliente HTTP · `tokio-util` streaming ·
 `walkdir` recorrer carpetas · `getrandom` + `sha2` + `subtle` tokens · `tracing` logs · `notify` vigilar carpetas
 
 ## Fases
@@ -63,7 +63,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: cliente/servidor, HTTP, JSON. Prueba: `curl localhost:7070/api/devices`, matar el agente.
 - [x] **2. WebSocket de control** + hash del índice.
       Aprendes: conexiones persistentes, reconexión. Prueba: reiniciar el hub y ver volver al agente.
-- [ ] **3. Descargas** en streaming con Range.
+- [x] **3. Descargas** en streaming con Range.
       Aprendes: streaming, códigos 206 y 504. Prueba: `curl -r 0-99 -i ...`; `curl --path-as-is .../../../etc/passwd` debe dar 403.
 - [ ] **4. Auth**: token por equipo (`rede join`) y login en la web.
       Aprendes: tokens, hashing, cookies. Prueba: `curl` sin token da 401.
@@ -82,8 +82,11 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 
 - `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
   (el `hub.json` de la fase 1 ya no se usa).
-- Fase 3: reañadir `reqwest` (feature `stream`, sin TLS) para `POST /upload`. Las órdenes al agente salen por
-  `Conn::orders`, como una variante nueva de `HubMsg`.
+- El `POST /upload` del agente usa `hyper` directamente (ya venía con axum), no `reqwest`.
+- Fase 4: guardar el equipo en `download::Pending` y compararlo con el del token en `/upload`.
+- Fase 4: la cookie de sesión tiene que ser `SameSite=Strict` (Safari 14 no manda `Sec-Fetch-Site`).
+- Fase 4/5: límite propio de subidas simultáneas en el agente; hoy solo limita el hub.
+- Fase 5: tipos MIME reales e `inline` para ver vídeo (manteniendo CSP `sandbox` en `/dl`). ETag e `If-Range`.
 - Fase 4: el nombre del equipo sale del token, no del JSON. Auth como middleware, antes de leer el cuerpo.
   Falta un comando para olvidar un equipo.
 - Fase 5: al escuchar en la LAN, ampliar a la vez la lista de `Host` permitidos y limitar peticiones simultáneas.

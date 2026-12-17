@@ -52,7 +52,12 @@ async fn el_agente_vuelve_tras_reiniciar_el_hub() {
     let t = tempfile::tempdir().unwrap();
     let (port, stop, hub) = start_hub(0, t.path()).await;
     let (_tx, rx) = watch::channel(Snapshot::new(format!("127.0.0.1:{port}"), Shares::new()));
-    let agent = tokio::spawn(connect_loop("pc1".into(), rx));
+    let agent = tokio::spawn(connect_loop(
+        "pc1".into(),
+        t.path().into(),
+        t.path().into(),
+        rx,
+    ));
     wait_online(port).await;
 
     stop.send(()).unwrap();

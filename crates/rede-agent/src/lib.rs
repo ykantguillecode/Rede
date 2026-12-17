@@ -2,6 +2,7 @@
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
 mod scan;
+mod upload;
 
 use futures_util::{SinkExt, StreamExt};
 use rede_core::config::{self, Config, validate_name};
@@ -52,12 +53,15 @@ fn default_name() -> io::Result<String> {
     Ok(short_hostname(&String::from_utf8_lossy(&buf[..len])).to_owned())
 }
 
-fn ws_url(addr: &str) -> String {
+fn host_port(addr: &str) -> &str {
     let addr = addr.trim_end_matches('/');
-    let addr = addr
-        .strip_prefix("http://")
+    addr.strip_prefix("http://")
         .or_else(|| addr.strip_prefix("ws://"))
-        .unwrap_or(addr);
+        .unwrap_or(addr)
+}
+
+fn ws_url(addr: &str) -> String {
+    let addr = host_port(addr);
     let scheme = if addr.contains("://") { "" } else { "ws://" };
     format!("{scheme}{addr}/api/agent")
 }
@@ -114,8 +118,8 @@ pub async fn run(hub: Option<String>, name: Option<String>) -> io::Result<()> {
             .await
             .map_err(io::Error::other)??;
         let (tx, rx) = watch::channel(first);
-        tokio::spawn(scanner(home, user_home, hub, tx));
-        connect_loop(name, rx).await;
+        tokio::spawn(scanner(home.clone(), user_home.clone(), hub, tx));
+        connect_loop(name, home, user_home, rx).await;
         Ok(())
     };
     tokio::select! {
@@ -125,7 +129,12 @@ pub async fn run(hub: Option<String>, name: Option<String>) -> io::Result<()> {
 }
 
 /// Conecta con el hub y, cada vez que se corta, vuelve a intentarlo. No termina nunca.
-pub async fn connect_loop(name: String, mut snap: watch::Receiver<Snapshot>) {
+pub async fn connect_loop(
+    name: String,
+    home: PathBuf,
+    user_home: PathBuf,
+    mut snap: watch::Receiver<Snapshot>,
+) {
     let mut wait = 1;
     let mut last_status = String::new();
     let mut say = |status: String| {
@@ -146,7 +155,7 @@ pub async fn connect_loop(name: String, mut snap: watch::Receiver<Snapshot>) {
             Ok(Ok((ws, _))) => {
                 say(format!("conectado a {url}"));
                 let started = Instant::now();
-                let reason = session(ws, &name, &addr, &mut snap).await;
+                let reason = session(ws, &name, &addr, (&home, &user_home), &mut snap).await;
                 say(format!("conexión cerrada: {reason}"));
                 // Solo una conexión que aguantó cuenta como buena. Si no, dos agentes con el
                 // mismo nombre se echarían el uno al otro cada segundo.
@@ -186,6 +195,7 @@ async fn session(
     mut ws: Socket,
     name: &str,
     addr: &str,
+    (home, user_home): (&Path, &Path),
     snap: &mut watch::Receiver<Snapshot>,
 ) -> String {
     let hello = AgentMsg::Hello {
@@ -237,6 +247,16 @@ async fn session(
                                 shares: (*s.shares).clone(),
                             };
                             say_to(&mut ws, &index).await
+                        }
+                        Ok(HubMsg::Fetch(fetch)) => {
+                            // En su propia tarea: una descarga larga no puede parar los latidos.
+                            tokio::spawn(upload::run(
+                                host_port(addr).to_owned(),
+                                home.to_owned(),
+                                user_home.to_owned(),
+                                fetch,
+                            ));
+                            Ok(())
                         }
                         Err(e) => {
                             eprintln!("mensaje del hub que no entiendo: {e}");
