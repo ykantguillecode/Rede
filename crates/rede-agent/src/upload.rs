@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout};
 
 #[derive(Debug, PartialEq)]
@@ -153,9 +154,11 @@ fn body_of(
 
 async fn send(
     host: &str,
+    token: &str,
     home: PathBuf,
     user_home: PathBuf,
     fetch: Fetch,
+    has_room: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Va dentro de una URL: solo se acepta lo que el hub genera de verdad.
     if fetch.req_id.is_empty() || !fetch.req_id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -168,7 +171,17 @@ async fn send(
         let root = Config::load(&h, &u)
             .ok()
             .and_then(|c| c.shares.get(&fetch.share).cloned());
-        (prepare(&h, &u, &fetch), root)
+        // Si ya hay demasiadas subidas, ni se abre el archivo: el hub recibe un 503.
+        let answer = if has_room {
+            prepare(&h, &u, &fetch)
+        } else {
+            Answer {
+                status: 503,
+                content_range: None,
+                file: None,
+            }
+        };
+        (answer, root)
     })
     .await?;
     // La misma carpeta con el mismo nombre: reutilizar el nombre para otra también corta.
@@ -178,6 +191,7 @@ async fn send(
     let length = answer.file.as_ref().map_or(0, |(_, len)| *len);
     let mut request = hyper::Request::post(uri)
         .header("host", host)
+        .header("authorization", format!("Bearer {token}"))
         .header("content-length", length)
         .header("x-rede-status", answer.status);
     if let Some(range) = &answer.content_range {
@@ -194,11 +208,21 @@ async fn send(
     Ok(())
 }
 
-pub(crate) async fn run(host: String, home: PathBuf, user_home: PathBuf, fetch: Fetch) {
+pub(crate) async fn run(
+    host: String,
+    token: String,
+    home: PathBuf,
+    user_home: PathBuf,
+    fetch: Fetch,
+    permit: Option<OwnedSemaphorePermit>,
+) {
     let what = format!("{}/{}", fetch.share, fetch.path);
-    if let Err(e) = send(&host, home, user_home, fetch).await {
+    // El permiso se queda aquí hasta que acaba la subida.
+    let has_room = permit.is_some();
+    if let Err(e) = send(&host, &token, home, user_home, fetch, has_room).await {
         eprintln!("la subida de {what:?} no terminó: {e}");
     }
+    drop(permit);
 }
 
 #[cfg(test)]

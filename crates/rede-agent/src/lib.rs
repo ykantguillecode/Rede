@@ -4,35 +4,64 @@
 mod scan;
 mod upload;
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use rede_core::config::{self, Config, validate_name};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
+use rede_core::config::{self, Config, validate_name, write_atomic};
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
-use std::io;
+use serde::{Deserialize, Serialize};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 const EVERY: Duration = Duration::from_secs(10);
 const DEAD_AFTER: Duration = Duration::from_secs(35);
+/// Subidas a la vez. El hub ya limita el total; esto protege a este equipo.
+const MAX_UPLOADS: usize = 4;
 
-/// Lo último que se sabe de este equipo: a qué hub llamar y qué comparte.
+/// Lo que este equipo recibió al emparejarse. Vive en `agent.json` (permisos 0600).
+#[derive(Serialize, Deserialize)]
+struct Key {
+    /// A este hub, y solo a este, se le manda el pase.
+    hub: String,
+    token: String,
+}
+
+fn read_key(home: &Path) -> io::Result<Key> {
+    let missing = || {
+        io::Error::new(
+            ErrorKind::NotFound,
+            "este equipo no está emparejado: en el hub `rede invite` y aquí `rede join <dirección-del-hub>`",
+        )
+    };
+    let bytes = std::fs::read(home.join("agent.json")).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => missing(),
+        _ => e,
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("agent.json: {e}")))
+}
+
+/// Lo último que se sabe de este equipo: qué comparte.
 #[derive(Clone)]
-pub struct Snapshot {
-    pub hub: String,
-    pub hash: String,
-    pub shares: Arc<Shares>,
+struct Snapshot {
+    hash: String,
+    shares: Arc<Shares>,
 }
 
 impl Snapshot {
-    pub fn new(hub: String, shares: Shares) -> Self {
+    fn new(shares: Shares) -> Self {
         Snapshot {
-            hub,
             hash: scan::index_hash(&shares),
             shares: Arc::new(shares),
         }
@@ -66,30 +95,85 @@ fn ws_url(addr: &str) -> String {
     format!("{scheme}{addr}/api/agent")
 }
 
-fn snapshot(home: &Path, user_home: &Path, hub: Option<&str>) -> io::Result<Snapshot> {
-    let cfg = Config::load(home, user_home)?;
-    let hub = hub.map(str::to_owned).or(cfg.hub);
-    Ok(Snapshot::new(
-        hub.unwrap_or_else(|| "127.0.0.1:7070".into()),
-        scan::scan(&cfg.shares),
-    ))
+/// Empareja este equipo con un hub: cambia el código de `rede invite` por un pase y lo guarda.
+/// Devuelve el nombre con el que ha quedado registrado.
+pub async fn join(home: &Path, hub: &str, name: Option<String>, code: &str) -> io::Result<String> {
+    let name = match name {
+        Some(n) => n,
+        None => default_name()?,
+    };
+    validate_name(&name)?;
+    let host = host_port(hub).to_owned();
+    let token = request_token(&host, &name, code).await?;
+    // El bloqueo va después de la petición: si hub y agente comparten carpeta, el hub necesita el suyo.
+    let _lock = config::lock(home)?;
+    let key = serde_json::to_vec(&Key { hub: host, token })?;
+    write_atomic(&home.join("agent.json"), &key)?;
+    Ok(name)
+}
+
+async fn request_token(host: &str, name: &str, code: &str) -> io::Result<String> {
+    let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
+    let body = serde_json::to_vec(&serde_json::json!({ "name": name, "code": code }))?;
+    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(host))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("el hub no responde en {host}")))?
+        .map_err(|e| io::Error::new(e.kind(), format!("no puedo conectar con {host}: {e}")))?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tcp))
+            .await
+            .map_err(|e| other(&e))?;
+    tokio::spawn(connection);
+    let request = hyper::Request::post("/api/join")
+        .header("host", host)
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|e| other(&e))?;
+    let response = timeout(Duration::from_secs(10), sender.send_request(request))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "el hub no contesta"))?
+        .map_err(|e| other(&e))?;
+    let status = response.status().as_u16();
+    let bytes = Limited::new(response.into_body(), 4096)
+        .collect()
+        .await
+        .map_err(|e| other(&e))?
+        .to_bytes();
+    let fail = |msg: &str| Err(io::Error::new(ErrorKind::PermissionDenied, msg.to_owned()));
+    match status {
+        200 => {
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            json["token"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "respuesta del hub sin pase"))
+        }
+        400 => fail("el hub no acepta ese nombre; elige otro con --name"),
+        403 => fail("código incorrecto o caducado: pide uno nuevo con `rede invite` en el hub"),
+        409 => fail(
+            "ya hay un equipo emparejado con ese nombre: elige otro con --name, o `rede forget` en el hub",
+        ),
+        s => fail(&format!("el hub contestó {s}")),
+    }
+}
+
+fn snapshot(home: &Path, user_home: &Path) -> io::Result<Snapshot> {
+    Ok(Snapshot::new(scan::scan(
+        &Config::load(home, user_home)?.shares,
+    )))
 }
 
 /// Relee la config y las carpetas cada 10 s, en su propia tarea: un disco lento no para el socket.
 // shortcut: reescanea el árbol entero cada vez, la fase 7 (notify) lo cambia por eventos.
-async fn scanner(
-    home: PathBuf,
-    user_home: PathBuf,
-    hub: Option<String>,
-    tx: watch::Sender<Snapshot>,
-) {
+async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>) {
     loop {
         tokio::time::sleep(EVERY).await;
-        let (h, u, o) = (home.clone(), user_home.clone(), hub.clone());
-        match tokio::task::spawn_blocking(move || snapshot(&h, &u, o.as_deref())).await {
+        let (h, u) = (home.clone(), user_home.clone());
+        match tokio::task::spawn_blocking(move || snapshot(&h, &u)).await {
             Ok(Ok(new)) => {
                 tx.send_if_modified(|old| {
-                    let changed = old.hash != new.hash || old.hub != new.hub;
+                    let changed = old.hash != new.hash;
                     if changed {
                         *old = new;
                     }
@@ -102,24 +186,23 @@ async fn scanner(
     }
 }
 
-pub async fn run(hub: Option<String>, name: Option<String>) -> io::Result<()> {
-    let home = config::rede_home()?;
-    let user_home = config::user_home()?;
-    let name = match name.or(Config::load(&home, &user_home)?.name) {
-        Some(n) => n,
-        None => default_name()?,
-    };
-    validate_name(&name)?;
-    println!("agente {name} en marcha (Ctrl-C para parar)");
+pub async fn run() -> io::Result<()> {
+    run_in(config::rede_home()?, config::user_home()?).await
+}
+
+/// Como `run`, con las carpetas dadas (así se puede probar sin tocar el entorno).
+pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
+    let key = read_key(&home)?;
+    println!("agente en marcha, hub en {} (Ctrl-C para parar)", key.hub);
 
     let work = async {
-        let (h, u, o) = (home.clone(), user_home.clone(), hub.clone());
-        let first = tokio::task::spawn_blocking(move || snapshot(&h, &u, o.as_deref()))
+        let (h, u) = (home.clone(), user_home.clone());
+        let first = tokio::task::spawn_blocking(move || snapshot(&h, &u))
             .await
             .map_err(io::Error::other)??;
         let (tx, rx) = watch::channel(first);
-        tokio::spawn(scanner(home.clone(), user_home.clone(), hub, tx));
-        connect_loop(name, home, user_home, rx).await;
+        tokio::spawn(scanner(home.clone(), user_home.clone(), tx));
+        connect_loop(key.hub, key.token, home, user_home, rx).await;
         Ok(())
     };
     tokio::select! {
@@ -129,8 +212,9 @@ pub async fn run(hub: Option<String>, name: Option<String>) -> io::Result<()> {
 }
 
 /// Conecta con el hub y, cada vez que se corta, vuelve a intentarlo. No termina nunca.
-pub async fn connect_loop(
-    name: String,
+async fn connect_loop(
+    hub: String,
+    token: String,
     home: PathBuf,
     user_home: PathBuf,
     mut snap: watch::Receiver<Snapshot>,
@@ -143,19 +227,36 @@ pub async fn connect_loop(
             last_status = status;
         }
     };
+    // Uno para todas las conexiones: una reconexión no reinicia la cuenta de subidas.
+    let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
+    let url = ws_url(&hub);
     loop {
-        let addr = snap.borrow().hub.clone();
-        let url = ws_url(&addr);
         // El hub solo nos manda órdenes cortas: no hay por qué aceptar mensajes grandes.
         let limits = WebSocketConfig::default()
             .max_message_size(Some(1 << 20))
             .max_frame_size(Some(1 << 20));
-        let attempt = connect_async_with_config(url.as_str(), Some(limits), false);
-        match timeout(Duration::from_secs(5), attempt).await {
+        let mut request = match url.as_str().into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                say(format!("dirección del hub no válida ({url}): {e}"));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            request.headers_mut().insert("authorization", value);
+        }
+        match timeout(
+            Duration::from_secs(5),
+            connect_async_with_config(request, Some(limits), false),
+        )
+        .await
+        {
             Ok(Ok((ws, _))) => {
                 say(format!("conectado a {url}"));
                 let started = Instant::now();
-                let reason = session(ws, &name, &addr, (&home, &user_home), &mut snap).await;
+                let reason =
+                    session(ws, &hub, &token, (&home, &user_home), &uploads, &mut snap).await;
                 say(format!("conexión cerrada: {reason}"));
                 // Solo una conexión que aguantó cuenta como buena. Si no, dos agentes con el
                 // mismo nombre se echarían el uno al otro cada segundo.
@@ -163,16 +264,17 @@ pub async fn connect_loop(
                     wait = 1;
                 }
             }
+            Ok(Err(WsError::Http(res))) if res.status() == 401 => {
+                say("el hub no reconoce este equipo (¿lo olvidaste con `rede forget`?): vuelve a emparejarlo con `rede join`".into());
+            }
             Ok(Err(e)) => say(format!(
                 "el hub no responde en {url} ({e}). Sigo intentándolo"
             )),
             Err(_) => say(format!("el hub no responde en {url}. Sigo intentándolo")),
         }
-        // Espera creciente (1, 2, 4, 8, 10 s), salvo que cambie la dirección del hub.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(wait)) => wait = (wait * 2).min(10),
-            Ok(_) = snap.wait_for(|s| s.hub != addr) => wait = 1,
-        }
+        // Espera creciente (1, 2, 4, 8, 10 s).
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(10);
     }
 }
 
@@ -193,13 +295,13 @@ async fn say_to(ws: &mut Socket, msg: &AgentMsg) -> Result<(), String> {
 /// Atiende una conexión hasta que se corta. Devuelve el motivo.
 async fn session(
     mut ws: Socket,
-    name: &str,
-    addr: &str,
+    hub: &str,
+    token: &str,
     (home, user_home): (&Path, &Path),
+    uploads: &Arc<Semaphore>,
     snap: &mut watch::Receiver<Snapshot>,
 ) -> String {
     let hello = AgentMsg::Hello {
-        name: name.to_owned(),
         hash: snap.borrow().hash.clone(),
     };
     if let Err(e) = say_to(&mut ws, &hello).await {
@@ -221,13 +323,7 @@ async fn session(
                 if last_heard.elapsed() > DEAD_AFTER {
                     return "el hub lleva 35 s sin contestar".into();
                 }
-                let (hub, hash) = {
-                    let s = snap.borrow_and_update();
-                    (s.hub.clone(), s.hash.clone())
-                };
-                if hub != addr {
-                    return "ha cambiado la dirección del hub".into();
-                }
+                let hash = snap.borrow_and_update().hash.clone();
                 match say_to(&mut ws, &AgentMsg::Beat { hash }).await {
                     // El ping obliga al hub a contestar: así notamos una conexión muerta.
                     Ok(()) => send(&mut ws, Message::Ping(Default::default())).await,
@@ -249,12 +345,16 @@ async fn session(
                             say_to(&mut ws, &index).await
                         }
                         Ok(HubMsg::Fetch(fetch)) => {
+                            // Sin plaza libre se contesta 503 en vez de abrir otro archivo.
+                            let permit = uploads.clone().try_acquire_owned().ok();
                             // En su propia tarea: una descarga larga no puede parar los latidos.
                             tokio::spawn(upload::run(
-                                host_port(addr).to_owned(),
+                                host_port(hub).to_owned(),
+                                token.to_owned(),
                                 home.to_owned(),
                                 user_home.to_owned(),
                                 fetch,
+                                permit,
                             ));
                             Ok(())
                         }
@@ -291,5 +391,13 @@ mod tests {
             assert_eq!(ws_url(addr), "ws://10.42.0.1:7070/api/agent");
         }
         assert_eq!(ws_url("https://pi"), "https://pi/api/agent");
+    }
+
+    #[test]
+    fn sin_emparejar_dice_que_hacer() {
+        let t = tempfile::tempdir().unwrap();
+        let e = read_key(t.path()).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.to_string().contains("rede join"), "{e}");
     }
 }

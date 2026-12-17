@@ -1,7 +1,7 @@
 //! Puente de descargas: el navegador pide por `/dl`, el agente entrega por `/upload`
 //! y el hub conecta un cuerpo con el otro sin guardar nada.
 
-use super::{Shared, rel_ok, validate_name};
+use super::{AgentName, Shared, rel_ok, validate_name};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -19,6 +19,10 @@ const AGENT_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 
 const STALL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Pending {
+    /// El equipo al que se le pidió. Solo ese puede entregar el archivo.
+    pub(crate) device: String,
+    /// La conexión a la que se le pidió: si se corta (o se olvida el equipo), se corta la descarga.
+    conn_id: u64,
     tx: oneshot::Sender<Response>,
     /// Plaza de descarga. Viaja con la respuesta y se libera cuando esta termina.
     slot: OwnedSemaphorePermit,
@@ -71,7 +75,8 @@ pub(crate) async fn download(
     {
         let mut hub = state.lock().await;
         hub.pending.retain(|_, p| !p.tx.is_closed());
-        let Some(orders) = hub.conns.get(&device).map(|c| c.orders.clone()) else {
+        let Some((orders, conn_id)) = hub.conns.get(&device).map(|c| (c.orders.clone(), c.id))
+        else {
             return if hub.devices.contains_key(&device) {
                 (StatusCode::SERVICE_UNAVAILABLE, "ese equipo está apagado").into_response()
             } else {
@@ -85,7 +90,13 @@ pub(crate) async fn download(
             )
                 .into_response();
         };
-        hub.pending.insert(req_id.clone(), Pending { tx, slot });
+        let pending = Pending {
+            device: device.clone(),
+            conn_id,
+            tx,
+            slot,
+        };
+        hub.pending.insert(req_id.clone(), pending);
         let fetch = Fetch {
             req_id: req_id.clone(),
             share,
@@ -123,6 +134,8 @@ pub(crate) async fn download(
 
 pub(crate) async fn upload(
     State(state): State<Shared>,
+    // El extractor identifica al equipo antes de leer ni un byte del cuerpo.
+    AgentName(name, _): AgentName,
     Path(req_id): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -130,26 +143,39 @@ pub(crate) async fn upload(
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // Sacarlo del mapa es lo que hace que un req_id valga una sola vez.
-    let Some(pending) = state.lock().await.pending.remove(&req_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let pending = {
+        let mut hub = state.lock().await;
+        // Si el pedido era de otro equipo, no se toca: el verdadero todavía puede entregarlo.
+        if hub.pending.get(&req_id).is_none_or(|p| p.device != name) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // Sacarlo del mapa es lo que hace que un req_id valga una sola vez.
+        hub.pending
+            .remove(&req_id)
+            .expect("acabamos de comprobar que está")
     };
+    let Pending {
+        device,
+        conn_id,
+        tx: reply,
+        slot,
+    } = pending;
     let status = headers
         .get("x-rede-status")
         .and_then(|v| v.to_str().ok()?.parse::<u16>().ok())
-        .filter(|s| [200, 206, 403, 404, 416].contains(s))
+        .filter(|s| [200, 206, 403, 404, 416, 503].contains(s))
         .and_then(|s| StatusCode::from_u16(s).ok());
     let length = headers
         .get(header::CONTENT_LENGTH)
         .filter(|v| v.to_str().is_ok_and(|v| v.parse::<u64>().is_ok()));
     let (Some(status), Some(length)) = (status, length) else {
-        let _ = pending.tx.send(StatusCode::BAD_GATEWAY.into_response());
+        let _ = reply.send(StatusCode::BAD_GATEWAY.into_response());
         return StatusCode::BAD_REQUEST.into_response();
     };
 
     // Como mucho 4 trozos en memoria: si el navegador va lento, se deja de leer del agente.
     let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(4);
-    let chunks = stream::unfold((rx, pending.slot), |(mut rx, slot)| async move {
+    let chunks = stream::unfold((rx, slot), |(mut rx, slot)| async move {
         rx.recv().await.map(|item| (item, (rx, slot)))
     });
     let mut res = Response::new(Body::from_stream(chunks));
@@ -160,14 +186,28 @@ pub(crate) async fn upload(
         res.headers_mut()
             .insert(header::CONTENT_RANGE, range.clone());
     }
-    if pending.tx.send(res).is_err() {
+    if reply.send(res).is_err() {
         return StatusCode::GONE.into_response();
     }
 
     // shortcut: un navegador que deja de leer sin cerrar retiene su plaza, hyper no tiene
     // timeout de escritura. El agente sí se libera aquí.
     let mut data = body.into_data_stream();
+    let mut checked = tokio::time::Instant::now();
     while let Ok(Some(item)) = timeout(STALL, data.next()).await {
+        // Si el equipo se olvida (o se reconecta) a mitad de descarga, se corta aquí.
+        if checked.elapsed() >= Duration::from_secs(1) {
+            checked = tokio::time::Instant::now();
+            if state
+                .lock()
+                .await
+                .conns
+                .get(&device)
+                .is_none_or(|c| c.id != conn_id)
+            {
+                break;
+            }
+        }
         let failed = item.is_err();
         if !matches!(timeout(STALL, tx.send(item)).await, Ok(Ok(()))) || failed {
             break;
@@ -180,68 +220,12 @@ pub(crate) async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{load, router};
-    use futures_util::SinkExt;
-    use rede_core::protocol::AgentMsg;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use crate::testutil::*;
+    use crate::{AgentMsg, Device};
+    use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-    fn run(f: impl Future<Output = ()>) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            timeout(Duration::from_secs(20), f)
-                .await
-                .expect("test colgado")
-        });
-    }
-
-    async fn start(dir: &std::path::Path) -> (Shared, u16) {
-        let state = load(dir.to_owned()).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let app = router(state.clone(), port);
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        (state, port)
-    }
-
-    async fn http(port: u16, method: &str, path: &str, extra: &str, body: &str) -> String {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
-             Content-Length: {}\r\n{extra}\r\n{body}",
-            body.len()
-        );
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out).await;
-        String::from_utf8_lossy(&out).to_lowercase()
-    }
-
-    type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-    async fn fake_agent(state: &Shared, port: u16) -> Ws {
-        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/api/agent"))
-            .await
-            .unwrap();
-        let hello = AgentMsg::Hello {
-            name: "pc".into(),
-            hash: "h".into(),
-        };
-        ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
-            .await
-            .unwrap();
-        while !state.lock().await.conns.contains_key("pc") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        ws
-    }
-
-    async fn next_fetch(ws: &mut Ws) -> Fetch {
+    async fn next_fetch(ws: &mut Client) -> Fetch {
         loop {
             if let Message::Text(t) = ws.next().await.unwrap().unwrap()
                 && let Ok(HubMsg::Fetch(f)) = serde_json::from_str(&t)
@@ -249,6 +233,23 @@ mod tests {
                 return f;
             }
         }
+    }
+
+    /// Un equipo emparejado y conectado, y un navegador con sesión.
+    async fn setup(home: &std::path::Path) -> (Shared, u16, Client, String, String) {
+        let (state, port) = start(home).await;
+        let cookie = cookie(&state, port).await;
+        let token = pair(&state, "pc").await;
+        let mut ws = ws(port, Some(&token)).await.unwrap();
+        ws.send(Message::text(
+            serde_json::to_string(&AgentMsg::Hello { hash: "h".into() }).unwrap(),
+        ))
+        .await
+        .unwrap();
+        while !state.lock().await.conns.contains_key("pc") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (state, port, ws, cookie, token)
     }
 
     #[test]
@@ -266,7 +267,8 @@ mod tests {
     fn rutas_malas_y_peticiones_de_otras_webs() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let (_state, port) = start(t.path()).await;
+            let (state, port) = start(t.path()).await;
+            let cookie = cookie(&state, port).await;
             for path in [
                 "/dl/pc/docs/../../etc/passwd",
                 "/dl/pc/docs/..%2F..%2Fetc%2Fpasswd",
@@ -274,20 +276,17 @@ mod tests {
                 "/dl/pc/docs/a%00b",
                 "/dl/pc/docs/.env",
             ] {
-                let res = http(port, "GET", path, "", "").await;
+                let res = http(port, "GET", path, &cookie, "").await;
                 assert!(res.starts_with("http/1.1 403"), "{path}: {res}");
             }
-            let res = http(
-                port,
-                "GET",
-                "/dl/pc/docs/a",
-                "Sec-Fetch-Site: cross-site\r\n",
-                "",
-            )
-            .await;
+            let cross = format!("{cookie}Sec-Fetch-Site: cross-site\r\n");
+            let res = http(port, "GET", "/dl/pc/docs/a", &cross, "").await;
             assert!(res.starts_with("http/1.1 403"), "{res}");
-            let res = http(port, "GET", "/dl/pc/docs/a", "", "").await;
+            let res = http(port, "GET", "/dl/pc/docs/a", &cookie, "").await;
             assert!(res.starts_with("http/1.1 404"), "{res}");
+            // Sin sesión no se llega ni a comprobar la ruta.
+            let res = http(port, "GET", "/dl/pc/docs/a", "", "").await;
+            assert!(res.starts_with("http/1.1 401"), "{res}");
         });
     }
 
@@ -295,13 +294,15 @@ mod tests {
     fn equipo_apagado() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            std::fs::write(
-                t.path().join("pc.json"),
-                r#"{"hash":"h","last_seen":0,"shares":{}}"#,
-            )
-            .unwrap();
-            let (_state, port) = start(t.path()).await;
-            let res = http(port, "GET", "/dl/pc/docs/a", "", "").await;
+            let (state, port) = start(t.path()).await;
+            let cookie = cookie(&state, port).await;
+            let device = Device {
+                hash: "h".into(),
+                last_seen: 0,
+                shares: Default::default(),
+            };
+            state.lock().await.devices.insert("pc".into(), device);
+            let res = http(port, "GET", "/dl/pc/docs/a", &cookie, "").await;
             assert!(res.starts_with("http/1.1 503"), "{res}");
         });
     }
@@ -310,26 +311,37 @@ mod tests {
     fn puente_y_req_id_de_un_solo_uso() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let (state, port) = start(t.path()).await;
-            let mut ws = fake_agent(&state, port).await;
-            let browser = tokio::spawn(http(port, "GET", "/dl/pc/docs/a.html", "", ""));
+            let (state, port, mut ws, cookie, token) = setup(t.path()).await;
+            let otro = pair(&state, "otro").await;
+            let sent = cookie.clone();
+            let browser =
+                tokio::spawn(
+                    async move { http(port, "GET", "/dl/pc/docs/a.html", &sent, "").await },
+                );
             let f = next_fetch(&mut ws).await;
             assert_eq!(
                 (f.share.as_str(), f.path.as_str(), f.req_id.len()),
                 ("docs", "a.html", 32)
             );
             let upload = format!("/upload/{}", f.req_id);
-            let ok = "x-rede-status: 200\r\n";
+            let auth = |t: &str| format!("x-rede-status: 200\r\nAuthorization: Bearer {t}\r\n");
+
             let res = http(
                 port,
                 "POST",
                 &upload,
-                "Origin: http://evil.example\r\n",
+                &format!("{}Origin: http://evil.example\r\n", auth(&token)),
                 "malo",
             )
             .await;
             assert!(res.starts_with("http/1.1 403"), "{res}");
-            let res = http(port, "POST", &upload, ok, "hola").await;
+            let res = http(port, "POST", &upload, "x-rede-status: 200\r\n", "malo").await;
+            assert!(res.starts_with("http/1.1 401"), "sin pase: {res}");
+            // Otro equipo, con su pase de verdad, no puede entregar este pedido…
+            let res = http(port, "POST", &upload, &auth(&otro), "falso").await;
+            assert!(res.starts_with("http/1.1 404"), "otro equipo: {res}");
+            // …y eso no lo ha gastado: el equipo verdadero todavía puede.
+            let res = http(port, "POST", &upload, &auth(&token), "hola").await;
             assert!(res.starts_with("http/1.1 204"), "{res}");
             let got = browser.await.unwrap();
             for needle in [
@@ -343,7 +355,7 @@ mod tests {
             ] {
                 assert!(got.contains(needle), "falta {needle}: {got}");
             }
-            let res = http(port, "POST", &upload, ok, "otra").await;
+            let res = http(port, "POST", &upload, &auth(&token), "otra").await;
             assert!(res.starts_with("http/1.1 404"), "{res}");
         });
     }
@@ -352,9 +364,8 @@ mod tests {
     fn agente_que_no_contesta() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let (state, port) = start(t.path()).await;
-            let _ws = fake_agent(&state, port).await;
-            let res = http(port, "GET", "/dl/pc/docs/a", "", "").await;
+            let (state, port, _ws, cookie, _token) = setup(t.path()).await;
+            let res = http(port, "GET", "/dl/pc/docs/a", &cookie, "").await;
             assert!(res.starts_with("http/1.1 504"), "{res}");
             let hub = state.lock().await;
             assert!(hub.pending.is_empty());

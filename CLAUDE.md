@@ -52,8 +52,8 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
 - **Rutas**: canonicalizar, comprobar que siguen dentro de la carpeta compartida, rechazar symlinks y dotfiles. Con tests.
 - **`unshare` es inmediato**: cada descarga se valida contra la config actual, nunca contra el índice.
 - **Streaming siempre**: nunca cargar un archivo entero en memoria.
-- **Auth en hub y agentes**: un token por equipo. Un `req_id` de subida solo lo puede usar el equipo al que se le pidió.
-- **Sin auth, solo `127.0.0.1`.** No escuchar en la LAN hasta que la fase 4 esté hecha.
+- **Auth en hub y agentes**: un pase por equipo (el hub solo guarda su hash; el nombre del equipo sale del pase, nunca del JSON). Un `req_id` de subida solo lo puede usar el equipo al que se le pidió. La web va con contraseña (Argon2) y cookie `HttpOnly; SameSite=Strict`.
+- **El hub solo escucha en `127.0.0.1`** hasta la fase 5. La auth (fase 4) ya existe, pero el tráfico va en claro por HTTP: no exponerlo fuera de la LAN de casa / Tailscale.
 - **Los archivos compartidos no son de fiar en el navegador**: servirlos con `X-Content-Type-Options: nosniff` y sin ejecutar HTML/SVG en el origen del hub.
 - **v1 es de solo lectura.**
 - **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.

@@ -65,7 +65,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: conexiones persistentes, reconexión. Prueba: reiniciar el hub y ver volver al agente.
 - [x] **3. Descargas** en streaming con Range.
       Aprendes: streaming, códigos 206 y 504. Prueba: `curl -r 0-99 -i ...`; `curl --path-as-is .../../../etc/passwd` debe dar 403.
-- [ ] **4. Auth**: token por equipo (`rede join`) y login en la web.
+- [x] **4. Auth**: token por equipo (`rede join`) y login en la web.
       Aprendes: tokens, hashing, cookies. Prueba: `curl` sin token da 401.
 - [ ] **5. Web** embebida, ya con auth; a partir de aquí se puede escuchar en la LAN.
       Aprendes: HTML/JS mínimo, MIME. Prueba: abrirla en el móvil y ver un vídeo.
@@ -84,7 +84,10 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
   (el `hub.json` de la fase 1 ya no se usa).
 - El `POST /upload` del agente usa `hyper` directamente (ya venía con axum), no `reqwest`.
 - Fase 4: guardar el equipo en `download::Pending` y compararlo con el del token en `/upload`.
-- Fase 4: la cookie de sesión tiene que ser `SameSite=Strict` (Safari 14 no manda `Sec-Fetch-Site`).
+- Fase 5 (hecho en la 4: cookie `SameSite=Strict`). Pendiente al escuchar en la LAN: el bloqueo de login
+  es global (cualquiera puede bloquear al dueño) y el código de emparejamiento se quema por intentos sin
+  mirar la IP: contar por IP. `/logout` debería rechazar un `Origin` ajeno (Safari 14 no manda `Sec-Fetch-Site`).
+- Fase 6: el pase y la contraseña viajan en claro por HTTP; el agente no comprueba la identidad del hub.
 - Fase 4/5: límite propio de subidas simultáneas en el agente; hoy solo limita el hub.
 - Fase 5: tipos MIME reales e `inline` para ver vídeo (manteniendo CSP `sandbox` en `/dl`). ETag e `If-Range`.
 - Fase 4: el nombre del equipo sale del token, no del JSON. Auth como middleware, antes de leer el cuerpo.

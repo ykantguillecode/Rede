@@ -9,12 +9,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct Config {
-    /// Nombre con el que este equipo aparece en el hub.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Dirección del hub al que llama el agente.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hub: Option<String>,
     #[serde(default)]
     pub shares: BTreeMap<String, PathBuf>,
 }
@@ -295,30 +289,12 @@ mod tests {
         add(&mut c, &e, &e.user.join("docs"), None).unwrap();
         let mut editada = Config {
             shares: c.shares.clone(),
-            ..Default::default()
         };
         editada.shares.insert("casa".into(), e.user.clone());
         editada.shares.insert("claves".into(), e.user.join(".ssh"));
         editada.shares.insert("a/b".into(), e.user.join("docs"));
         editada.save(&e.home).unwrap();
         assert_eq!(Config::load(&e.home, &e.user).unwrap(), c);
-    }
-
-    #[test]
-    fn compartir_no_borra_nombre_ni_hub() {
-        let e = env();
-        fs::create_dir(&e.home).unwrap();
-        fs::write(
-            e.home.join("config.toml"),
-            "name = \"mac\"\nhub = \"10.42.0.1:7070\"",
-        )
-        .unwrap();
-        let mut c = Config::load(&e.home, &e.user).unwrap();
-        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
-        c.save(&e.home).unwrap();
-        let c = Config::load(&e.home, &e.user).unwrap();
-        assert_eq!(c.name.as_deref(), Some("mac"));
-        assert_eq!(c.hub.as_deref(), Some("10.42.0.1:7070"));
     }
 
     #[test]

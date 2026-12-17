@@ -1,14 +1,12 @@
-//! Descargas de extremo a extremo: hub y agente de verdad, archivos de verdad.
+//! Descargas de extremo a extremo: hub y agente de verdad, emparejados y con sesión de verdad.
 
-use rede_agent::{Snapshot, connect_loop};
 use rede_core::config::Config;
-use rede_core::protocol::Shares;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 struct World {
@@ -17,10 +15,21 @@ struct World {
     user: PathBuf,
     docs: PathBuf,
     port: u16,
+    cookie: String,
     stop: Option<oneshot::Sender<()>>,
     hub: tokio::task::JoinHandle<()>,
-    agent: tokio::task::JoinHandle<()>,
-    _snap: watch::Sender<Snapshot>,
+    agent: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn raw(port: u16, request: &str) -> Vec<u8> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    timeout(Duration::from_secs(30), s.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    out
 }
 
 async fn open(port: u16, method: &str, path: &str, extra: &str) -> TcpStream {
@@ -33,17 +42,14 @@ async fn open(port: u16, method: &str, path: &str, extra: &str) -> TcpStream {
 }
 
 /// (código, cabeceras en minúsculas, cuerpo)
-async fn http(port: u16, method: &str, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
-    let mut s = open(port, method, path, extra).await;
-    let mut out = Vec::new();
-    timeout(Duration::from_secs(30), s.read_to_end(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
+fn parse(out: Vec<u8>) -> (u16, String, Vec<u8>) {
     let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&out[..split]).to_lowercase();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, head, out[split + 4..].to_vec())
+    (
+        head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head,
+        out[split + 4..].to_vec(),
+    )
 }
 
 async fn world() -> World {
@@ -51,6 +57,7 @@ async fn world() -> World {
     let user = t.path().canonicalize().unwrap().join("user");
     let docs = user.join("docs");
     fs::create_dir_all(&docs).unwrap();
+    // El hub y el agente comparten carpeta, como cuando corren en el mismo equipo.
     let home = user.join(".rede");
     let mut cfg = Config::default();
     cfg.add_share(&home, &user, &docs, None).unwrap();
@@ -59,18 +66,47 @@ async fn world() -> World {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (stop, stopped) = oneshot::channel::<()>();
-    let dir = home.join("devices");
+    let hub_home = home.clone();
     let hub = tokio::spawn(async move {
-        rede_hub::serve_on(listener, dir, async {
+        rede_hub::serve_on(listener, hub_home, async {
             let _ = stopped.await;
         })
         .await
         .unwrap();
     });
-    let (snap, rx) = watch::channel(Snapshot::new(format!("127.0.0.1:{port}"), Shares::new()));
-    let agent = tokio::spawn(connect_loop("pc".into(), home.clone(), user.clone(), rx));
+
+    rede_hub::auth::set_password(&home, "correcta-123").unwrap();
+    let code = rede_hub::auth::issue_code(&home).unwrap();
+    rede_agent::join(
+        &home,
+        &format!("127.0.0.1:{port}"),
+        Some("pc".into()),
+        &code,
+    )
+    .await
+    .unwrap();
+    let agent = tokio::spawn(rede_agent::run_in(home.clone(), user.clone()));
+    sleep(Duration::from_millis(1200)).await; // el hub relee hub-auth.json cada segundo
+
+    let body = "password=correcta-123";
+    let login = format!(
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let reply = String::from_utf8_lossy(&raw(port, &login).await).to_lowercase();
+    let value = reply
+        .split("set-cookie: ")
+        .nth(1)
+        .expect("sin cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie = format!("Cookie: {value}\r\n");
+
     timeout(Duration::from_secs(10), async {
-        while !String::from_utf8_lossy(&http(port, "GET", "/api/devices", "").await.2)
+        while !String::from_utf8_lossy(&raw_get(port, "/api/devices", &cookie).await.2)
             .contains(r#""online":true"#)
         {
             sleep(Duration::from_millis(50)).await;
@@ -84,10 +120,35 @@ async fn world() -> World {
         user,
         docs,
         port,
+        cookie,
         stop: Some(stop),
         hub,
         agent,
-        _snap: snap,
+    }
+}
+
+async fn raw_get(port: u16, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
+    );
+    parse(raw(port, &req).await)
+}
+
+impl World {
+    /// Una petición del navegador, ya con sesión.
+    async fn http(&self, method: &str, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
+        let extra = format!("{}{extra}", self.cookie);
+        let mut s = open(self.port, method, path, &extra).await;
+        let mut out = Vec::new();
+        timeout(Duration::from_secs(30), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        parse(out)
+    }
+
+    async fn start(&self, path: &str) -> TcpStream {
+        open(self.port, "GET", path, &self.cookie).await
     }
 }
 
@@ -103,7 +164,7 @@ async fn descarga_entera_y_por_trozos() {
     let w = world().await;
     let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
     fs::write(w.docs.join("video.bin"), &data).unwrap();
-    let get = |extra: &'static str| http(w.port, "GET", "/dl/pc/docs/video.bin", extra);
+    let get = |extra: &'static str| w.http("GET", "/dl/pc/docs/video.bin", extra);
 
     let (status, _, body) = get("").await;
     assert_eq!(status, 200);
@@ -127,9 +188,25 @@ async fn descarga_entera_y_por_trozos() {
     let (status, _, body) = get("Range: bytes=0-1,5-6\r\n").await;
     assert_eq!((status, body.len()), (200, data.len()));
 
-    let (status, head, body) = http(w.port, "HEAD", "/dl/pc/docs/video.bin", "").await;
+    let (status, head, body) = w.http("HEAD", "/dl/pc/docs/video.bin", "").await;
     assert_eq!((status, body.len()), (200, 0));
     assert!(head.contains("content-length: 5000000"), "{head}");
+}
+
+#[tokio::test]
+async fn sin_sesion_no_se_descarga_nada() {
+    let w = world().await;
+    fs::write(w.docs.join("secreto.txt"), "no").unwrap();
+    let (status, _, body) = raw_get(w.port, "/dl/pc/docs/secreto.txt", "").await;
+    assert_eq!(status, 401);
+    assert!(!String::from_utf8_lossy(&body).contains("no\n"));
+    let (status, ..) = raw_get(
+        w.port,
+        "/dl/pc/docs/secreto.txt",
+        "Cookie: rede_session=inventada\r\n",
+    )
+    .await;
+    assert_eq!(status, 401);
 }
 
 #[tokio::test]
@@ -138,9 +215,10 @@ async fn lo_que_se_niega() {
     fs::write(w.docs.join("canción.txt"), "la la").unwrap();
     fs::write(w.user.join("secreto.txt"), "no").unwrap();
     std::os::unix::fs::symlink(w.user.join("secreto.txt"), w.docs.join("atajo")).unwrap();
-    let status = |path: &'static str| async move { http(w.port, "GET", path, "").await.0 };
+    let world = &w;
+    let status = |path: &'static str| async move { world.http("GET", path, "").await.0 };
 
-    let (code, _, body) = http(w.port, "GET", "/dl/pc/docs/canci%C3%B3n.txt", "").await;
+    let (code, _, body) = w.http("GET", "/dl/pc/docs/canci%C3%B3n.txt", "").await;
     assert_eq!((code, &body[..]), (200, "la la".as_bytes()));
     assert_eq!(status("/dl/pc/docs/../secreto.txt").await, 403);
     assert_eq!(status("/dl/pc/docs/..%2Fsecreto.txt").await, 403);
@@ -169,7 +247,7 @@ async fn cancelar_suelta_el_archivo_y_la_plaza() {
     };
     // Más veces que plazas de descarga hay: si alguna no se liberase, acabaría en 503.
     for _ in 0..10 {
-        let mut s = open(w.port, "GET", "/dl/pc/docs/grande.bin", "").await;
+        let mut s = w.start("/dl/pc/docs/grande.bin").await;
         let mut start = [0u8; 4096];
         s.read_exact(&mut start).await.unwrap();
         assert!(start.starts_with(b"HTTP/1.1 200"));
@@ -192,7 +270,7 @@ async fn unshare_corta_una_descarga_en_marcha() {
         .unwrap()
         .set_len(SIZE as u64)
         .unwrap();
-    let mut s = open(w.port, "GET", "/dl/pc/docs/grande.bin", "").await;
+    let mut s = w.start("/dl/pc/docs/grande.bin").await;
     let mut buf = vec![0u8; 64 << 10];
     s.read_exact(&mut buf[..4096]).await.unwrap();
     assert!(buf.starts_with(b"HTTP/1.1 200"));
@@ -214,13 +292,61 @@ async fn unshare_corta_una_descarga_en_marcha() {
 }
 
 #[tokio::test]
+async fn olvidar_el_equipo_corta_una_descarga_en_marcha() {
+    let w = world().await;
+    const SIZE: usize = 256 << 20;
+    fs::File::create(w.docs.join("grande.bin"))
+        .unwrap()
+        .set_len(SIZE as u64)
+        .unwrap();
+    let mut s = w.start("/dl/pc/docs/grande.bin").await;
+    let mut buf = vec![0u8; 64 << 10];
+    s.read_exact(&mut buf[..4096]).await.unwrap();
+
+    rede_hub::auth::forget(&w.home, "pc").unwrap(); // lo que hace `rede forget pc`
+    sleep(Duration::from_millis(3000)).await;
+
+    let mut received = 4096;
+    timeout(Duration::from_secs(20), async {
+        while let Ok(n @ 1..) = s.read(&mut buf).await {
+            received += n;
+        }
+    })
+    .await
+    .expect("la conexión no se cerró");
+    assert!(received < SIZE, "se descargó entero a pesar del forget");
+    let (_, _, body) = w.http("GET", "/api/devices", "").await;
+    assert_eq!(String::from_utf8_lossy(&body), "[]");
+}
+
+#[tokio::test]
+async fn el_agente_limita_sus_subidas() {
+    let w = world().await;
+    fs::File::create(w.docs.join("grande.bin"))
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    // Cuatro descargas que no se leen: el agente tiene cuatro subidas abiertas.
+    let mut open_ones = Vec::new();
+    for _ in 0..4 {
+        let mut s = w.start("/dl/pc/docs/grande.bin").await;
+        let mut start = [0u8; 4096];
+        s.read_exact(&mut start).await.unwrap();
+        open_ones.push(s);
+    }
+    let (status, ..) = w.http("GET", "/dl/pc/docs/grande.bin", "").await;
+    assert_eq!(status, 503, "la quinta debía rechazarse");
+    drop(open_ones);
+}
+
+#[tokio::test]
 async fn el_hub_se_apaga_con_una_descarga_a_medias() {
     let mut w = world().await;
     fs::File::create(w.docs.join("grande.bin"))
         .unwrap()
         .set_len(64 << 20)
         .unwrap();
-    let mut s = open(w.port, "GET", "/dl/pc/docs/grande.bin", "").await;
+    let mut s = w.start("/dl/pc/docs/grande.bin").await;
     let mut start = [0u8; 4096];
     s.read_exact(&mut start).await.unwrap();
     // El cliente deja de leer pero no cierra.

@@ -15,9 +15,8 @@ pub struct FileEntry {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
-    /// Primer mensaje de cada conexión.
+    /// Primer mensaje de cada conexión. El nombre del equipo no viaja: el hub lo saca del pase.
     Hello {
-        name: String,
         hash: String,
     },
     /// "Sigo aquí, y la huella de mi índice es esta".
@@ -57,11 +56,8 @@ mod tests {
     fn formato_en_el_cable() {
         for (msg, json) in [
             (
-                AgentMsg::Hello {
-                    name: "mac".into(),
-                    hash: "a3".into(),
-                },
-                r#"{"type":"hello","name":"mac","hash":"a3"}"#,
+                AgentMsg::Hello { hash: "a3".into() },
+                r#"{"type":"hello","hash":"a3"}"#,
             ),
             (
                 AgentMsg::Beat { hash: "a3".into() },
