@@ -1,0 +1,4 @@
+#!/bin/sh
+# Bloquea el commit si lo que se va a guardar parece contener tokens o claves.
+command -v gitleaks >/dev/null || { echo "Falta gitleaks: sin él no se escanean secretos." >&2; exit 1; }
+exec gitleaks git --pre-commit --staged --redact --no-banner

@@ -45,6 +45,8 @@ cargo fmt
 cargo run -p rede -- <subcomando>
 ```
 
+Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath .githooks` (escaneo de secretos antes de cada commit).
+
 ## Reglas que no se negocian
 
 - **Rutas**: canonicalizar, comprobar que siguen dentro de la carpeta compartida, rechazar symlinks y dotfiles. Con tests.
@@ -59,6 +61,7 @@ cargo run -p rede -- <subcomando>
 ## Plataformas
 
 - Linux x86_64 (máquina de desarrollo, Ubuntu) y macOS 11 Big Sur x86_64 (hackintosh).
+- El hub acabará en una Raspberry Pi 4B (Linux aarch64, 4 GB de RAM): tiene que ser ligero.
 - La versión de Mac se compila en el propio Mac; no intentes compilación cruzada desde Linux.
 - Usa `rustls`, no OpenSSL. Web con HTML/CSS/JS sencillo: el WebKit de Big Sur es antiguo.
 - macOS guarda nombres de archivo en Unicode NFD: prueba con tildes.

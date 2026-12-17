@@ -1,0 +1,316 @@
+//! Qué carpetas comparte este equipo. Vive en `~/.rede/config.toml`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct Config {
+    #[serde(default)]
+    pub shares: BTreeMap<String, PathBuf>,
+}
+
+fn invalid(why: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, why.into())
+}
+
+pub fn user_home() -> io::Result<PathBuf> {
+    std::env::home_dir()
+        .ok_or_else(|| invalid("no encuentro tu carpeta personal"))?
+        .canonicalize()
+}
+
+/// `$REDE_HOME` si está definida (útil para probar), si no `~/.rede`.
+pub fn rede_home() -> io::Result<PathBuf> {
+    match std::env::var_os("REDE_HOME") {
+        Some(p) => Ok(p.into()),
+        None => Ok(user_home()?.join(".rede")),
+    }
+}
+
+/// El nombre acabará siendo un trozo de una URL.
+pub fn validate_name(name: &str) -> io::Result<()> {
+    let ok = (1..=64).contains(&name.chars().count())
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "nombre no válido: {name:?}. Usa letras, números, - o _ (puedes elegirlo con --name)"
+        )))
+    }
+}
+
+/// Bloqueo exclusivo, hasta que se suelte el `File`. Hay que tenerlo durante todo el
+/// cargar-modificar-guardar, o un `share` simultáneo puede deshacer un `unshare`.
+pub fn lock(home: &Path) -> io::Result<File> {
+    create_home(home)?;
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(home.join("config.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// `dir` debe ser canónica y `home` también.
+fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute() || user_home.starts_with(dir) {
+        return Err(invalid(format!(
+            "{} incluye toda tu carpeta personal o no es absoluta; comparte una carpeta más concreta",
+            dir.display()
+        )));
+    }
+    // safe_open solo mira dentro del share, así que ~/.ssh hay que pararlo aquí.
+    let visible = dir.strip_prefix(user_home).unwrap_or(dir);
+    if visible.components().any(|c| is_hidden(c.as_os_str())) {
+        return Err(invalid(format!("{} es una carpeta oculta", dir.display())));
+    }
+    let contains_home = home
+        .strip_prefix(dir)
+        .is_ok_and(|rest| !rest.components().any(|c| is_hidden(c.as_os_str())));
+    if dir.starts_with(home) || contains_home {
+        return Err(invalid("esa carpeta expondría la configuración de Rede"));
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Vuelve a validar lo leído: el archivo se puede haber editado a mano.
+    pub fn load(home: &Path, user_home: &Path) -> io::Result<Config> {
+        let mut cfg: Config = match fs::read_to_string(home.join("config.toml")) {
+            Ok(s) => toml::from_str(&s).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(e),
+        };
+        let home = home.canonicalize()?;
+        cfg.shares.retain(|name, dir| {
+            // Si la carpeta ya no existe se comprueba tal cual; safe_open no la abrirá.
+            let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let checked = validate_name(name).and_then(|_| check_dir(&home, user_home, &real));
+            if let Err(e) = &checked {
+                eprintln!("aviso: ignoro la carpeta compartida {name:?}: {e}");
+            }
+            checked.is_ok()
+        });
+        Ok(cfg)
+    }
+
+    /// Escribe en un temporal y lo renombra: un corte a medias no deja la config rota.
+    pub fn save(&self, home: &Path) -> io::Result<()> {
+        create_home(home)?;
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        let tmp = home.join(format!("config.toml.tmp.{}", std::process::id()));
+        let written = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, home.join("config.toml"))
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    pub fn add_share(
+        &mut self,
+        home: &Path,
+        user_home: &Path,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> io::Result<(String, PathBuf)> {
+        let dir = dir
+            .canonicalize()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+        if !dir.is_dir() {
+            return Err(invalid(format!("{} no es una carpeta", dir.display())));
+        }
+        if dir.to_str().is_none() {
+            return Err(invalid("la ruta no es UTF-8"));
+        }
+        create_home(home)?;
+        check_dir(&home.canonicalize()?, user_home, &dir)?;
+        if let Some((other, _)) = self.shares.iter().find(|(_, p)| **p == dir) {
+            return Err(invalid(format!("esa carpeta ya se comparte como {other}")));
+        }
+        let name = match name {
+            Some(n) => n,
+            None => dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        }
+        .to_owned();
+        validate_name(&name)?;
+        if self.shares.contains_key(&name) {
+            return Err(invalid(format!(
+                "ya hay una carpeta compartida llamada {name}; elige otro con --name"
+            )));
+        }
+        self.shares.insert(name.clone(), dir.clone());
+        Ok((name, dir))
+    }
+
+    pub fn remove_share(&mut self, name: &str) -> io::Result<()> {
+        match self.shares.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no hay ninguna carpeta compartida llamada {name}"),
+            )),
+        }
+    }
+}
+
+fn is_hidden(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
+fn create_home(home: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Env {
+        _t: tempfile::TempDir,
+        user: PathBuf,
+        home: PathBuf,
+    }
+
+    fn env() -> Env {
+        let t = tempfile::tempdir().unwrap();
+        let user = t.path().canonicalize().unwrap().join("user");
+        fs::create_dir_all(user.join("docs")).unwrap();
+        Env {
+            home: user.join(".rede"),
+            user,
+            _t: t,
+        }
+    }
+
+    fn add(c: &mut Config, e: &Env, dir: &Path, name: Option<&str>) -> io::Result<()> {
+        c.add_share(&e.home, &e.user, dir, name).map(|_| ())
+    }
+
+    #[test]
+    fn guardar_y_cargar() {
+        let e = env();
+        assert_eq!(Config::load(&e.home, &e.user).unwrap(), Config::default());
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        c.save(&e.home).unwrap();
+        assert_eq!(Config::load(&e.home, &e.user).unwrap(), c);
+        let mode = fs::metadata(e.home.join("config.toml")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&e.home).unwrap().count(), 1, "quedó un .tmp");
+    }
+
+    #[test]
+    fn duplicados() {
+        let e = env();
+        fs::create_dir(e.user.join("otra")).unwrap();
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        assert!(add(&mut c, &e, &e.user.join("docs"), Some("dos")).is_err());
+        assert!(add(&mut c, &e, &e.user.join("otra"), Some("docs")).is_err());
+        assert_eq!(c.shares.len(), 1);
+    }
+
+    #[test]
+    fn carpetas_prohibidas() {
+        let e = env();
+        for d in [".ssh", ".config/app", ".rede/dentro"] {
+            fs::create_dir_all(e.user.join(d)).unwrap();
+        }
+        fs::write(e.user.join("archivo"), "x").unwrap();
+        symlink(e.user.join(".ssh"), e.user.join("disfraz")).unwrap();
+        let mut c = Config::default();
+        let parent = e.user.parent().unwrap().to_path_buf();
+        for d in [
+            PathBuf::from("/"),
+            parent,
+            e.user.clone(),
+            e.user.join("no-existe"),
+            e.user.join("archivo"),
+            e.user.join(".ssh"),
+            e.user.join("disfraz"),
+            e.user.join(".config/app"),
+            e.home.clone(),
+            e.home.join("dentro"),
+        ] {
+            assert!(add(&mut c, &e, &d, Some("x")).is_err(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn rede_home_visible_dentro_del_share() {
+        let mut e = env();
+        e.home = e.user.join("docs/rede-home");
+        let docs = e.user.join("docs");
+        assert!(add(&mut Config::default(), &e, &docs, None).is_err());
+        e.home = e.user.join("docs/.rede");
+        add(&mut Config::default(), &e, &docs, None).unwrap();
+    }
+
+    #[test]
+    fn symlink_se_guarda_resuelto() {
+        let e = env();
+        symlink(e.user.join("docs"), e.user.join("atajo")).unwrap();
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("atajo"), Some("a")).unwrap();
+        assert_eq!(c.shares["a"], e.user.join("docs"));
+    }
+
+    #[test]
+    fn load_descarta_entradas_peligrosas() {
+        let e = env();
+        fs::create_dir_all(e.user.join(".ssh")).unwrap();
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        let mut editada = Config {
+            shares: c.shares.clone(),
+        };
+        editada.shares.insert("casa".into(), e.user.clone());
+        editada.shares.insert("claves".into(), e.user.join(".ssh"));
+        editada.shares.insert("a/b".into(), e.user.join("docs"));
+        editada.save(&e.home).unwrap();
+        assert_eq!(Config::load(&e.home, &e.user).unwrap(), c);
+    }
+
+    #[test]
+    fn nombres() {
+        for bad in ["", "a/b", "-x", "a b", "..", &"a".repeat(65)] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["Música", "apuntes_2026", "a-b"] {
+            validate_name(good).unwrap();
+        }
+    }
+
+    #[test]
+    fn unshare() {
+        let e = env();
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        c.remove_share("docs").unwrap();
+        assert_eq!(
+            c.remove_share("docs").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+}

@@ -11,7 +11,7 @@ Ver y descargar desde una sola web los archivos que comparten todos tus ordenado
     └──── cada agente llama al hub ─────┘
           y deja un WebSocket abierto
                       ▼
-                    [hub]   Linux de casa
+                    [hub]   Raspberry Pi 4B
                       ▲
                       │  web + descargas
               navegador / móvil
@@ -24,6 +24,13 @@ Ver y descargar desde una sola web los archivos que comparten todos tus ordenado
 - **Índice**: el heartbeat lleva un hash; el índice completo solo se envía si el hash cambia.
 - **Fuera de casa**: Tailscale en el hub, el móvil y el portátil. El Tailscale actual pide macOS 12,
   así que el hackintosh (Big Sur) se queda en la LAN.
+
+### La red de casa
+
+La Raspberry (4B, 4 GB) hace de router para el hackintosh: `wlan0` va a la wifi de casa y `eth0`
+por cable al hackintosh. El hub tiene que escuchar en las dos interfaces, y la dirección del hub
+se configura por agente (el hackintosh usa la IP de `eth0`, el resto la de `wlan0`).
+Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 
 ### Una descarga, paso a paso
 
@@ -50,7 +57,7 @@ Ver y descargar desde una sola web los archivos que comparten todos tus ordenado
 
 ## Fases
 
-- [ ] **0. Local**: config, `share` / `unshare` / `list`, `safe_join` con tests.
+- [x] **0. Local**: config, `share` / `unshare` / `list`, `safe_join` con tests.
       Aprendes: crates, serde, path traversal. Prueba: `cargo test`, `rede share ~/Música && rede list`.
 - [ ] **1. Hub y heartbeat** (solo en `127.0.0.1`): lista de equipos, gris a los 35 s.
       Aprendes: cliente/servidor, HTTP, JSON. Prueba: `curl localhost:7070/api/devices`, matar el agente.
@@ -78,3 +85,5 @@ Ver y descargar desde una sola web los archivos que comparten todos tus ordenado
 
 - Que todo compile y funcione en el hackintosh. Se compila allí mismo con rustup.
 - WebKit y Tauri 2 en Big Sur.
+- En el hackintosh: que `canonicalize` devuelva las mayúsculas reales (APFS no distingue mayúsculas
+  y la validación de carpetas prohibidas sí). Probar `rede share` con la ruta en otras mayúsculas.

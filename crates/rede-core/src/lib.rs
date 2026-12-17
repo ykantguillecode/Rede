@@ -1,1 +1,4 @@
 //! Tipos del protocolo, config y seguridad de rutas. Lo comparten hub y agente.
+
+pub mod config;
+pub mod path;
