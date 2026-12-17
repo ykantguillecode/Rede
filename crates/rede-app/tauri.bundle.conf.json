@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "active": true,
+    "externalBin": ["binaries/rede"],
+    "shortDescription": "See and download your computers' files from a web page",
+    "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "windows/hooks.nsh" } },
+    "macOS": { "minimumSystemVersion": "11.0" }
+  }
+}

@@ -13,6 +13,7 @@ use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
 use rede_core::discover::Found;
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
+use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -49,7 +50,10 @@ fn read_key(home: &Path) -> io::Result<Key> {
     let missing = || {
         io::Error::new(
             ErrorKind::NotFound,
-            "este equipo no está emparejado: en el hub `rede invite` y aquí `rede join <dirección-del-hub>`",
+            tr!(
+                "this device is not paired: run `rede invite` on the hub and `rede join <hub-address>` here",
+                "este equipo no está emparejado: en el hub `rede invite` y aquí `rede join <dirección-del-hub>`"
+            ),
         )
     };
     let bytes = std::fs::read(home.join("agent.json")).map_err(|e| match e.kind() {
@@ -59,7 +63,7 @@ fn read_key(home: &Path) -> io::Result<Key> {
     serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             ErrorKind::InvalidData,
-            format!("agent.json no es válido o es de antes de HTTPS ({e}): vuelve a emparejar con `rede join`"),
+            tr!("agent.json is invalid or predates HTTPS ({e}): pair again with `rede join`", "agent.json no es válido o es de antes de HTTPS ({e}): vuelve a emparejar con `rede join`"),
         )
     })
 }
@@ -96,7 +100,10 @@ fn parse_pin(hex: &str) -> io::Result<[u8; 32]> {
     rede_core::auth::from_hex32(hex.trim()).ok_or_else(|| {
         io::Error::new(
             ErrorKind::InvalidData,
-            "huella no válida: son 64 caracteres hexadecimales",
+            tr!(
+                "invalid fingerprint: it is 64 hexadecimal characters",
+                "huella no válida: son 64 caracteres hexadecimales"
+            ),
         )
     })
 }
@@ -122,7 +129,10 @@ pub async fn join(
     if !confirm(&hex(&seen)) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "la huella no coincide: no se ha enviado el código",
+            tr!(
+                "the fingerprint does not match: the code was not sent",
+                "la huella no coincide: no se ha enviado el código"
+            ),
         ));
     }
     let token = request_token(&host, seen, &name, code).await?;
@@ -157,7 +167,10 @@ pub async fn join_found(
     code: &str,
     pin: &str,
 ) -> io::Result<String> {
-    let mut last = String::from("no aparece ninguno (¿cortafuegos?)");
+    let mut last = tr!(
+        "none found (firewall?)",
+        "no aparece ninguno (¿cortafuegos?)"
+    );
     for hub in hubs {
         let addr = hub.addr.to_string();
         let mut ours = false;
@@ -171,12 +184,15 @@ pub async fn join_found(
             // Era el hub bueno y ha fallado otra cosa (código caducado...): no seguir probando.
             Ok(Err(e)) if ours => return Err(e),
             Ok(Err(e)) => last = format!("{addr}: {e}"),
-            Err(_) => last = format!("{addr}: no contesta"),
+            Err(_) => last = tr!("{addr}: no answer", "{addr}: no contesta"),
         }
     }
     Err(io::Error::new(
         ErrorKind::NotFound,
-        format!("no encuentro el hub con esa huella; {last}. Prueba escribiendo su dirección"),
+        tr!(
+            "no hub with that fingerprint; {last}. Try typing its address",
+            "no encuentro el hub con esa huella; {last}. Prueba escribiendo su dirección"
+        ),
     ))
 }
 
@@ -197,7 +213,12 @@ async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io:
         .map_err(|e| other(&e))?;
     let response = timeout(Duration::from_secs(10), sender.send_request(request))
         .await
-        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "el hub no contesta"))?
+        .map_err(|_| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                tr!("the hub does not answer", "el hub no contesta"),
+            )
+        })?
         .map_err(|e| other(&e))?;
     let status = response.status().as_u16();
     let bytes = Limited::new(response.into_body(), 4096)
@@ -205,21 +226,33 @@ async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io:
         .await
         .map_err(|e| other(&e))?
         .to_bytes();
-    let fail = |msg: &str| Err(io::Error::new(ErrorKind::PermissionDenied, msg.to_owned()));
+    let fail = |msg: String| Err(io::Error::new(ErrorKind::PermissionDenied, msg));
     match status {
         200 => {
             let json: serde_json::Value = serde_json::from_slice(&bytes)?;
-            json["token"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "respuesta del hub sin pase"))
+            json["token"].as_str().map(str::to_owned).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    tr!(
+                        "the hub answered without an access token",
+                        "respuesta del hub sin pase"
+                    ),
+                )
+            })
         }
-        400 => fail("el hub no acepta ese nombre; elige otro con --name"),
-        403 => fail("código incorrecto o caducado: pide uno nuevo con `rede invite` en el hub"),
-        409 => fail(
-            "ya hay un equipo emparejado con ese nombre: elige otro con --name, o `rede forget` en el hub",
-        ),
-        s => fail(&format!("el hub contestó {s}")),
+        400 => fail(tr!(
+            "the hub rejects that name; pick another with --name",
+            "el hub no acepta ese nombre; elige otro con --name"
+        )),
+        403 => fail(tr!(
+            "wrong or expired code: get a new one with `rede invite` on the hub",
+            "código incorrecto o caducado: pide uno nuevo con `rede invite` en el hub"
+        )),
+        409 => fail(tr!(
+            "a device with that name is already paired: pick another with --name, or run `rede forget` on the hub",
+            "ya hay un equipo emparejado con ese nombre: elige otro con --name, o `rede forget` en el hub"
+        )),
+        s => fail(tr!("the hub answered {s}", "el hub contestó {s}")),
     }
 }
 
@@ -244,8 +277,12 @@ impl Watch {
             for root in &roots {
                 if let Err(e) = w.watch(root, RecursiveMode::Recursive) {
                     eprintln!(
-                        "aviso: no puedo vigilar {}: {e} (se mirará cada {EVERY:?})",
-                        root.display()
+                        "{}",
+                        tr!(
+                            "warning: cannot watch {}: {e} (checking every {EVERY:?})",
+                            "aviso: no puedo vigilar {}: {e} (se mirará cada {EVERY:?})",
+                            root.display()
+                        )
                     );
                 }
             }
@@ -274,6 +311,7 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
             }
         }
         pause = EVERY;
+        rede_core::i18n::reload();
         let (h, u) = (home.clone(), user_home.clone());
         match tokio::task::spawn_blocking(move || {
             let cfg = Config::load(&h, &u)?;
@@ -296,8 +334,14 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
                     changed
                 });
             }
-            Ok(Err(e)) => eprintln!("no puedo leer la config: {e}"),
-            Err(e) => eprintln!("falló el escaneo: {e}"),
+            Ok(Err(e)) => eprintln!(
+                "{}",
+                tr!(
+                    "cannot read the config: {e}",
+                    "no puedo leer la config: {e}"
+                )
+            ),
+            Err(e) => eprintln!("{}", tr!("scan failed: {e}", "falló el escaneo: {e}")),
         }
     }
 }
@@ -310,7 +354,14 @@ pub async fn run() -> io::Result<()> {
 pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
     let key = read_key(&home)?;
     let pin = parse_pin(&key.hub_pin)?;
-    println!("agente en marcha, hub en {} (Ctrl-C para parar)", key.hub);
+    println!(
+        "{}",
+        tr!(
+            "agent running, hub at {} (Ctrl-C to stop)",
+            "agente en marcha, hub en {} (Ctrl-C para parar)",
+            key.hub
+        )
+    );
 
     let work = async {
         let (h, u) = (home.clone(), user_home.clone());
@@ -359,7 +410,10 @@ async fn connect_loop(
         let mut request = match url.as_str().into_client_request() {
             Ok(r) => r,
             Err(e) => {
-                say(format!("dirección del hub no válida ({url}): {e}"));
+                say(tr!(
+                    "invalid hub address ({url}): {e}",
+                    "dirección del hub no válida ({url}): {e}"
+                ));
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             }
@@ -375,7 +429,7 @@ async fn connect_loop(
         };
         match timeout(Duration::from_secs(10), connected).await {
             Ok(Ok((ws, _))) => {
-                say(format!("conectado a {url}"));
+                say(tr!("connected to {url}", "conectado a {url}"));
                 let started = Instant::now();
                 let reason = session(
                     ws,
@@ -386,7 +440,10 @@ async fn connect_loop(
                     &mut snap,
                 )
                 .await;
-                say(format!("conexión cerrada: {reason}"));
+                say(tr!(
+                    "connection closed: {reason}",
+                    "conexión cerrada: {reason}"
+                ));
                 // Solo una conexión que aguantó cuenta como buena. Si no, dos agentes con el
                 // mismo nombre se echarían el uno al otro cada segundo.
                 if started.elapsed() > EVERY {
@@ -394,17 +451,25 @@ async fn connect_loop(
                 }
             }
             Ok(Err(Fail::Ws(WsError::Http(res)))) if res.status() == 401 => {
-                say("el hub no reconoce este equipo (¿lo olvidaste con `rede forget`?): vuelve a emparejarlo con `rede join`".into());
+                say(tr!(
+                    "the hub does not recognise this device (did you `rede forget` it?): pair it again with `rede join`",
+                    "el hub no reconoce este equipo (¿lo olvidaste con `rede forget`?): vuelve a emparejarlo con `rede join`"
+                ));
             }
             // Una huella distinta no se reintenta en silencio: se dice claro, y no se envía el pase.
             Ok(Err(Fail::Io(e))) if e.kind() == ErrorKind::PermissionDenied => say(e.to_string()),
-            Ok(Err(Fail::Io(e))) => say(format!(
+            Ok(Err(Fail::Io(e))) => say(tr!(
+                "the hub is not responding at {url} ({e}). Still trying",
                 "el hub no responde en {url} ({e}). Sigo intentándolo"
             )),
-            Ok(Err(Fail::Ws(e))) => say(format!(
+            Ok(Err(Fail::Ws(e))) => say(tr!(
+                "the hub is not responding at {url} ({e}). Still trying",
                 "el hub no responde en {url} ({e}). Sigo intentándolo"
             )),
-            Err(_) => say(format!("el hub no responde en {url}. Sigo intentándolo")),
+            Err(_) => say(tr!(
+                "the hub is not responding at {url}. Still trying",
+                "el hub no responde en {url}. Sigo intentándolo"
+            )),
         }
         // Espera creciente (1, 2, 4, 8, 10 s).
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -428,7 +493,7 @@ impl From<io::Error> for Fail {
 async fn send(ws: &mut Socket, msg: Message) -> Result<(), String> {
     match timeout(DEAD_AFTER, ws.send(msg)).await {
         Ok(r) => r.map_err(|e| e.to_string()),
-        Err(_) => Err("el envío se quedó atascado".into()),
+        Err(_) => Err(tr!("the upload got stuck", "el envío se quedó atascado")),
     }
 }
 
@@ -466,7 +531,10 @@ async fn session(
         let result = match incoming {
             None => {
                 if last_heard.elapsed() > DEAD_AFTER {
-                    return "el hub lleva 35 s sin contestar".into();
+                    return tr!(
+                        "the hub has been silent for 35 s",
+                        "el hub lleva 35 s sin contestar"
+                    );
                 }
                 let hash = snap.borrow_and_update().hash.clone();
                 match say_to(&mut ws, &AgentMsg::Beat { hash }).await {
@@ -475,7 +543,7 @@ async fn session(
                     e => e,
                 }
             }
-            Some(None) => return "el hub cerró la conexión".into(),
+            Some(None) => return tr!("the hub closed the connection", "el hub cerró la conexión"),
             Some(Some(Err(e))) => return e.to_string(),
             Some(Some(Ok(msg))) => {
                 last_heard = Instant::now();
@@ -505,12 +573,20 @@ async fn session(
                             Ok(())
                         }
                         Err(e) => {
-                            eprintln!("mensaje del hub que no entiendo: {e}");
+                            eprintln!(
+                                "{}",
+                                tr!(
+                                    "unknown message from the hub: {e}",
+                                    "mensaje del hub que no entiendo: {e}"
+                                )
+                            );
                             Ok(())
                         }
                     },
                     Message::Close(Some(f)) if !f.reason.is_empty() => return f.reason.to_string(),
-                    Message::Close(_) => return "el hub cerró la conexión".into(),
+                    Message::Close(_) => {
+                        return tr!("the hub closed the connection", "el hub cerró la conexión");
+                    }
                     _ => Ok(()),
                 }
             }

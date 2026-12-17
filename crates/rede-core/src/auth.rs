@@ -1,5 +1,6 @@
 //! Piezas de seguridad que comparten hub y agente.
 
+use crate::tr;
 use sha2::{Digest, Sha256};
 use std::io;
 use subtle::ConstantTimeEq;
@@ -52,7 +53,7 @@ pub fn cert_pin(cert_der: &[u8]) -> io::Result<[u8; 32]> {
     let cert = webpki::EndEntityCert::try_from(&der).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("certificado no válido: {e}"),
+            tr!("invalid certificate: {e}", "certificado no válido: {e}"),
         )
     })?;
     Ok(spki_pin(cert.subject_public_key_info().as_ref()))

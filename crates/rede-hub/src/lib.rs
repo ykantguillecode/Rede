@@ -24,6 +24,7 @@ use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::path::rel_ok;
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
+use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -175,7 +176,14 @@ fn load(home: PathBuf) -> io::Result<Shared> {
                 devices.insert(name.to_owned(), device);
             }
             // No es grave: cuando ese agente conecte, se le vuelve a pedir el índice.
-            Err(e) => eprintln!("aviso: ignoro {}: {e}", path.display()),
+            Err(e) => eprintln!(
+                "{}",
+                tr!(
+                    "warning: ignoring {}: {e}",
+                    "aviso: ignoro {}: {e}",
+                    path.display()
+                )
+            ),
         }
     }
     Ok(Arc::new(Mutex::new(Hub {
@@ -235,8 +243,20 @@ async fn refresh(state: &Shared) {
                 apply(&mut hub, new);
             }
         }
-        Ok(Err(e)) => eprintln!("no puedo leer hub-auth.json: {e}"),
-        Err(e) => eprintln!("falló la lectura de hub-auth.json: {e}"),
+        Ok(Err(e)) => eprintln!(
+            "{}",
+            tr!(
+                "cannot read hub-auth.json: {e}",
+                "no puedo leer hub-auth.json: {e}"
+            )
+        ),
+        Err(e) => eprintln!(
+            "{}",
+            tr!(
+                "reading hub-auth.json failed: {e}",
+                "falló la lectura de hub-auth.json: {e}"
+            )
+        ),
     }
 }
 
@@ -328,7 +348,7 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                 None => {
                     let frame = CloseFrame {
                         code: 4000,
-                        reason: "el hub cerró la conexión (se ha parado, se ha olvidado este equipo, o otro usa este nombre)".into(),
+                        reason: tr!("the hub closed the connection (it stopped, this device was forgotten, or another one uses this name)", "el hub cerró la conexión (se ha parado, se ha olvidado este equipo, o otro usa este nombre)").into(),
                     };
                     send(&mut ws, Message::Close(Some(frame))).await;
                     break;
@@ -378,12 +398,21 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                     // Primero a disco y luego a memoria.
                     Ok(device) => {
                         hub.devices.insert(name.clone(), device);
-                        println!("índice de {name} actualizado");
+                        println!(
+                            "{}",
+                            tr!("{name}'s file list updated", "índice de {name} actualizado")
+                        );
                     }
                     Err(e) => {
                         // `asked` se queda como está: con la SD llena, volver a pedirlo en cada
                         // latido sería un bucle. Se reintentará al cambiar la huella o reconectar.
-                        eprintln!("no puedo guardar el índice de {name}: {e}");
+                        eprintln!(
+                            "{}",
+                            tr!(
+                                "cannot save {name}'s file list: {e}",
+                                "no puedo guardar el índice de {name}: {e}"
+                            )
+                        );
                     }
                 }
             }
@@ -497,7 +526,10 @@ async fn require_login(State(state): State<Shared>, req: Request, next: Next) ->
         if hub.auth.password.is_none() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "no hay contraseña; en el hub: rede password",
+                tr!(
+                    "no password set; on the hub run: rede password",
+                    "no hay contraseña; en el hub: rede password"
+                ),
             )
                 .into_response();
         }
@@ -510,11 +542,30 @@ async fn require_login(State(state): State<Shared>, req: Request, next: Next) ->
     if ok {
         next.run(req).await
     } else {
-        (StatusCode::UNAUTHORIZED, "inicia sesión en /login").into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            tr!("sign in at /login", "inicia sesión en /login"),
+        )
+            .into_response()
     }
 }
 
 const LOGIN_PAGE: &str = include_str!("../web/login.html");
+
+/// Las páginas se sirven en el idioma del hub: se rellenan los huecos `{{...}}` con texto propio.
+fn page(template: &str) -> String {
+    [
+        ("{{lang}}", tr!("en", "es-ES")),
+        ("{{search}}", tr!("Search files…", "Buscar archivos…")),
+        ("{{logout}}", tr!("Sign out", "Salir")),
+        ("{{password}}", tr!("Password", "Contraseña")),
+        ("{{enter}}", tr!("Sign in", "Entrar")),
+    ]
+    .iter()
+    .fold(template.to_owned(), |page, (hole, text)| {
+        page.replace(hole, text)
+    })
+}
 
 /// Una página con un mensaje fijo: lo que escribe el usuario nunca se devuelve.
 fn login_html(status: StatusCode, msg: &str) -> Response {
@@ -523,11 +574,11 @@ fn login_html(status: StatusCode, msg: &str) -> Response {
         [
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             ),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        axum::response::Html(LOGIN_PAGE.replace("{{msg}}", msg)),
+        axum::response::Html(page(LOGIN_PAGE).replace("{{msg}}", msg)),
     )
         .into_response()
 }
@@ -536,7 +587,10 @@ async fn login_page(State(state): State<Shared>) -> Response {
     if state.lock().await.auth.password.is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "no hay contraseña; en el hub: rede password",
+            tr!(
+                "no password set; on the hub run: rede password",
+                "no hay contraseña; en el hub: rede password"
+            ),
         )
             .into_response();
     }
@@ -565,7 +619,10 @@ async fn login(
     if throttle.locked(peer.ip(), now()) {
         return login_html(
             StatusCode::TOO_MANY_REQUESTS,
-            "Demasiados intentos, espera un poco.",
+            &tr!(
+                "Too many attempts, wait a moment.",
+                "Demasiados intentos, espera un poco."
+            ),
         );
     }
     let attempt = form.password;
@@ -574,7 +631,10 @@ async fn login(
         .unwrap_or(false);
     if !ok {
         throttle.fail(peer.ip(), now());
-        return login_html(StatusCode::UNAUTHORIZED, "Contraseña incorrecta.");
+        return login_html(
+            StatusCode::UNAUTHORIZED,
+            &tr!("Wrong password.", "Contraseña incorrecta."),
+        );
     }
     throttle.forget(peer.ip());
     let Ok(id) = random_hex32() else {
@@ -650,7 +710,7 @@ async fn files(State(state): State<Shared>, UrlPath(device): UrlPath<String>) ->
     }
 }
 
-fn asset(body: &'static str, kind: &'static str, csp: Option<&'static str>) -> Response {
+fn asset(body: impl IntoResponse, kind: &'static str, csp: Option<&'static str>) -> Response {
     let mut res = (
         [
             (header::CONTENT_TYPE, kind),
@@ -670,7 +730,7 @@ fn asset(body: &'static str, kind: &'static str, csp: Option<&'static str>) -> R
 }
 
 /// Ni scripts ni estilos en línea, nada externo, y solo se habla con este mismo hub.
-const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 /// ¿Este `Host` es una dirección por la que de verdad se llega al hub?
 /// Una IP escrita tal cual no puede ser un dominio del atacante apuntado aquí (DNS rebinding);
@@ -729,7 +789,7 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             "/",
             get(|| async {
                 asset(
-                    include_str!("../web/index.html"),
+                    page(include_str!("../web/index.html")),
                     "text/html; charset=utf-8",
                     Some(PAGE_CSP),
                 )
@@ -751,6 +811,36 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
                 asset(
                     include_str!("../web/app.css"),
                     "text/css; charset=utf-8",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/logo.svg",
+            get(|| async {
+                asset(
+                    include_bytes!("../../rede-app/web/logo.svg").as_slice(),
+                    "image/svg+xml",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/fonts/Inter-Regular.woff2",
+            get(|| async {
+                asset(
+                    include_bytes!("../../rede-app/web/fonts/Inter-Regular.woff2").as_slice(),
+                    "font/woff2",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/fonts/Inter-SemiBold.woff2",
+            get(|| async {
+                asset(
+                    include_bytes!("../../rede-app/web/fonts/Inter-SemiBold.woff2").as_slice(),
+                    "font/woff2",
                     None,
                 )
             }),
@@ -808,13 +898,22 @@ pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()
     let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
     let names = host_names(names);
     tls::ensure(&home, &names)?;
-    println!("hub escuchando (Ctrl-C para parar). Ábrelo en el navegador con:");
+    println!(
+        "{}",
+        tr!(
+            "hub listening (Ctrl-C to stop). Open it in a browser at:",
+            "hub escuchando (Ctrl-C para parar). Ábrelo en el navegador con:"
+        )
+    );
     if bind.is_unspecified() {
         for ip in config::local_ipv4s() {
             let note = if is_tailscale(ip) {
-                "  (Tailscale: para entrar desde fuera de casa)"
+                tr!(
+                    "  (Tailscale: to reach it from outside home)",
+                    "  (Tailscale: para entrar desde fuera de casa)"
+                )
             } else {
-                ""
+                String::new()
             };
             println!("  https://{ip}:{port}{note}");
         }
@@ -824,12 +923,29 @@ pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()
     } else {
         println!("  https://{bind}:{port}");
     }
-    println!("huella del hub: {}", hex(&tls::pin(&home)?));
     println!(
-        "El navegador avisará una vez de que el certificado es propio: es normal (ver docs/PLAN.md)."
+        "{}",
+        tr!(
+            "hub fingerprint: {}",
+            "huella del hub: {}",
+            hex(&tls::pin(&home)?)
+        )
+    );
+    println!(
+        "{}",
+        tr!(
+            "The browser will warn once that the certificate is self-signed: that is expected (see docs/PLAN.md).",
+            "El navegador avisará una vez de que el certificado es propio: es normal (ver docs/PLAN.md)."
+        )
     );
     if !bind.is_loopback() {
-        println!("Va cifrado, pero no abras el puerto en el router.");
+        println!(
+            "{}",
+            tr!(
+                "Traffic is encrypted, but do not open the port on your router.",
+                "Va cifrado, pero no abras el puerto en el router."
+            )
+        );
     }
     serve_on(listener, home, names, async {
         let _ = tokio::signal::ctrl_c().await;
@@ -969,7 +1085,11 @@ async fn run_hub(
     let state = load(home)?;
     if state.lock().await.auth.password.is_none() {
         eprintln!(
-            "aviso: no hay contraseña, la web no funcionará hasta que ejecutes `rede password`"
+            "{}",
+            tr!(
+                "warning: no password set, the web page will not work until you run `rede password`",
+                "aviso: no hay contraseña, la web no funcionará hasta que ejecutes `rede password`"
+            )
         );
     }
     // Los comandos `rede invite`, `forget`... escriben el archivo; el hub lo relee cada segundo.
@@ -978,6 +1098,7 @@ async fn run_hub(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                rede_core::i18n::reload();
                 refresh(&state).await;
             }
         })
@@ -1614,6 +1735,10 @@ mod tests {
             assert!(page.contains("src=\"/app.js\""));
             // Ningún script en línea: la CSP no los dejaría ejecutarse.
             assert!(!page.contains("<script>") && !page.contains("onclick"));
+            assert!(
+                page.contains("lang=\"en\"") && !page.contains("{{"),
+                "{page}"
+            );
             let js = http(port, "GET", "/app.js", "", "").await;
             assert!(js.contains("content-type: text/javascript"), "{js}");
             assert!(js.contains("x-content-type-options: nosniff"));
@@ -1623,6 +1748,14 @@ mod tests {
                     .await
                     .contains("content-type: text/css")
             );
+            for (path, kind) in [
+                ("/logo.svg", "image/svg+xml"),
+                ("/fonts/Inter-Regular.woff2", "font/woff2"),
+            ] {
+                let res = http(port, "GET", path, "", "").await;
+                assert!(res.contains(&format!("content-type: {kind}")), "{path}");
+                assert!(res.contains("x-content-type-options: nosniff"), "{path}");
+            }
             // El hueco del mensaje se rellena, no se deja a la vista.
             let login = http(port, "GET", "/login", "", "").await;
             assert!(!login.contains("{{msg}}"));

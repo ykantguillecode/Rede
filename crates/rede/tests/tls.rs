@@ -46,10 +46,7 @@ async fn otro_hub_con_otra_clave_se_rechaza() {
         .map(|_| ())
         .expect_err("debía rechazarlo");
     assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-    assert!(
-        err.to_string().contains("ha cambiado de identidad"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("identity has changed"), "{err}");
     // La app enseña este mensaje: si llevara la huella del impostor, alguien la copiaría.
     let other = rede_core::auth::hex(&rede_hub::tls::pin(&home_b).unwrap());
     assert!(!err.to_string().contains(&other), "{err}");

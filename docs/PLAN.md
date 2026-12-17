@@ -156,3 +156,27 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
   tras abrir (`windows-sys`, feature `Win32_Storage_FileSystem`).
 - Los registros del agente (`agent.log` en Windows, `StandardOutPath` en macOS) solo rotan al arrancar en Windows y nunca en
   macOS; un bucle de errores puede llenarlos.
+
+## Instalación y primera ejecución
+
+- `scripts/instalar.sh` (Linux: paquete `.deb`; macOS: copia `Rede.app` a Aplicaciones y enlaza `rede` en `/usr/local/bin`)
+  y `scripts/instalar.ps1` (Windows: instalador NSIS que añade `rede` al PATH). Cada uno incluye la app y el comando.
+- Arranque automático sin pedirlo: el agente al emparejar; el hub la primera vez que se ejecuta a mano (desde el próximo
+  inicio de sesión) o al elegirlo en la app (solo en 127.0.0.1). «Apagar» o `uninstall-service` se recuerdan en
+  `~/.rede/autostart.json`. No se registran binarios de `target/` ni rutas temporales. `--no-autostart` lo evita.
+- Al desinstalar el `.deb` o borrar la app en macOS, el servicio de usuario queda: antes, «Apagar».
+- Sin probar: instalar el `.deb` de verdad, todo lo de macOS y Windows (incluidos los scripts y el gancho de PATH), y la
+  interfaz en WebKitGTK o Big Sur (las capturas se hicieron con Chromium).
+- En la Raspberry no se usa el `.deb` (arrastra WebKit y GTK y compilar Tauri allí es lento): `cargo install --path crates/rede`.
+- Pendientes de la revisión: un `autostart.json` corrupto cuenta como «sin decidir»; un servicio borrado a mano se
+  reinstala; `elegir` se puede llamar fuera de la primera vez; `ln -sf` pisa un `/usr/local/bin/rede` previo; tras
+  actualizar en Windows el agente vuelve a encenderse al abrir la app.
+
+## Idioma, ajustes y aspecto (hecho)
+
+- Inglés por defecto, español de España opcional. Se elige en la app (Configuración) o con `rede language es`;
+  queda en `~/.rede/settings.json` y lo releen agente, hub y app.
+- Tema claro, oscuro o el del sistema en la app. La web del hub sigue el tema del dispositivo que la mira.
+- Paleta #5603AD / #8367C7 / #B3E9C7 / #C2F8CB / #F0FFF1, fuente Inter incluida (OFL), logo en
+  `crates/rede-app/web/logo.svg` (los iconos salen de él con `cargo tauri icon`).
+

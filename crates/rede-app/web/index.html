@@ -1,63 +1,128 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Rede</title>
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <p id="aviso" role="status"></p>
-
-  <section>
-    <h2>Mis carpetas compartidas</h2>
-    <ul id="carpetas"></ul>
-    <button id="anadir">Añadir carpeta…</button>
-  </section>
-
-  <section>
-    <h2>Compartir desde este equipo (agente)</h2>
-    <p id="agente-estado"></p>
-    <button id="agente-boton" disabled>Encender</button>
-    <details id="emparejar-caja">
-      <summary>Emparejar con un hub</summary>
-      <p>En el hub, pulsa «Invitar un equipo» (o ejecuta <code>rede invite</code>) y copia aquí lo que salga.</p>
-      <form id="emparejar">
-        <label>Código <input name="codigo" required autocomplete="off"></label>
-        <label>Huella del hub <input name="huella" required autocomplete="off" spellcheck="false"></label>
-        <label>Dirección (vacía: se busca sola, y la huella debe ir entera)
-          <input name="direccion" placeholder="192.168.1.50:7070"></label>
-        <label>Nombre de este equipo (opcional) <input name="nombre"></label>
-        <button type="submit">Emparejar</button>
-      </form>
-      <button id="buscar">Ver hubs en la red</button>
-      <ul id="hubs"></ul>
-    </details>
-  </section>
-
-  <section id="hub-caja">
-    <h2>Este equipo como hub</h2>
-    <p id="hub-estado"></p>
-    <form id="contrasena">
-      <label>Contraseña de la web (8 caracteres o más)
-        <input name="texto" type="password" required minlength="8" autocomplete="new-password"></label>
-      <button type="submit">Guardar contraseña</button>
-    </form>
-    <label class="linea"><input type="checkbox" id="red"> Visible para la red de casa (pide contraseña)</label>
-    <button id="hub-boton" disabled>Encender</button>
-    <div id="hub-panel" hidden>
-      <ul id="direcciones"></ul>
-      <button id="invitar">Invitar un equipo</button>
-      <dl id="invitacion" hidden>
-        <dt>Código (10 minutos, un solo uso)</dt><dd id="codigo"></dd>
-        <dt>Huella del hub</dt><dd id="huella"></dd>
-      </dl>
-      <button id="aqui">Compartir también desde este equipo</button>
-      <h3>Equipos emparejados</h3>
-      <ul id="equipos"></ul>
+  <header>
+    <img src="logo.svg" alt="" width="56" height="56">
+    <div class="titulo">
+      <h1 translate="no">Rede</h1>
+      <p id="resumen" data-i18n="loading">Loading…</p>
     </div>
-  </section>
+    <button id="ajustes-boton" data-i18n="settings">Settings</button>
+  </header>
 
+  <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
+
+  <main id="inicio" hidden>
+    <h2 data-i18n="firstTitle">What will this device do?</h2>
+    <p class="ayuda" data-i18n="firstHint">Your files stay where they are. The hub is only the switchboard that shows them on a web page.</p>
+    <button class="opcion" data-hub="0" data-agente="1"><strong data-i18n="optShare">Share its folders</strong>
+      <span data-i18n="optShareHint">You already have a hub on another device and want to see this one's files from it.</span></button>
+    <button class="opcion" data-hub="1" data-agente="0"><strong data-i18n="optHub">Be the hub</strong>
+      <span data-i18n="optHubHint">Best on a device that is always on, such as a Raspberry Pi.</span></button>
+    <button class="opcion" data-hub="1" data-agente="1"><strong data-i18n="optBoth">Both</strong>
+      <span data-i18n="optBothHint">If this is your only device for now, or it also stores files.</span></button>
+  </main>
+
+  <main id="ajustes" hidden>
+    <section>
+      <fieldset>
+        <legend data-i18n="language">Language</legend>
+        <label class="casilla"><input type="radio" name="idioma" value="en"> <span lang="en">English</span></label>
+        <label class="casilla"><input type="radio" name="idioma" value="es"> <span lang="es-ES">Español (España)</span></label>
+      </fieldset>
+      <p class="ayuda" data-i18n="languageHint"></p>
+    </section>
+    <section>
+      <fieldset>
+        <legend data-i18n="appearance">Appearance</legend>
+        <label class="casilla"><input type="radio" name="tema" value="system"> <span data-i18n="themeSystem"></span></label>
+        <label class="casilla"><input type="radio" name="tema" value="light"> <span data-i18n="themeLight"></span></label>
+        <label class="casilla"><input type="radio" name="tema" value="dark"> <span data-i18n="themeDark"></span></label>
+      </fieldset>
+    </section>
+  </main>
+
+  <main id="principal" hidden>
+    <section>
+      <div class="cabecera">
+        <h2 data-i18n="folders">Shared folders</h2>
+        <button id="anadir" class="primario" data-i18n="addFolder">Add folder…</button>
+      </div>
+      <ul id="carpetas" class="filas"></ul>
+    </section>
+
+    <section>
+      <div class="cabecera">
+        <h2 data-i18n="connection">Connection to the hub</h2>
+        <button id="agente-boton" disabled data-i18n="turnOn">Turn on</button>
+      </div>
+      <p id="agente-estado" class="estado"></p>
+      <p id="agente-detalle" class="ayuda"></p>
+      <details id="emparejar-caja">
+        <summary data-i18n="pairTitle">Pair with a hub</summary>
+        <p class="ayuda" data-i18n="pairHint">On the hub device press “Invite a device” and copy here what it shows. You only do this once.</p>
+        <form id="emparejar">
+          <label for="f-codigo" data-i18n="code">Code</label>
+          <input id="f-codigo" name="codigo" required autocomplete="off" spellcheck="false">
+          <label for="f-huella" data-i18n="fingerprint">Hub fingerprint</label>
+          <input id="f-huella" name="huella" required autocomplete="off" spellcheck="false" aria-describedby="h-huella">
+          <p id="h-huella" class="ayuda" data-i18n="fingerprintHint">It identifies your hub, so your files are not handed to an impostor. Copy it from the hub's screen.</p>
+          <label for="f-direccion" data-i18n="address">Hub address (optional)</label>
+          <input id="f-direccion" name="direccion" autocomplete="off" spellcheck="false" placeholder="192.168.1.50:7070…" aria-describedby="h-direccion">
+          <p id="h-direccion" class="ayuda" data-i18n="addressHint">If left empty your home network is searched, and the fingerprint must be complete.</p>
+          <label for="f-nombre" data-i18n="deviceName">Name of this device (optional)</label>
+          <input id="f-nombre" name="nombre" autocomplete="off" spellcheck="false">
+          <button type="submit" class="primario" data-i18n="pair">Pair</button>
+          <button type="button" id="buscar" data-i18n="findHubs">Look for hubs</button>
+        </form>
+        <ul id="hubs" class="filas"></ul>
+      </details>
+    </section>
+
+    <section id="hub-caja">
+      <div class="cabecera">
+        <h2 data-i18n="hubSection">This device as a hub</h2>
+        <button id="hub-boton" disabled data-i18n="turnOn">Turn on</button>
+      </div>
+      <p id="hub-estado" class="estado"></p>
+
+      <form id="contrasena">
+        <label for="f-clave" data-i18n="password">Web page password</label>
+        <div class="junto">
+          <input id="f-clave" name="texto" type="password" required minlength="8" autocomplete="new-password" aria-describedby="h-clave">
+          <button type="submit" data-i18n="savePassword">Save password</button>
+        </div>
+        <p id="h-clave" class="ayuda" data-i18n="passwordHint">8 characters or more. The web page asks for it before showing any file.</p>
+      </form>
+
+      <label class="casilla"><input type="checkbox" id="red"> <span data-i18n="lan">Visible to the home network</span></label>
+      <p class="ayuda" data-i18n="lanHint">Requires a password.</p>
+
+      <div id="hub-panel" hidden>
+        <h3 data-i18n="openWeb">Open the web page</h3>
+        <ul id="direcciones" class="filas"></ul>
+        <div class="cabecera">
+          <h3 data-i18n="devices">Paired devices</h3>
+          <button id="invitar" class="primario" data-i18n="invite">Invite a device</button>
+        </div>
+        <dl id="invitacion" hidden>
+          <dt data-i18n="inviteCode">Code (valid for 10 minutes, one use)</dt><dd id="codigo"></dd>
+          <dt data-i18n="fingerprint">Hub fingerprint</dt><dd id="huella"></dd>
+        </dl>
+        <ul id="equipos" class="filas"></ul>
+        <button id="aqui" data-i18n="pairHere">Pair this device too</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

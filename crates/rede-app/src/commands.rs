@@ -4,11 +4,13 @@
 use crate::PORT;
 use rede_core::config::{self, Config};
 use rede_core::discover::{self, Kind};
+use rede_core::i18n::{self, Settings};
 use rede_core::service;
+use rede_core::tr;
 use serde::Serialize;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 
@@ -44,11 +46,17 @@ fn role(name: &str) -> Role {
 
 #[derive(Serialize)]
 pub struct State {
+    idioma: String,
+    tema: String,
     windows: bool,
+    /// Primera vez: todavía no se ha dicho qué hace este equipo.
+    primera_vez: bool,
     /// Dirección del hub con el que está emparejado. Del `agent.json` no sale nada más.
     hub_emparejado: Option<String>,
     agente: Role,
     hub: Role,
+    /// El hub instalado está abierto a la red de casa.
+    red: bool,
     mensaje_agente: String,
     carpetas: Vec<(String, String)>,
     direcciones: Vec<String>,
@@ -69,15 +77,24 @@ fn shares() -> io::Result<Vec<(String, String)>> {
 pub async fn estado() -> Answer<State> {
     blocking(|| {
         let home = config::rede_home()?;
+        // Puede haberlo cambiado `rede language`.
+        i18n::reload();
+        let settings = i18n::load(&home);
         let hub_emparejado = std::fs::read(home.join("agent.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|v| v["hub"].as_str().map(str::to_owned));
         Ok(State {
+            idioma: settings.lang,
+            tema: settings.theme,
             windows: cfg!(windows),
+            primera_vez: hub_emparejado.is_none()
+                && service::chosen("agent").is_none()
+                && service::chosen("hub").is_none(),
             hub_emparejado,
             agente: role("agent"),
             hub: role("hub"),
+            red: service::unit_text("hub").is_some_and(|t| t.contains("0.0.0.0")),
             mensaje_agente: std::fs::read_to_string(home.join("agent-status.txt"))
                 .unwrap_or_default(),
             carpetas: shares()?,
@@ -96,6 +113,19 @@ pub async fn estado() -> Answer<State> {
 }
 
 #[tauri::command]
+pub async fn ajustes(app: AppHandle, idioma: String, tema: String) -> Answer<()> {
+    blocking(|| {
+        let settings = Settings {
+            lang: idioma,
+            theme: tema,
+        };
+        i18n::save(&config::rede_home()?, &settings)
+    })
+    .await?;
+    crate::retranslate_tray(&app).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn buscar() -> Answer<Vec<(String, String)>> {
     blocking(|| {
         Ok(discover::browse(Kind::Hub, Duration::from_secs(3))?
@@ -110,15 +140,77 @@ fn filled(text: String) -> Option<String> {
     Some(text.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
-/// Reinicia el servicio para que use el emparejamiento nuevo. Si falla, el emparejamiento ya está
-/// hecho: se avisa sin darlo por fallido (repetirlo diría que el nombre ya existe).
-fn restart_agent(name: String) -> String {
-    if service::installed("agent")
-        && let Err(e) = start("agent", false)
-    {
-        return format!("{name} (pero no he podido reiniciar el agente: {e})");
+/// Tras emparejar, el agente se enciende solo (y si ya lo estaba, se reinicia con el pase nuevo).
+/// Si falla, el emparejamiento ya está hecho: se avisa sin darlo por fallido.
+fn start_agent(name: String) -> String {
+    let done = if service::installed("agent") {
+        start("agent", false)
+    } else {
+        auto("agent")
+    };
+    match done {
+        Ok(()) if !service::installed("agent") => {
+            tr!(
+                "{name} (the agent is off: press “Turn on”)",
+                "{name} (el agente está apagado: pulsa «Encender»)"
+            )
+        }
+        Ok(()) => name,
+        Err(e) => tr!(
+            "{name} (but the agent could not be started: {e})",
+            "{name} (pero no he podido encender el agente: {e})"
+        ),
     }
-    name
+}
+
+fn arguments(name: &str, network: bool) -> Vec<String> {
+    let mut args = vec![name.to_owned()];
+    if name == "hub" {
+        let bind = if network { "0.0.0.0" } else { "127.0.0.1" };
+        args.extend(["--bind".into(), bind.into()]);
+    } else if cfg!(windows) {
+        args.push("--background".into());
+    }
+    args
+}
+
+fn current() -> io::Result<PathBuf> {
+    std::env::current_exe()?.canonicalize()
+}
+
+/// Arranque automático sin que nadie lo pida (ver `service::auto_install`).
+fn auto(name: &str) -> io::Result<()> {
+    service::auto_install(name, &current()?, &arguments(name, false), true).map(drop)
+}
+
+/// En cada arranque de la app: si ya está emparejado y nunca se ha apagado, el agente queda puesto.
+pub fn first_run() {
+    let paired = config::rede_home().is_ok_and(|h| h.join("agent.json").exists());
+    if paired && let Err(e) = auto("agent") {
+        eprintln!(
+            "{}",
+            tr!("warning: autostart: {e}", "aviso: arranque automático: {e}")
+        );
+    }
+}
+
+/// La pregunta de la primera vez: qué hace este equipo.
+#[tauri::command]
+pub async fn elegir(hub: bool, agente: bool) -> Answer<()> {
+    blocking(move || {
+        service::remember("agent", agente)?;
+        service::remember("hub", hub)?;
+        // El agente se enciende al emparejar; el hub ya, y solo para este equipo hasta tener contraseña.
+        if hub && !service::installed("hub") {
+            start("hub", false)?;
+        }
+        // Las dos cosas: se empareja consigo mismo y el agente queda encendido.
+        if hub && agente {
+            start_agent(pair_here()?);
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -160,26 +252,38 @@ pub async fn emparejar(
         if let Ok(daemon) = advert {
             let _ = daemon.shutdown();
         }
-        Ok(restart_agent(result?))
+        Ok(start_agent(result?))
     })
     .await
 }
 
 /// Hub y agente en el mismo equipo: la huella se lee del disco, así que no hay nada que teclear.
-#[tauri::command]
-pub async fn emparejar_aqui() -> Answer<String> {
-    blocking(|| {
-        let home = config::rede_home()?;
-        let pin = rede_core::auth::hex(&rede_hub::tls::pin(&home)?);
-        let code = rede_hub::auth::issue_code(&home)?;
-        let addr = format!("127.0.0.1:{PORT}");
-        let name =
+/// Reintenta unos segundos porque el hub puede estar acabando de arrancar.
+fn pair_here() -> io::Result<String> {
+    let home = config::rede_home()?;
+    let addr = format!("127.0.0.1:{PORT}");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let attempt = rede_hub::tls::pin(&home).and_then(|pin| {
+            let pin = rede_core::auth::hex(&pin);
+            let code = rede_hub::auth::issue_code(&home)?;
             tauri::async_runtime::block_on(rede_agent::join(&home, &addr, None, &code, |seen| {
                 seen == pin
-            }))?;
-        Ok(restart_agent(name))
-    })
-    .await
+            }))
+        });
+        match attempt {
+            // Un "no" del hub no cambia por insistir.
+            Err(e) if e.kind() != ErrorKind::PermissionDenied && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            done => return done,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn emparejar_aqui() -> Answer<String> {
+    blocking(|| Ok(start_agent(pair_here()?))).await
 }
 
 #[tauri::command]
@@ -211,28 +315,26 @@ pub async fn quitar_carpeta(nombre: String) -> Answer<()> {
 }
 
 fn start(name: &str, network: bool) -> io::Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let mut args = vec![name.to_owned()];
-    if name == "hub" {
-        let bind = if network { "0.0.0.0" } else { "127.0.0.1" };
-        args.extend(["--bind".into(), bind.into()]);
-    } else if cfg!(windows) {
-        args.push("--background".into());
-    }
-    service::install(name, &exe, &args, false)
+    service::install(name, &current()?, &arguments(name, network), false, true)
 }
 
 #[tauri::command]
 pub async fn activar(rol: String, encender: bool, red: bool) -> Answer<()> {
     blocking(move || {
         if rol != "agent" && rol != "hub" {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "rol desconocido"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                tr!("unknown role", "rol desconocido"),
+            ));
         }
         if encender {
             if rol == "hub" && red && !rede_hub::auth::has_password(&config::rede_home()?) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
-                    "antes de abrirlo a la red, ponle una contraseña a la web",
+                    tr!(
+                        "set a web password before opening it to the network",
+                        "antes de abrirlo a la red, ponle una contraseña a la web"
+                    ),
                 ));
             }
             start(&rol, red)
@@ -261,7 +363,10 @@ pub async fn invitar() -> Answer<Invite> {
         let huella = rede_core::auth::hex(&rede_hub::tls::pin(&home).map_err(|_| {
             io::Error::new(
                 ErrorKind::NotFound,
-                "primero enciende el hub en este equipo",
+                tr!(
+                    "turn on the hub on this device first",
+                    "primero enciende el hub en este equipo"
+                ),
             )
         })?);
         Ok(Invite {

@@ -9,6 +9,7 @@ use hyper_util::rt::TokioIo;
 use rede_core::config::Config;
 use rede_core::path::safe_open;
 use rede_core::protocol::Fetch;
+use rede_core::tr;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, ErrorKind, Seek, SeekFrom};
@@ -73,7 +74,13 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> Answer {
     let config = match Config::load(home, user_home) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("no puedo leer la config: {e}");
+            eprintln!(
+                "{}",
+                tr!(
+                    "cannot read the config: {e}",
+                    "no puedo leer la config: {e}"
+                )
+            );
             return refuse(404, None);
         }
     };
@@ -126,7 +133,7 @@ fn body_of(
                 if !tokio::task::spawn_blocking(move || still_shared()).await? {
                     return Err(io::Error::new(
                         ErrorKind::PermissionDenied,
-                        "se ha dejado de compartir",
+                        tr!("no longer shared", "se ha dejado de compartir"),
                     ));
                 }
                 checked = Instant::now();
@@ -139,7 +146,10 @@ fn body_of(
             if n == 0 {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
-                    "el archivo encogió mientras se enviaba",
+                    tr!(
+                        "the file shrank while being sent",
+                        "el archivo encogió mientras se enviaba"
+                    ),
                 ));
             }
             Ok(Some((
@@ -162,7 +172,7 @@ async fn send(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Va dentro de una URL: solo se acepta lo que el hub genera de verdad.
     if fetch.req_id.is_empty() || !fetch.req_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("número de pedido no válido".into());
+        return Err(tr!("invalid request number", "número de pedido no válido").into());
     }
     let uri = format!("/upload/{}", fetch.req_id);
     let share = fetch.share.clone();
@@ -221,7 +231,13 @@ pub(crate) async fn run(
     // El permiso se queda aquí hasta que acaba la subida.
     let has_room = permit.is_some();
     if let Err(e) = send(&host, &token, pin, home, user_home, fetch, has_room).await {
-        eprintln!("la subida de {what:?} no terminó: {e}");
+        eprintln!(
+            "{}",
+            tr!(
+                "upload of {what:?} did not finish: {e}",
+                "la subida de {what:?} no terminó: {e}"
+            )
+        );
     }
     drop(permit);
 }

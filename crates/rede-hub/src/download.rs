@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rede_core::protocol::{Fetch, HubMsg};
+use rede_core::tr;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::timeout;
@@ -100,7 +101,11 @@ pub(crate) async fn download(
         let Some((orders, conn_id)) = hub.conns.get(&device).map(|c| (c.orders.clone(), c.id))
         else {
             return if hub.devices.contains_key(&device) {
-                (StatusCode::SERVICE_UNAVAILABLE, "ese equipo está apagado").into_response()
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    tr!("that device is off", "ese equipo está apagado"),
+                )
+                    .into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
             };
@@ -108,7 +113,10 @@ pub(crate) async fn download(
         let Ok(slot) = hub.slots.clone().try_acquire_owned() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "demasiadas descargas a la vez",
+                tr!(
+                    "too many downloads at once",
+                    "demasiadas descargas a la vez"
+                ),
             )
                 .into_response();
         };
@@ -132,7 +140,11 @@ pub(crate) async fn download(
     }
     let Ok(Ok(mut res)) = timeout(AGENT_WAIT, rx).await else {
         state.lock().await.pending.remove(&req_id);
-        return (StatusCode::GATEWAY_TIMEOUT, "ese equipo no contesta").into_response();
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            tr!("that device does not answer", "ese equipo no contesta"),
+        )
+            .into_response();
     };
     let h = res.headers_mut();
     for (name, value) in [

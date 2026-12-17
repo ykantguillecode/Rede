@@ -10,6 +10,9 @@
   var files = Object.create(null); // equipo -> { carpeta: [ {path,size,mtime} ] }
   var MEDIA = /\.(mp4|m4v|mov|webm|mp3|m4a|aac|wav|ogg|oga|opus|flac|jpe?g|png|gif|webp)$/i;
   var SHOW_MAX = 200;
+  var ES = document.documentElement.lang === 'es-ES';
+  // El idioma lo pone el hub en la página: texto en inglés y en español.
+  function tr(en, es) { return ES ? es : en; }
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -23,8 +26,8 @@
 
   function api(url) {
     return fetch(url, { credentials: 'same-origin' }).then(function (r) {
-      if (r.status === 401) { location.href = '/login'; throw new Error('sesión'); }
-      if (!r.ok) throw new Error(r.status === 503 ? 'el hub no está listo' : 'error ' + r.status);
+      if (r.status === 401) { location.href = '/login'; throw new Error('session'); }
+      if (!r.ok) throw new Error(r.status === 503 ? tr('the hub is not ready', 'el hub no está listo') : 'error ' + r.status);
       return r.json();
     });
   }
@@ -36,8 +39,8 @@
     return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
   }
   function when(d) {
-    if (d.online) return 'conectado';
-    return d.last_seen ? 'visto ' + new Date(d.last_seen * 1000).toLocaleString() : 'sin datos';
+    if (d.online) return tr('online', 'conectado');
+    return d.last_seen ? tr('seen ', 'visto ') + new Date(d.last_seen * 1000).toLocaleString(ES ? 'es-ES' : 'en') : tr('no data', 'sin datos');
   }
   // Para buscar: sin tildes ni mayúsculas, y NFC y NFD (macOS) quedan iguales.
   function fold(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
@@ -80,20 +83,22 @@
     if (MEDIA.test(path)) {
       var p = el('button', 'act', '▶');
       p.type = 'button';
-      p.title = 'Reproducir';
+      p.title = tr('Play', 'Reproducir');
+      p.setAttribute('aria-label', p.title + ' ' + name);
       p.onclick = function () { play(href, path); };
       row.appendChild(p);
     }
     var a = el('a', 'act', '⬇');
     a.href = href;
-    a.title = 'Descargar';
+    a.title = tr('Download', 'Descargar');
+    a.setAttribute('aria-label', a.title + ' ' + name);
     row.appendChild(a);
     return row;
   }
 
   function crumbsFor(parts) {
     clear(crumbs);
-    var all = [['Equipos', []]];
+    var all = [[tr('Devices', 'Equipos'), []]];
     for (var i = 0; i < parts.length; i++) all.push([parts[i], parts.slice(0, i + 1)]);
     all.forEach(function (c, i) {
       if (i) crumbs.appendChild(document.createTextNode(' / '));
@@ -106,14 +111,14 @@
   function viewDevices() {
     crumbsFor([]);
     clear(main);
-    if (!devices.length) main.appendChild(el('p', '', 'Aún no hay equipos. En el hub: rede invite'));
+    if (!devices.length) main.appendChild(el('p', '', tr('No devices yet. On the hub: rede invite', 'Aún no hay equipos. En el hub: rede invite')));
     devices.forEach(function (d) {
       var n = Object.keys(d.shares).reduce(function (t, k) { return t + d.shares[k]; }, 0);
       var row = el('a', 'row' + (d.online ? '' : ' off'));
       row.href = hash([d.name]);
       row.appendChild(el('span', 'dot'));
       row.appendChild(el('span', 'name', d.name));
-      row.appendChild(el('span', 'meta', n + ' archivos · ' + when(d)));
+      row.appendChild(el('span', 'meta', n + tr(' files · ', ' archivos · ') + when(d)));
       main.appendChild(row);
     });
   }
@@ -122,12 +127,12 @@
     var d = devices.filter(function (x) { return x.name === dev; })[0];
     crumbsFor([dev]);
     clear(main);
-    if (!d) { main.appendChild(el('p', '', 'Ese equipo no existe.')); return; }
+    if (!d) { main.appendChild(el('p', '', tr('That device does not exist.', 'Ese equipo no existe.'))); return; }
     Object.keys(d.shares).sort().forEach(function (share) {
       var row = el('a', 'row' + (d.online ? '' : ' off'));
       row.href = hash([dev, share]);
       row.appendChild(el('span', 'name', share));
-      row.appendChild(el('span', 'meta', d.shares[share] + ' archivos'));
+      row.appendChild(el('span', 'meta', d.shares[share] + tr(' files', ' archivos')));
       main.appendChild(row);
     });
   }
@@ -147,13 +152,13 @@
         var row = el('a', 'row');
         row.href = hash([dev, share].concat(dir, [name]));
         row.appendChild(el('span', 'name', '📁 ' + name));
-        row.appendChild(el('span', 'meta', folders[name] + ' archivos'));
+        row.appendChild(el('span', 'meta', folders[name] + tr(' files', ' archivos')));
         main.appendChild(row);
       });
       list.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; }).forEach(function (x) {
         main.appendChild(fileRow(dev, share, x[1].path, x[0], x[1].size));
       });
-      if (!main.firstChild) main.appendChild(el('p', '', 'Carpeta vacía.'));
+      if (!main.firstChild) main.appendChild(el('p', '', tr('Empty folder.', 'Carpeta vacía.')));
     });
   }
 
@@ -180,8 +185,8 @@
         row.insertBefore(el('span', 'meta', h[0] + ' · ' + h[1]), row.children[1]);
         main.appendChild(row);
       });
-      if (total > hits.length) main.appendChild(el('p', '', 'y ' + (total - hits.length) + ' más: afina la búsqueda'));
-      if (!total) main.appendChild(el('p', '', 'Nada encontrado.'));
+      if (total > hits.length) main.appendChild(el('p', '', tr('and ', 'y ') + (total - hits.length) + tr(' more: narrow your search', ' más: afina la búsqueda')));
+      if (!total) main.appendChild(el('p', '', tr('Nothing found.', 'Nada encontrado.')));
     });
   }
 
@@ -196,7 +201,7 @@
       else if (p.length === 1) work = Promise.resolve(viewShares(p[0]));
       else work = viewDir(p[0], p[1], p.slice(2));
     }
-    work.catch(function (e) { if (e.message !== 'sesión') say(e.message); });
+    work.catch(function (e) { if (e.message !== 'session') say(e.message); });
   }
 
   var timer;
@@ -206,5 +211,5 @@
   setInterval(function () {
     loadDevices().then(function () { if (box.value.trim().length < 2 && !location.hash.replace('#', '').replace('/', '')) route(); }).catch(function () {});
   }, 30000);
-  loadDevices().then(route).catch(function (e) { if (e.message !== 'sesión') say(e.message); });
+  loadDevices().then(route).catch(function (e) { if (e.message !== 'session') say(e.message); });
 })();

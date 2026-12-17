@@ -1,32 +1,50 @@
+@font-face { font-family: Inter; font-weight: 400; src: url(/fonts/Inter-Regular.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 600; src: url(/fonts/Inter-SemiBold.woff2) format("woff2"); }
+/* La misma paleta que la app; claro u oscuro según el dispositivo que mira. */
+:root {
+  color-scheme: light;
+  --fondo: #F0FFF1; --panel: #fff; --texto: #1E0B36; --suave: #52456B; --linea: #B3E9C7; --borde: #8367C7;
+  --acento: #5603AD; --sobre-acento: #fff; --bien: #17603A; --mal: #A4123F;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --fondo: #140A24; --panel: #20123A; --texto: #F0FFF1; --suave: #BFB0DE; --linea: #3A2860;
+    --acento: #BBA4F0; --sobre-acento: #1E0B36; --bien: #B3E9C7; --mal: #FF9DB0;
+  }
+}
 * { box-sizing: border-box; }
-body { margin: 0; font: 16px/1.4 -apple-system, "Helvetica Neue", Arial, sans-serif; color: #1c1c1e; background: #f5f5f7; }
-header { display: flex; align-items: center; padding: 8px 12px; background: #fff; border-bottom: 1px solid #d8d8dc; }
+body { margin: 0; font: 16px/1.4 Inter, system-ui, -apple-system, sans-serif; color: var(--texto); background: var(--fondo); }
+header { display: flex; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--linea); }
 header .brand { font-weight: 700; color: inherit; text-decoration: none; margin-right: 12px; }
-header input { flex: 1; min-width: 0; padding: 8px 10px; font-size: 16px; border: 1px solid #c8c8cc; border-radius: 8px; }
+header input { flex: 1; min-width: 0; padding: 8px 10px; font-size: 16px; border: 1px solid var(--borde); border-radius: 8px; }
 header form { margin: 0 0 0 12px; }
-button { font-size: 15px; padding: 7px 12px; border: 1px solid #c8c8cc; border-radius: 8px; background: #fff; cursor: pointer; }
-nav { padding: 8px 12px; font-size: 14px; color: #6e6e73; }
-nav a { color: #0a60d0; text-decoration: none; }
+button { font-size: 15px; padding: 7px 12px; border: 1px solid var(--borde); border-radius: 8px; background: var(--panel); cursor: pointer; }
+nav { padding: 8px 12px; font-size: 14px; color: var(--suave); }
+nav a { color: var(--acento); text-decoration: none; }
 main { padding: 0 12px 24px; max-width: 900px; margin: 0 auto; }
-#msg { padding: 0 12px; color: #b3261e; }
-.row { display: flex; align-items: center; padding: 10px 12px; margin-bottom: 6px; background: #fff; border-radius: 10px; color: inherit; text-decoration: none; }
+#msg { padding: 0 12px; color: var(--mal); }
+.row { display: flex; align-items: center; padding: 10px 12px; margin-bottom: 6px; background: var(--panel); border-radius: 10px; color: inherit; text-decoration: none; }
 .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .meta { margin-left: 10px; font-size: 13px; color: #6e6e73; white-space: nowrap; }
-.row .act { margin-left: 10px; text-decoration: none; font-size: 18px; color: #0a60d0; background: none; border: 0; padding: 0 4px; }
-.dot { width: 10px; height: 10px; border-radius: 5px; background: #2fb344; margin-right: 10px; flex: none; }
-.off .dot { background: #b0b0b5; }
-.off { color: #8a8a8f; }
+.row .meta { margin-left: 10px; font-size: 13px; color: var(--suave); white-space: nowrap; }
+.row .act { margin-left: 10px; text-decoration: none; font-size: 18px; color: var(--acento); background: none; border: 0; padding: 0 4px; }
+.dot { width: 10px; height: 10px; border-radius: 5px; background: var(--bien); margin-right: 10px; flex: none; }
+.off .dot { background: var(--suave); }
+.off { color: var(--suave); }
 #player { padding: 0 12px; max-width: 900px; margin: 0 auto; }
 #player video, #player img { width: 100%; max-height: 70vh; background: #000; border-radius: 10px; }
 #player audio { width: 100%; }
 .login { display: flex; justify-content: center; padding-top: 15vh; }
-.login form { background: #fff; padding: 24px; border-radius: 12px; width: 300px; }
+.login form { background: var(--panel); padding: 24px; border-radius: 12px; width: 300px; }
 .login label, .login input { display: block; width: 100%; }
-.login input { margin: 6px 0 14px; padding: 9px; font-size: 16px; border: 1px solid #c8c8cc; border-radius: 8px; }
-.err { color: #b3261e; min-height: 1.4em; margin: 0 0 8px; }
-@media (prefers-color-scheme: dark) {
-  body { background: #000; color: #f2f2f7; }
-  header, .row, .login form, button { background: #1c1c1e; border-color: #38383a; color: #f2f2f7; }
-  header input, .login input { background: #2c2c2e; border-color: #38383a; color: #f2f2f7; }
-  nav a, .row .act { color: #4d9bff; }
-}
+.login input { margin: 6px 0 14px; padding: 9px; font-size: 16px; border: 1px solid var(--borde); border-radius: 8px; }
+.err { color: var(--mal); min-height: 1.4em; margin: 0 0 8px; }
+header .brand { display: flex; align-items: center; color: var(--acento); }
+header .brand img { margin-right: 4px; }
+button, input { font-family: inherit; color: var(--texto); }
+header input, .login input { background: var(--panel); }
+.login form { border: 1px solid var(--linea); text-align: center; }
+.login h1 { margin: 0 0 8px; }
+.login label { text-align: left; }
+.login button { width: 100%; background: var(--acento); border-color: var(--acento); color: var(--sobre-acento); font-weight: 600; }
+button:focus, a:focus, input:focus { outline: 3px solid var(--borde); outline-offset: 2px; }

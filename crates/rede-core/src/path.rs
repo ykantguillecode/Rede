@@ -1,5 +1,6 @@
 //! Convierte una ruta que llega de fuera en un archivo que está permitido leer.
 
+use crate::tr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 #[cfg(unix)]
@@ -79,12 +80,16 @@ pub fn hidden_or_link(meta: &Metadata) -> bool {
 fn walk(root: &Path, rel: &str) -> io::Result<(PathBuf, Metadata)> {
     // Antes de tocar el disco, para no revelar qué existe.
     if !rel_ok(rel) {
-        return Err(denied(
-            "ruta vacía, absoluta, con `..`, oculta o demasiado larga",
-        ));
+        return Err(denied(&tr!(
+            "path is empty, absolute, contains `..`, is hidden or too long",
+            "ruta vacía, absoluta, con `..`, oculta o demasiado larga"
+        )));
     }
     if fs::canonicalize(root)? != root {
-        return Err(denied("la carpeta compartida ahora es otra"));
+        return Err(denied(&tr!(
+            "the shared folder is now a different one",
+            "la carpeta compartida ahora es otra"
+        )));
     }
     let mut path = root.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
@@ -95,14 +100,20 @@ fn walk(root: &Path, rel: &str) -> io::Result<(PathBuf, Metadata)> {
         let last = i + 1 == parts.len();
         // is_file antes de abrir: abrir un FIFO para leer se queda colgado para siempre.
         if (last && !m.is_file()) || (!last && !m.is_dir()) || hidden_or_link(&m) {
-            return Err(denied("symlink o tipo de archivo no permitido"));
+            return Err(denied(&tr!(
+                "symlink or file type not allowed",
+                "symlink o tipo de archivo no permitido"
+            )));
         }
         meta = Some(m);
     }
     // Mayúsculas distintas o nombres cortos 8.3 (`SSH~1` por `.ssh`) llegarían a otro nombre.
     #[cfg(windows)]
     if fs::canonicalize(&path)? != path {
-        return Err(denied("ese nombre no es el real del archivo"));
+        return Err(denied(&tr!(
+            "that is not the file's real name",
+            "ese nombre no es el real del archivo"
+        )));
     }
     Ok((path, meta.expect("split siempre da al menos un trozo")))
 }
@@ -119,7 +130,10 @@ pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
         .open(path)?;
     let after = file.metadata()?;
     if !after.is_file() || (after.dev(), after.ino()) != (before.dev(), before.ino()) {
-        return Err(denied("el archivo cambió mientras se abría"));
+        return Err(denied(&tr!(
+            "the file changed while being opened",
+            "el archivo cambió mientras se abría"
+        )));
     }
     Ok((file, after))
 }
@@ -137,7 +151,10 @@ pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
         .open(path)?;
     let after = file.metadata()?;
     if !after.is_file() || hidden_or_link(&after) {
-        return Err(denied("el archivo cambió mientras se abría"));
+        return Err(denied(&tr!(
+            "the file changed while being opened",
+            "el archivo cambió mientras se abría"
+        )));
     }
     Ok((file, after))
 }

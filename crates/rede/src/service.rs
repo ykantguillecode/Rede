@@ -2,6 +2,7 @@
 //! Siempre por usuario: el agente necesita tus carpetas y tu `~/.rede`.
 
 use rede_core::service;
+use rede_core::tr;
 use std::io;
 use std::net::IpAddr;
 
@@ -53,11 +54,43 @@ fn arguments(role: Role, hub: &HubArgs) -> Vec<String> {
 
 pub fn install(role: Role, hub: HubArgs, print: bool) -> io::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    service::install(role.name(), &exe, &arguments(role, &hub), print)
+    service::install(role.name(), &exe, &arguments(role, &hub), print, true)
+}
+
+/// Tras la primera ejecución a mano (o al emparejar), que arranque solo. No es fatal si falla.
+pub fn auto(role: Role, hub: HubArgs, start: bool) {
+    let done = std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .and_then(|exe| service::auto_install(role.name(), &exe, &arguments(role, &hub), start));
+    match done {
+        Ok(true) => println!(
+            "{}",
+            tr!(
+                "From now on it starts at login (to undo: rede uninstall-service {}).",
+                "A partir de ahora arranca solo al iniciar sesión (para quitarlo: rede uninstall-service {}).",
+                role.name()
+            )
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "{}",
+            tr!(
+                "warning: could not add it to startup: {e}",
+                "aviso: no he podido dejarlo en el arranque automático: {e}"
+            )
+        ),
+    }
 }
 
 pub fn uninstall(role: Role) -> io::Result<()> {
     service::uninstall(role.name())?;
-    println!("{} ya no arranca solo.", role.name());
+    println!(
+        "{}",
+        tr!(
+            "{} no longer starts on its own.",
+            "{} ya no arranca solo.",
+            role.name()
+        )
+    );
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! Cualquiera de la red puede anunciar lo que quiera: encontrar no es confiar. Unirse sigue pidiendo
 //! código y huella, y de lo anunciado solo se usan el nombre (limpio), una IPv4 y el puerto.
 
+use crate::tr;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::BTreeMap;
 use std::io;
@@ -52,7 +53,15 @@ pub fn advertise_forever(kind: Kind, name: String, port: u16, bind: IpAddr) -> i
                 let _ = done.recv_timeout(Duration::from_secs(2));
             }
             daemon = advertise(kind, &name, port, bind)
-                .inspect_err(|e| eprintln!("aviso: no puedo anunciar en la red ({e})"))
+                .inspect_err(|e| {
+                    eprintln!(
+                        "{}",
+                        tr!(
+                            "warning: cannot announce on the network ({e})",
+                            "aviso: no puedo anunciar en la red ({e})"
+                        )
+                    )
+                })
                 .ok();
         }
     });

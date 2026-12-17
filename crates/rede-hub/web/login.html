@@ -1,17 +1,18 @@
 <!doctype html>
-<html lang="es">
+<html lang="{{lang}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rede · entrar</title>
+<title>Rede · {{enter}}</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body class="login">
 <form method="post" action="/login">
+  <img src="/logo.svg" alt="" width="72" height="72">
   <h1>Rede</h1>
   <p class="err">{{msg}}</p>
-  <label>Contraseña <input type="password" name="password" autofocus autocomplete="current-password"></label>
-  <button type="submit">Entrar</button>
+  <label>{{password}} <input type="password" name="password" autofocus autocomplete="current-password"></label>
+  <button type="submit">{{enter}}</button>
 </form>
 </body>
 </html>

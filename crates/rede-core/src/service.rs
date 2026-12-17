@@ -2,6 +2,8 @@
 //! y lo poco que hace falta en Windows. Solo llevan rutas y opciones fijas, nunca secretos.
 
 use crate::config;
+use crate::tr;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -11,17 +13,22 @@ fn clean(text: &str) -> io::Result<&str> {
     if text.chars().any(char::is_control) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "hay caracteres de control en una ruta u opción",
+            tr!(
+                "there are control characters in a path or option",
+                "hay caracteres de control en una ruta u opción"
+            ),
         ));
     }
     Ok(text)
 }
 
 fn utf8(path: &Path) -> io::Result<&str> {
-    clean(
-        path.to_str()
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "la ruta no es UTF-8"))?,
-    )
+    clean(path.to_str().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            tr!("the path is not UTF-8", "la ruta no es UTF-8"),
+        )
+    })?)
 }
 
 fn xml(text: &str) -> String {
@@ -82,7 +89,7 @@ pub fn task_xml(user: &str, exe: &Path, args: &[String]) -> io::Result<String> {
         if arg.contains('"') {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "una opción lleva comillas",
+                tr!("an option contains quotes", "una opción lleva comillas"),
             ));
         }
         joined.push(if arg.contains(' ') {
@@ -159,14 +166,20 @@ fn command(program: &str) -> Command {
 }
 
 fn run(program: &str, args: &[&str]) -> io::Result<()> {
-    let status = command(program)
-        .args(args)
-        .status()
-        .map_err(|e| io::Error::new(e.kind(), format!("no puedo ejecutar {program}: {e}")))?;
+    let status = command(program).args(args).status().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            tr!(
+                "cannot run {program}: {e}",
+                "no puedo ejecutar {program}: {e}"
+            ),
+        )
+    })?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
+        Err(io::Error::other(tr!(
+            "`{program} {}` failed ({status})",
             "`{program} {}` falló ({status})",
             args.join(" ")
         )))
@@ -223,12 +236,92 @@ fn contents(role: &str, exe: &Path, args: &[String], log: &Path) -> io::Result<S
     }
 }
 
-/// Hace que `exe args` arranque solo, por usuario. Con `print` solo enseña el archivo.
-pub fn install(role: &str, exe: &Path, args: &[String], print: bool) -> io::Result<()> {
+/// Lo que se ha decidido sobre cada papel: `true` encendido, `false` apagado a propósito.
+fn choices_file() -> io::Result<PathBuf> {
+    Ok(config::rede_home()?.join("autostart.json"))
+}
+
+fn read_choices(file: &Path) -> BTreeMap<String, bool> {
+    fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// ¿Ya se ha decidido qué hace este equipo?
+pub fn chosen(role: &str) -> Option<bool> {
+    read_choices(&choices_file().ok()?).get(role).copied()
+}
+
+pub fn remember(role: &str, on: bool) -> io::Result<()> {
+    let file = choices_file()?;
+    config::create_home(&config::rede_home()?)?;
+    let mut choices = read_choices(&file);
+    choices.insert(role.to_owned(), on);
+    config::write_atomic(&file, &serde_json::to_vec(&choices)?)
+}
+
+/// Una ruta que mañana no existirá: imagen AppImage, o app de macOS abierta desde Descargas.
+fn temporary(exe: &Path) -> bool {
+    let text = exe.to_string_lossy();
+    text.contains("/AppTranslocation/") || text.starts_with("/tmp/.mount_")
+}
+
+/// Un binario recién compilado en `target/`: no se registra solo, para no dejar servicios al desarrollar.
+fn developing(exe: &Path) -> bool {
+    exe.components().any(|c| c.as_os_str() == "target")
+}
+
+/// El archivo del servicio instalado (`None` si no hay, o en Windows, que no lo guardamos).
+pub fn unit_text(role: &str) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    fs::read_to_string(files(role).ok()?.0).ok()
+}
+
+/// Primera ejecución: deja el arranque automático puesto sin que nadie lo pida. Respeta un "apagar"
+/// anterior. Con `start`, además lo arranca ya. Devuelve si ha quedado instalado ahora.
+pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io::Result<bool> {
+    // Un servicio que quedó apuntando a `target/` (pruebas) se rehace con el programa instalado.
+    let stale = unit_text(role).is_some_and(|t| t.contains("/target/"));
+    if developing(exe)
+        || temporary(exe)
+        || chosen(role) == Some(false)
+        || std::env::var_os("REDE_HOME").is_some()
+        || (installed(role) && !stale)
+    {
+        return Ok(false);
+    }
+    // Al rehacerlo se conserva lo abierto que estuviera el hub.
+    let mut args = args.to_vec();
+    if unit_text(role).is_some_and(|t| t.contains("0.0.0.0")) {
+        for a in &mut args {
+            if a == "127.0.0.1" {
+                *a = "0.0.0.0".into();
+            }
+        }
+    }
+    install(role, exe, &args, false, start)?;
+    Ok(true)
+}
+
+/// Hace que `exe args` arranque solo, por usuario. Con `print` solo enseña el archivo; sin `start`,
+/// empieza en el próximo inicio de sesión.
+pub fn install(
+    role: &str,
+    exe: &Path,
+    args: &[String],
+    print: bool,
+    start: bool,
+) -> io::Result<()> {
     if cfg!(windows) && role == "hub" {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
-            "el hub no se ejecuta en Windows",
+            tr!(
+                "the hub does not run on Windows",
+                "el hub no se ejecuta en Windows"
+            ),
         ));
     }
     let (file, log) = files(role)?;
@@ -241,18 +334,37 @@ pub fn install(role: &str, exe: &Path, args: &[String], print: bool) -> io::Resu
     if std::env::var_os("REDE_HOME").is_some() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "tienes REDE_HOME definida y el servicio no la heredaría; quítala (se usará ~/.rede)",
+            tr!(
+                "REDE_HOME is set and the service would not inherit it; unset it (~/.rede will be used)",
+                "tienes REDE_HOME definida y el servicio no la heredaría; quítala (se usará ~/.rede)"
+            ),
         ));
     }
     if role == "agent" && !config::rede_home()?.join("agent.json").exists() {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "este equipo no está emparejado: primero `rede join`",
+            tr!(
+                "this device is not paired: run `rede join` first",
+                "este equipo no está emparejado: primero `rede join`"
+            ),
         ));
     }
-    if exe.components().any(|c| c.as_os_str() == "target") {
+    if temporary(exe) {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            tr!(
+                "this program is in a temporary folder: install it (on macOS, move it to Applications)",
+                "este programa está en una carpeta temporal: instálalo (en macOS, muévelo a Aplicaciones)"
+            ),
+        ));
+    }
+    if developing(exe) {
         eprintln!(
-            "aviso: este binario está en `target/`; mejor instálalo con `cargo install --path crates/rede`"
+            "{}",
+            tr!(
+                "warning: this binary is in `target/`; better install it with `cargo install --path crates/rede`",
+                "aviso: este binario está en `target/`; mejor instálalo con `cargo install --path crates/rede`"
+            )
         );
     }
     if let Some(dir) = file.parent() {
@@ -270,35 +382,63 @@ pub fn install(role: &str, exe: &Path, args: &[String], print: bool) -> io::Resu
         let created = run("schtasks", &["/Create", "/XML", &path, "/TN", &label, "/F"]);
         let _ = fs::remove_file(&file);
         created?;
-        run("schtasks", &["/Run", "/TN", &label])?;
-        println!("Listo. Registro: {}", log.display());
+        if start {
+            run("schtasks", &["/Run", "/TN", &label])?;
+        }
+        println!(
+            "{}",
+            tr!("Done. Log: {}", "Listo. Registro: {}", log.display())
+        );
     } else if cfg!(target_os = "macos") {
         fs::write(&file, text)?;
-        let domain = format!("gui/{}", owner(&file)?);
-        // Si ya estaba cargado, primero se descarga (si no lo estaba, falla y no importa).
-        let _ = succeeds("launchctl", &["bootout", &format!("{domain}/{label}")]);
-        run(
-            "launchctl",
-            &["bootstrap", &domain, &file.to_string_lossy()],
-        )?;
-        println!("Listo. Registro: {}", log.display());
+        // Sin `start` basta el archivo: launchd lo carga al iniciar sesión.
+        if start {
+            let domain = format!("gui/{}", owner(&file)?);
+            // Si ya estaba cargado, primero se descarga (si no lo estaba, falla y no importa).
+            let _ = succeeds("launchctl", &["bootout", &format!("{domain}/{label}")]);
+            run(
+                "launchctl",
+                &["bootstrap", &domain, &file.to_string_lossy()],
+            )?;
+        }
+        println!(
+            "{}",
+            tr!("Done. Log: {}", "Listo. Registro: {}", log.display())
+        );
     } else {
         fs::write(&file, text)?;
         run("systemctl", &["--user", "daemon-reload"])?;
         run("systemctl", &["--user", "enable", &label])?;
-        // `restart` y no `start`: si ya corría con opciones viejas, que las cambie.
-        run("systemctl", &["--user", "restart", &label])?;
-        println!("Listo. Para ver lo que hace: journalctl --user -u {label} -f");
+        if start {
+            // `restart` y no `start`: si ya corría con opciones viejas, que las cambie.
+            run("systemctl", &["--user", "restart", &label])?;
+        }
         println!(
-            "Para que arranque sin que nadie inicie sesión (la Raspberry): loginctl enable-linger $USER"
+            "{}",
+            tr!(
+                "Done. To see what it does: journalctl --user -u {label} -f",
+                "Listo. Para ver lo que hace: journalctl --user -u {label} -f"
+            )
+        );
+        println!(
+            "{}",
+            tr!(
+                "To start without anyone logging in (Raspberry): loginctl enable-linger $USER",
+                "Para que arranque sin que nadie inicie sesión (la Raspberry): loginctl enable-linger $USER"
+            )
         );
     }
-    Ok(())
+    remember(role, true)
 }
 
 pub fn uninstall(role: &str) -> io::Result<()> {
     let (file, _) = files(role)?;
     let label = label(role);
+    // Primero se apunta: si algo falla después, que no vuelva a instalarse solo.
+    remember(role, false)?;
+    if !installed(role) {
+        return Ok(());
+    }
     if cfg!(windows) {
         let _ = succeeds("schtasks", &["/End", "/TN", &label]);
         run("schtasks", &["/Delete", "/TN", &label, "/F"])?;
@@ -348,6 +488,17 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_se_registra_solo_lo_pasajero_ni_lo_de_desarrollo() {
+        assert!(temporary(Path::new("/tmp/.mount_RedeAb/usr/bin/rede-app")));
+        assert!(temporary(Path::new(
+            "/private/var/folders/x/AppTranslocation/y/d/Rede.app/rede-app"
+        )));
+        assert!(!temporary(Path::new("/usr/bin/rede-app")));
+        assert!(developing(Path::new("/home/a/Rede/target/release/rede")));
+        assert!(!developing(Path::new("/home/a/.cargo/bin/rede")));
     }
 
     #[test]

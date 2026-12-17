@@ -2,6 +2,7 @@
 //! clave pública del hub al emparejarse (`rede join`) y desde entonces solo habla con quien la tenga.
 
 use rede_core::auth::cert_pin;
+use rede_core::tr;
 use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -41,9 +42,10 @@ impl ServerCertVerifier for Pin {
         let pin = cert_pin(end_entity).map_err(|e| TlsError::General(e.to_string()))?;
         let _ = self.seen.set(pin);
         match self.want {
-            Some(want) if want != pin => {
-                Err(TlsError::General("la huella del hub no coincide".into()))
-            }
+            Some(want) if want != pin => Err(TlsError::General(tr!(
+                "the hub fingerprint does not match",
+                "la huella del hub no coincide"
+            ))),
             _ => Ok(rustls::client::danger::ServerCertVerified::assertion()),
         }
     }
@@ -102,14 +104,17 @@ pub async fn connect(
     let (host, _) = host_port.rsplit_once(':').ok_or_else(|| {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "falta el puerto: usa dirección:puerto",
+            tr!(
+                "missing port: use address:port",
+                "falta el puerto: usa dirección:puerto"
+            ),
         )
     })?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_owned()).map_err(|_| {
         io::Error::new(
             ErrorKind::InvalidInput,
-            format!("dirección no válida: {host}"),
+            tr!("invalid address: {host}", "dirección no válida: {host}"),
         )
     })?;
     let tcp = timeout(Duration::from_secs(10), TcpStream::connect(host_port))
@@ -117,10 +122,21 @@ pub async fn connect(
         .map_err(|_| {
             io::Error::new(
                 ErrorKind::TimedOut,
-                format!("el hub no responde en {host_port}"),
+                tr!(
+                    "the hub is not responding at {host_port}",
+                    "el hub no responde en {host_port}"
+                ),
             )
         })?
-        .map_err(|e| io::Error::new(e.kind(), format!("no puedo conectar con {host_port}: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                tr!(
+                    "cannot connect to {host_port}: {e}",
+                    "no puedo conectar con {host_port}: {e}"
+                ),
+            )
+        })?;
     let seen = Arc::new(OnceLock::new());
     let connector = TlsConnector::from(config(Pin {
         want,
@@ -130,28 +146,39 @@ pub async fn connect(
     let stream = timeout(Duration::from_secs(10), connector.connect(name, tcp)).await;
     match stream {
         Ok(Ok(s)) => {
-            let pin = seen
-                .get()
-                .copied()
-                .ok_or_else(|| io::Error::other("el hub no mandó certificado"))?;
+            let pin = seen.get().copied().ok_or_else(|| {
+                io::Error::other(tr!(
+                    "the hub sent no certificate",
+                    "el hub no mandó certificado"
+                ))
+            })?;
             Ok((s, pin))
         }
         Ok(Err(e)) => match (want, seen.get()) {
             (Some(want), Some(got)) if *got != want => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "el hub ha cambiado de identidad (no es el de la huella guardada). \
+                tr!(
+                    "the hub identity has changed (it does not match the saved fingerprint). Either you reinstalled the hub or deleted its ~/.rede, or someone is impersonating it. To pair again: on the hub run `rede forget` and `rede invite`, and here `rede join <hub> --fingerprint <the fingerprint `rede invite` prints ON THE HUB>`. Do not accept a fingerprint you have not read on the hub itself. The access token was not sent.",
+                    "el hub ha cambiado de identidad (no es el de la huella guardada). \
                      Puede ser que reinstalaras el hub o borraras su ~/.rede, pero también alguien que se hace pasar por él. \
                      Para volver a emparejar: en el hub `rede forget` y `rede invite`, y aquí `rede join <hub> --fingerprint <la huella que \
-                     imprime `rede invite` EN EL HUB>`. No aceptes ninguna huella que no hayas leído en el propio hub. No se ha enviado el pase.",
+                     imprime `rede invite` EN EL HUB>`. No aceptes ninguna huella que no hayas leído en el propio hub. No se ha enviado el pase."
+                ),
             )),
             _ => Err(io::Error::new(
                 e.kind(),
-                format!("fallo TLS con {host_port}: {e}"),
+                tr!(
+                    "TLS failure with {host_port}: {e}",
+                    "fallo TLS con {host_port}: {e}"
+                ),
             )),
         },
         Err(_) => Err(io::Error::new(
             ErrorKind::TimedOut,
-            format!("el hub no completa el TLS en {host_port}"),
+            tr!(
+                "the hub does not complete TLS at {host_port}",
+                "el hub no completa el TLS en {host_port}"
+            ),
         )),
     }
 }

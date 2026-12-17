@@ -7,6 +7,7 @@ mod commands;
 
 use rede_core::config;
 use rede_core::discover::{self, Kind};
+use rede_core::tr;
 use std::io;
 use std::net::IpAddr;
 use std::process::ExitCode;
@@ -38,7 +39,15 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
     if !bind.is_loopback() {
         let _ = config::hostname()
             .and_then(|name| discover::advertise_forever(Kind::Hub, name, PORT, bind))
-            .inspect_err(|e| eprintln!("aviso: no puedo anunciar el hub en la red ({e})"));
+            .inspect_err(|e| {
+                eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: cannot announce the hub on the network ({e})",
+                        "aviso: no puedo anunciar el hub en la red ({e})"
+                    )
+                )
+            });
     }
     runtime.block_on(rede_hub::serve(bind, PORT, Vec::new()))
 }
@@ -50,12 +59,29 @@ fn show(app: &AppHandle) {
     }
 }
 
+fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let open = MenuItem::with_id(
+        app,
+        "abrir",
+        tr!("Open Rede", "Abrir Rede"),
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "salir", tr!("Quit", "Salir"), true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
+}
+
+/// Tras cambiar de idioma.
+fn retranslate_tray(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(tray) = app.tray_by_id("rede") {
+        tray.set_menu(Some(tray_menu(app)?))?;
+    }
+    Ok(())
+}
+
 fn tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "abrir", "Abrir Rede", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "salir", "Salir", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
-    let mut icon = TrayIconBuilder::new()
-        .menu(&menu)
+    let mut icon = TrayIconBuilder::with_id("rede")
+        .menu(&tray_menu(app)?)
         .tooltip("Rede")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "abrir" => show(app),
@@ -75,12 +101,18 @@ fn window() -> io::Result<()> {
     let home = config::rede_home()?;
     config::create_home(&home)?;
     let lock = std::fs::File::create(home.join("app.lock"))?;
-    lock.try_lock()
-        .map_err(|_| io::Error::other("Rede ya está abierta: búscala en la bandeja"))?;
+    lock.try_lock().map_err(|_| {
+        io::Error::other(tr!(
+            "Rede is already open: look for it in the tray",
+            "Rede ya está abierta: búscala en la bandeja"
+        ))
+    })?;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::estado,
+            commands::ajustes,
+            commands::elegir,
             commands::buscar,
             commands::emparejar,
             commands::emparejar_aqui,
@@ -92,6 +124,7 @@ fn window() -> io::Result<()> {
             commands::olvidar,
         ])
         .setup(|app| {
+            tauri::async_runtime::spawn_blocking(commands::first_run);
             // Sin bandeja (algunos escritorios Linux), cerrar la ventana cierra la app.
             match tray(app.handle()) {
                 Ok(()) => {
@@ -105,7 +138,13 @@ fn window() -> io::Result<()> {
                         });
                     }
                 }
-                Err(e) => eprintln!("aviso: no hay bandeja ({e})"),
+                Err(e) => eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: no system tray ({e})",
+                        "aviso: no hay bandeja ({e})"
+                    )
+                ),
             }
             Ok(())
         })
@@ -114,6 +153,7 @@ fn window() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    rede_core::i18n::reload();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some(role @ ("agent" | "hub")) => service(role, &args),
@@ -132,6 +172,23 @@ fn main() -> ExitCode {
 mod tests {
     #[test]
     fn la_web_no_interpreta_texto_ajeno() {
+        let texts = include_str!("../web/i18n.js");
+        let texts: serde_json::Value = serde_json::from_str(
+            texts
+                .split_once("window.TEXTS = ")
+                .unwrap()
+                .1
+                .trim()
+                .trim_end_matches(';'),
+        )
+        .unwrap();
+        let keys = |lang: &str| texts[lang].as_object().unwrap().keys().collect::<Vec<_>>();
+        assert_eq!(keys("en"), keys("es"), "faltan textos en un idioma");
+        let html = include_str!("../web/index.html");
+        for key in html.split("data-i18n=\"").skip(1) {
+            let key = key.split('"').next().unwrap();
+            assert!(texts["en"][key].is_string(), "sin texto: {key}");
+        }
         let js = include_str!("../web/app.js");
         for bad in [
             "innerHTML",

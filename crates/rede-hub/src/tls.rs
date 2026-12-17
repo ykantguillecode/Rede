@@ -4,6 +4,7 @@
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, SanType, SerialNumber};
 use rede_core::auth::{cert_pin, random_bytes};
 use rede_core::config::{self, write_atomic};
+use rede_core::tr;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use std::fs;
@@ -117,15 +118,22 @@ pub fn pin(home: &Path) -> io::Result<[u8; 32]> {
     let cert = read_cert(home).ok_or_else(|| {
         io::Error::new(
             ErrorKind::NotFound,
-            "el hub aún no tiene certificado: arráncalo una vez con `rede hub`",
+            tr!(
+                "the hub has no certificate yet: run `rede hub` once",
+                "el hub aún no tiene certificado: arráncalo una vez con `rede hub`"
+            ),
         )
     })?;
     cert_pin(&cert)
 }
 
 pub fn acceptor(home: &Path) -> io::Result<TlsAcceptor> {
-    let cert =
-        read_cert(home).ok_or_else(|| io::Error::new(ErrorKind::NotFound, "falta hub-cert.pem"))?;
+    let cert = read_cert(home).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::NotFound,
+            tr!("hub-cert.pem is missing", "falta hub-cert.pem"),
+        )
+    })?;
     let key = KeyPair::from_pem(&fs::read_to_string(home.join(KEY))?).map_err(other)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     let config = rustls::ServerConfig::builder_with_provider(provider())

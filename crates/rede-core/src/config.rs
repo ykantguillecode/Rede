@@ -1,5 +1,6 @@
 //! Qué carpetas comparte este equipo. Vive en `~/.rede/config.toml`.
 
+use crate::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -20,7 +21,12 @@ fn invalid(why: impl Into<String>) -> io::Error {
 
 pub fn user_home() -> io::Result<PathBuf> {
     std::env::home_dir()
-        .ok_or_else(|| invalid("no encuentro tu carpeta personal"))?
+        .ok_or_else(|| {
+            invalid(tr!(
+                "cannot find your home folder",
+                "no encuentro tu carpeta personal"
+            ))
+        })?
         .canonicalize()
 }
 
@@ -42,7 +48,8 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(invalid(format!(
+        Err(invalid(tr!(
+            "invalid name: {name:?}. Use letters, numbers, - or _ (you can choose it with --name)",
             "nombre no válido: {name:?}. Usa letras, números, - o _ (puedes elegirlo con --name)"
         )))
     }
@@ -89,12 +96,14 @@ fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
         dir.components().next(),
         Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))
     ) {
-        return Err(invalid(
-            "solo se pueden compartir carpetas de un disco local",
-        ));
+        return Err(invalid(tr!(
+            "only folders on a local disk can be shared",
+            "solo se pueden compartir carpetas de un disco local"
+        )));
     }
     if !dir.is_absolute() || user_home.starts_with(dir) {
-        return Err(invalid(format!(
+        return Err(invalid(tr!(
+            "{} contains your whole home folder or is not absolute; share a more specific folder",
             "{} incluye toda tu carpeta personal o no es absoluta; comparte una carpeta más concreta",
             dir.display()
         )));
@@ -106,13 +115,20 @@ fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
         .take_while(|p| *p != user_home && p.parent().is_some())
         .any(|p| fs::metadata(p).is_ok_and(|m| crate::path::hidden_or_link(&m)));
     if hidden_attribute || visible.components().any(|c| is_hidden(c.as_os_str())) {
-        return Err(invalid(format!("{} es una carpeta oculta", dir.display())));
+        return Err(invalid(tr!(
+            "{} is a hidden folder",
+            "{} es una carpeta oculta",
+            dir.display()
+        )));
     }
     let contains_home = home
         .strip_prefix(dir)
         .is_ok_and(|rest| !rest.components().any(|c| is_hidden(c.as_os_str())));
     if dir.starts_with(home) || contains_home {
-        return Err(invalid("esa carpeta expondría la configuración de Rede"));
+        return Err(invalid(tr!(
+            "that folder would expose Rede's own settings",
+            "esa carpeta expondría la configuración de Rede"
+        )));
     }
     Ok(())
 }
@@ -131,7 +147,13 @@ impl Config {
             let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
             let checked = validate_name(name).and_then(|_| check_dir(&home, user_home, &real));
             if let Err(e) = &checked {
-                eprintln!("aviso: ignoro la carpeta compartida {name:?}: {e}");
+                eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: ignoring shared folder {name:?}: {e}",
+                        "aviso: ignoro la carpeta compartida {name:?}: {e}"
+                    )
+                );
             }
             checked.is_ok()
         });
@@ -155,15 +177,22 @@ impl Config {
             .canonicalize()
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
         if !dir.is_dir() {
-            return Err(invalid(format!("{} no es una carpeta", dir.display())));
+            return Err(invalid(tr!(
+                "{} is not a folder",
+                "{} no es una carpeta",
+                dir.display()
+            )));
         }
         if dir.to_str().is_none() {
-            return Err(invalid("la ruta no es UTF-8"));
+            return Err(invalid(tr!("the path is not UTF-8", "la ruta no es UTF-8")));
         }
         create_home(home)?;
         check_dir(&home.canonicalize()?, user_home, &dir)?;
         if let Some((other, _)) = self.shares.iter().find(|(_, p)| **p == dir) {
-            return Err(invalid(format!("esa carpeta ya se comparte como {other}")));
+            return Err(invalid(tr!(
+                "that folder is already shared as {other}",
+                "esa carpeta ya se comparte como {other}"
+            )));
         }
         let name = match name {
             Some(n) => n,
@@ -172,7 +201,8 @@ impl Config {
         .to_owned();
         validate_name(&name)?;
         if self.shares.contains_key(&name) {
-            return Err(invalid(format!(
+            return Err(invalid(tr!(
+                "a shared folder named {name} already exists; pick another with --name",
                 "ya hay una carpeta compartida llamada {name}; elige otro con --name"
             )));
         }
@@ -185,7 +215,10 @@ impl Config {
             Some(_) => Ok(()),
             None => Err(io::Error::new(
                 ErrorKind::NotFound,
-                format!("no hay ninguna carpeta compartida llamada {name}"),
+                tr!(
+                    "there is no shared folder named {name}",
+                    "no hay ninguna carpeta compartida llamada {name}"
+                ),
             )),
         }
     }
@@ -240,7 +273,12 @@ pub fn hostname() -> io::Result<String> {
 #[cfg(windows)]
 pub fn hostname() -> io::Result<String> {
     // En Windows, hasta 15 caracteres: valen como nombre de equipo.
-    std::env::var("COMPUTERNAME").map_err(|_| invalid("no sé el nombre de este equipo; usa --name"))
+    std::env::var("COMPUTERNAME").map_err(|_| {
+        invalid(&tr!(
+            "cannot tell this device's name; use --name",
+            "no sé el nombre de este equipo; usa --name"
+        ))
+    })
 }
 
 /// Direcciones IPv4 de este equipo (sin loopback): las que se pueden dar a otros equipos.

@@ -3,3 +3,5 @@
 *.token
 *.key
 .DS_Store
+/crates/rede-app/binaries/
+/crates/rede-app/gen/

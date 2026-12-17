@@ -7,6 +7,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::http::StatusCode;
 use rede_core::auth::{from_hex32, random_bytes, random_hex32, same, sha256, sha256_hex};
 use rede_core::config::{self, validate_name, write_atomic};
+use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -84,7 +85,7 @@ pub fn set_password(home: &Path, password: &str) -> io::Result<()> {
     if password.chars().count() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usa al menos 8 caracteres",
+            tr!("use at least 8 characters", "usa al menos 8 caracteres"),
         ));
     }
     let salt = SaltString::encode_b64(&random_bytes::<16>()?)
@@ -149,7 +150,10 @@ pub fn forget(home: &Path, name: &str) -> io::Result<()> {
         a.devices.remove(name).map(|_| ()).ok_or_else(|| {
             io::Error::new(
                 ErrorKind::NotFound,
-                format!("no hay ningún equipo emparejado llamado {name}"),
+                tr!(
+                    "there is no paired device named {name}",
+                    "no hay ningún equipo emparejado llamado {name}"
+                ),
             )
         })
     })?;

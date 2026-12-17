@@ -2,6 +2,7 @@
 
 use rede_core::path::{hidden_or_link, rel_ok};
 use rede_core::protocol::{FileEntry, Shares};
+use rede_core::tr;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,8 +50,12 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
     for (name, root) in shares {
         if root.canonicalize().ok().as_ref() != Some(root) {
             eprintln!(
-                "aviso: {name}: {} no existe o ahora es otra cosa",
-                root.display()
+                "{}",
+                tr!(
+                    "warning: {name}: {} is missing or is now something else",
+                    "aviso: {name}: {} no existe o ahora es otra cosa",
+                    root.display()
+                )
             );
             continue;
         }
@@ -68,7 +73,7 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("aviso: {e}");
+                    eprintln!("{}", tr!("warning: {e}", "aviso: {e}"));
                     continue;
                 }
             };
@@ -85,7 +90,13 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             // 80: lo que ocupan en el JSON las claves, el tamaño y la fecha de una entrada.
             bytes += json_len(rel) + 80;
             if total == MAX_FILES || bytes > MAX_BYTES {
-                eprintln!("aviso: hay demasiados archivos, el resto no se lista");
+                eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: too many files, the rest are not listed",
+                        "aviso: hay demasiados archivos, el resto no se lista"
+                    )
+                );
                 break;
             }
             total += 1;

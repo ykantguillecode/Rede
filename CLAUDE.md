@@ -45,6 +45,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 cargo run -p rede -- <subcomando>
 cargo run -p rede-app
+./scripts/instalar.sh            # paquete con app y CLI (Windows: scripts\instalar.ps1)
 cargo test -p rede-app && cargo clippy -p rede-app --all-targets -- -D warnings
 ```
 
@@ -60,6 +61,8 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
 - **Los archivos compartidos no son de fiar en el navegador**: servirlos con `X-Content-Type-Options: nosniff` y sin ejecutar HTML/SVG en el origen del hub.
 - **Un hub encontrado por mDNS no es de fiar**: el código solo va a quien tenga la huella completa; la confirmación
   a mano pide al menos 16 caracteres y nunca muestra la huella que ve este equipo.
+- **Todo texto que vea el usuario va en inglés (por defecto) y español de España**: `tr!(en, es)` en Rust,
+  `web/i18n.js` en la app. La ayuda de `--help` es solo en inglés.
 - **v1 es de solo lectura.**
 - **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.
 

@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod config;
 pub mod discover;
+pub mod i18n;
 pub mod path;
 pub mod protocol;
 pub mod service;
