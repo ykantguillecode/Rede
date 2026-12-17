@@ -1,0 +1,64 @@
+# Rede
+
+Herramienta personal para ver y descargar desde una web los archivos compartidos por varios ordenadores.
+Arquitectura, fases y decisiones: `docs/PLAN.md`. Léelo antes de implementar una fase y marca la fase al terminarla.
+
+## Con quién trabajas
+
+El usuario no sabe de servidores ni de programación de red y hace este proyecto para aprender.
+Habla en español, explica cada concepto nuevo la primera vez que aparezca (qué es y por qué se usa)
+y termina cada fase con un comando que pueda ejecutar para verla funcionar.
+
+## Coordinación de modelos
+
+Cuando haya que programar, el trabajo se reparte así (petición expresa del usuario):
+
+| Tarea | Modelo | Cómo |
+|---|---|---|
+| Planificar una fase, decidir arquitectura, protocolo o dependencias, revisar seguridad | Opus | `Agent` con `subagent_type: "Plan"`, `model: "opus"` |
+| Escribir y editar código y tests, arreglar errores | Sonnet | la sesión principal, o `Agent` con `model: "sonnet"` |
+| Buscar, grep, localizar archivos, tareas mecánicas simples | Haiku | `Agent` con `subagent_type: "Explore"`, `model: "haiku"` |
+
+- No uses `subagent_type: "fork"` para esto: un fork ignora `model`.
+- Un subagente arranca sin contexto: pásale la tarea, los archivos relevantes y las reglas de seguridad de abajo.
+- Flujo por fase: Opus planifica → Sonnet implementa → `cargo` en verde → explicar al usuario.
+
+## Estructura
+
+Workspace de Cargo, edición 2024. Un solo binario, `rede`.
+
+- `crates/rede-core`: protocolo, config, seguridad de rutas. Lo usan hub y agente.
+- `crates/rede-agent`: escaneo y conexión con el hub.
+- `crates/rede-hub`: servidor axum y web.
+- `crates/rede`: CLI.
+
+`rede-agent` y `rede-hub` no dependen uno del otro; lo compartido va a `rede-core`.
+Añade cada dependencia en la fase que la use.
+
+## Comandos
+
+```bash
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+cargo run -p rede -- <subcomando>
+```
+
+## Reglas que no se negocian
+
+- **Rutas**: canonicalizar, comprobar que siguen dentro de la carpeta compartida, rechazar symlinks y dotfiles. Con tests.
+- **`unshare` es inmediato**: cada descarga se valida contra la config actual, nunca contra el índice.
+- **Streaming siempre**: nunca cargar un archivo entero en memoria.
+- **Auth en hub y agentes**: un token por equipo. Un `req_id` de subida solo lo puede usar el equipo al que se le pidió.
+- **Sin auth, solo `127.0.0.1`.** No escuchar en la LAN hasta que la fase 4 esté hecha.
+- **Los archivos compartidos no son de fiar en el navegador**: servirlos con `X-Content-Type-Options: nosniff` y sin ejecutar HTML/SVG en el origen del hub.
+- **v1 es de solo lectura.**
+- **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.
+
+## Plataformas
+
+- Linux x86_64 (máquina de desarrollo, Ubuntu) y macOS 11 Big Sur x86_64 (hackintosh).
+- La versión de Mac se compila en el propio Mac; no intentes compilación cruzada desde Linux.
+- Usa `rustls`, no OpenSSL. Web con HTML/CSS/JS sencillo: el WebKit de Big Sur es antiguo.
+- macOS guarda nombres de archivo en Unicode NFD: prueba con tildes.
