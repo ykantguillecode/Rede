@@ -17,7 +17,8 @@ const FILE: &str = "hub-auth.json";
 // Sin 0, O, 1, I ni L: no se confunden al teclearlos. 31 letras, 8 posiciones: unos 40 bits.
 const CODE_CHARS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LIFE: u64 = 10 * 60;
-const MAX_TRIES: u8 = 5;
+/// Tope total por código. El freno fino es por dirección, en `/api/join`.
+const MAX_TRIES: u8 = 50;
 
 #[derive(Serialize, Deserialize, Default, PartialEq, Clone, Debug)]
 pub(crate) struct AuthFile {
@@ -228,10 +229,10 @@ mod tests {
     }
 
     #[test]
-    fn cinco_fallos_queman_el_codigo() {
+    fn cincuenta_fallos_queman_el_codigo() {
         let t = home();
         let code = issue_code(t.path()).unwrap();
-        for _ in 0..5 {
+        for _ in 0..MAX_TRIES {
             assert_eq!(
                 redeem(t.path(), "mac", "AAAA-AAAA").unwrap(),
                 Err(StatusCode::FORBIDDEN)

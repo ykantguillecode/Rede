@@ -186,6 +186,46 @@ fn create_home(home: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(home)
 }
 
+/// `equipo.local` (macOS) -> `equipo`.
+pub fn short_hostname(full: &str) -> &str {
+    full.split('.').next().unwrap_or(full)
+}
+
+pub fn hostname() -> io::Result<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    Ok(short_hostname(&String::from_utf8_lossy(&buf[..len])).to_owned())
+}
+
+/// Direcciones IPv4 de este equipo (sin loopback): las que se pueden dar a otros equipos.
+pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    // SAFETY: getifaddrs rellena una lista enlazada que se recorre sin modificarla y se libera al final.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut cur = list;
+        while !cur.is_null() {
+            let a = &*cur;
+            if !a.ifa_addr.is_null() && i32::from((*a.ifa_addr).sa_family) == libc::AF_INET {
+                let sin = &*(a.ifa_addr as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() {
+                    out.push(ip);
+                }
+            }
+            cur = a.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +365,11 @@ mod tests {
             c.remove_share("docs").unwrap_err().kind(),
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn nombre_corto_del_equipo() {
+        assert_eq!(short_hostname("hackintosh.local"), "hackintosh");
+        assert_eq!(short_hostname("portatil"), "portatil");
     }
 }

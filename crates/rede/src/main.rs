@@ -28,6 +28,12 @@ enum Cmd {
     Hub {
         #[arg(long, default_value_t = 7070)]
         port: u16,
+        /// Dirección donde escuchar. 127.0.0.1: solo este equipo. 0.0.0.0: toda la red de casa
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+        /// Nombre extra con el que se llegará al hub (puedes repetirlo)
+        #[arg(long = "name")]
+        names: Vec<String>,
     },
     /// Arranca el agente: avisa al hub de que este equipo está encendido y qué comparte
     Agent,
@@ -96,7 +102,7 @@ fn run(cmd: Cmd) -> io::Result<()> {
     // Antes del bloqueo de la config: unos no terminan nunca y bloquearían a `share`,
     // y los demás toman el bloqueo por su cuenta (pedirlo dos veces seguidas lo atasca).
     let cmd = match cmd {
-        Cmd::Hub { port } => return run_async(rede_hub::serve(port)),
+        Cmd::Hub { port, bind, names } => return run_async(rede_hub::serve(bind, port, names)),
         Cmd::Agent => return run_async(rede_agent::run()),
         Cmd::Password => return password(&home),
         Cmd::Invite => {

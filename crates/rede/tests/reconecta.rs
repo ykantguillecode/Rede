@@ -62,7 +62,7 @@ async fn start_hub(
     let (stop, stopped) = oneshot::channel::<()>();
     let home = home.to_owned();
     let task = tokio::spawn(async move {
-        rede_hub::serve_on(listener, home, async {
+        rede_hub::serve_on(listener, home, vec![], async {
             let _ = stopped.await;
         })
         .await

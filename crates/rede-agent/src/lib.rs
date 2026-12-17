@@ -68,20 +68,6 @@ impl Snapshot {
     }
 }
 
-fn short_hostname(full: &str) -> &str {
-    // macOS devuelve `equipo.local`.
-    full.split('.').next().unwrap_or(full)
-}
-
-fn default_name() -> io::Result<String> {
-    let mut buf = [0u8; 256];
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(0);
-    Ok(short_hostname(&String::from_utf8_lossy(&buf[..len])).to_owned())
-}
-
 fn host_port(addr: &str) -> &str {
     let addr = addr.trim_end_matches('/');
     addr.strip_prefix("http://")
@@ -100,7 +86,7 @@ fn ws_url(addr: &str) -> String {
 pub async fn join(home: &Path, hub: &str, name: Option<String>, code: &str) -> io::Result<String> {
     let name = match name {
         Some(n) => n,
-        None => default_name()?,
+        None => config::hostname()?,
     };
     validate_name(&name)?;
     let host = host_port(hub).to_owned();
@@ -381,8 +367,6 @@ mod tests {
 
     #[test]
     fn nombre_y_direccion() {
-        assert_eq!(short_hostname("hackintosh.local"), "hackintosh");
-        assert_eq!(short_hostname("portatil"), "portatil");
         for addr in [
             "10.42.0.1:7070",
             "http://10.42.0.1:7070/",

@@ -67,7 +67,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: streaming, códigos 206 y 504. Prueba: `curl -r 0-99 -i ...`; `curl --path-as-is .../../../etc/passwd` debe dar 403.
 - [x] **4. Auth**: token por equipo (`rede join`) y login en la web.
       Aprendes: tokens, hashing, cookies. Prueba: `curl` sin token da 401.
-- [ ] **5. Web** embebida, ya con auth; a partir de aquí se puede escuchar en la LAN.
+- [x] **5. Web** embebida, ya con auth; a partir de aquí se puede escuchar en la LAN.
       Aprendes: HTML/JS mínimo, MIME. Prueba: abrirla en el móvil y ver un vídeo.
 - [ ] **6. Tailscale.** Aprendes: VPN, NAT. Prueba: abrir la web con datos móviles.
 - [ ] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer.
@@ -83,20 +83,19 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
   (el `hub.json` de la fase 1 ya no se usa).
 - El `POST /upload` del agente usa `hyper` directamente (ya venía con axum), no `reqwest`.
-- Fase 4: guardar el equipo en `download::Pending` y compararlo con el del token en `/upload`.
-- Fase 5 (hecho en la 4: cookie `SameSite=Strict`). Pendiente al escuchar en la LAN: el bloqueo de login
-  es global (cualquiera puede bloquear al dueño) y el código de emparejamiento se quema por intentos sin
-  mirar la IP: contar por IP. `/logout` debería rechazar un `Origin` ajeno (Safari 14 no manda `Sec-Fetch-Site`).
 - Fase 6: el pase y la contraseña viajan en claro por HTTP; el agente no comprueba la identidad del hub.
-- Fase 4/5: límite propio de subidas simultáneas en el agente; hoy solo limita el hub.
-- Fase 5: tipos MIME reales e `inline` para ver vídeo (manteniendo CSP `sandbox` en `/dl`). ETag e `If-Range`.
-- Fase 4: el nombre del equipo sale del token, no del JSON. Auth como middleware, antes de leer el cuerpo.
-  Falta un comando para olvidar un equipo.
-- Fase 5: al escuchar en la LAN, ampliar a la vez la lista de `Host` permitidos y limitar peticiones simultáneas.
-  Pintar nombres con `textContent`, nunca `innerHTML`. Nombres NFC (Linux) frente a NFD (macOS).
+- Fase 5 hecha: el hub escucha con `--bind` (0.0.0.0 para la LAN) y acepta `Host` que sean una IP o un nombre dado
+  de alta (`--name`, `localhost`, `<hostname>.local`). La IP y el `.local` son orígenes distintos: cada uno pide login.
+  Throttle de login y de `/api/join` por IP (IPv6 por /64). Bucle de aceptación propio: 64 conexiones, 10 s de cabeceras.
+- Fase 5 pendiente de probar en el móvil y en Safari 14: que `<video>` mande la cookie `SameSite=Strict` y que reproduzca
+  una respuesta con `Content-Disposition: attachment`. Si no, `SameSite=Lax` (el GET de `/dl` es de solo lectura) y/o
+  `inline` solo para los tipos de `media_type`.
+- ETag e `If-Range` (fase 5, aplazado): hoy no mandamos validador, así que un `If-Range` recibe 200 entero, que es correcto.
+  Hacerlo bien exige un campo en el protocolo y que el agente calcule el ETag.
+- Fase 5, mejoras de la web (no urgentes): ordenar y filtrar por tipo, paginar si algún equipo pasa de ~100 000 archivos
+  (hoy `/api/files/{device}` manda la lista entera, ~100 B por archivo).
 
 - Si algún día el hub corre en macOS: APFS no distingue mayúsculas y `Mac` / `mac` compartirían archivo en `devices/`.
-- Fase 5: `/api/devices` copia todos los índices en cada GET; usar `Arc<Shares>` antes de que la web lo consulte a menudo.
 
 ## Descartado para la v1
 

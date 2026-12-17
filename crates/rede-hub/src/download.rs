@@ -52,6 +52,28 @@ fn disposition(path: &str) -> HeaderValue {
     .unwrap_or(HeaderValue::from_static("attachment"))
 }
 
+/// Tipo real solo para lo que `<video>`, `<audio>` e `<img>` necesitan para reproducir.
+/// Nunca html, svg, xml ni pdf: de lo demás se encarga `attachment` + `octet-stream`.
+fn media_type(path: &str) -> Option<&'static str> {
+    let (_, ext) = path.rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
 pub(crate) async fn download(
     State(state): State<Shared>,
     Path((device, share, path)): Path<(String, String, String)>,
@@ -114,7 +136,10 @@ pub(crate) async fn download(
     };
     let h = res.headers_mut();
     for (name, value) in [
-        (header::CONTENT_TYPE, "application/octet-stream"),
+        (
+            header::CONTENT_TYPE,
+            media_type(&path).unwrap_or("application/octet-stream"),
+        ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (
             header::CONTENT_SECURITY_POLICY,
@@ -220,6 +245,25 @@ pub(crate) async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_los_medios_tienen_tipo_propio() {
+        assert_eq!(media_type("Vacaciones/X.MP4"), Some("video/mp4"));
+        assert_eq!(media_type("a.mov"), Some("video/quicktime"));
+        for p in [
+            "a.html",
+            "a.svg",
+            "a.xml",
+            "a.pdf",
+            "a.htm",
+            "a.xhtml",
+            "sin_extension",
+            "a.mp4.html",
+        ] {
+            assert_eq!(media_type(p), None, "{p}");
+        }
+    }
+
     use crate::testutil::*;
     use crate::{AgentMsg, Device};
     use futures_util::{SinkExt, StreamExt};

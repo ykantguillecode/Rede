@@ -68,7 +68,7 @@ async fn world() -> World {
     let (stop, stopped) = oneshot::channel::<()>();
     let hub_home = home.clone();
     let hub = tokio::spawn(async move {
-        rede_hub::serve_on(listener, hub_home, async {
+        rede_hub::serve_on(listener, hub_home, vec![], async {
             let _ = stopped.await;
         })
         .await

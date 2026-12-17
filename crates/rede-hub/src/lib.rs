@@ -6,13 +6,19 @@ mod download;
 
 use auth::{AuthFile, now};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as UrlPath, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rede_core::auth::{from_hex32, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::path::rel_ok;
@@ -21,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,17 +35,32 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::time::{Instant, timeout};
+use tower_service::Service;
 
 const DEAD_AFTER: Duration = Duration::from_secs(35);
 const MAX_MESSAGE: usize = 32 << 20;
 const SESSION_LIFE: u64 = 7 * 24 * 3600;
 const COOKIE: &str = "rede_session";
+/// Conexiones abiertas a la vez (los WebSockets de los agentes no cuentan: se sueltan al conectar).
+const MAX_CONNS: usize = 64;
+/// Lo que se espera a que un cliente termine de mandar las cabeceras (Slowloris).
+const HEADER_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+/// Direcciones que el throttle recuerda a la vez; si se llena, las desconocidas se rechazan.
+const MAX_THROTTLED: usize = 1024;
+/// Conexiones abiertas a la vez desde una misma dirección: una sola no puede llenar las 64.
+const MAX_CONNS_PER_IP: usize = 16;
+/// Tiempo máximo de `/login` y `/api/join` completos, cuerpo incluido (cuerpo lento = Slowloris).
+const FORM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Device {
     hash: String,
     last_seen: u64,
-    shares: Shares,
+    shares: Arc<Shares>,
 }
 
 struct Conn {
@@ -53,6 +74,54 @@ struct Throttle {
     failures: u32,
     last_failure: u64,
     locked_until: u64,
+}
+
+/// Fallos por dirección: quien se equivoca se bloquea él, no el dueño desde otro equipo.
+#[derive(Default)]
+struct Throttles(HashMap<IpAddr, Throttle>);
+
+impl Throttles {
+    /// Los equipos de una misma red IPv6 (/64) cuentan como uno: cambiar de dirección dentro de ella es gratis.
+    fn key(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+            v4 => v4,
+        }
+    }
+
+    fn locked(&mut self, ip: IpAddr, t: u64) -> bool {
+        let ip = Self::key(ip);
+        if self.0.len() >= MAX_THROTTLED {
+            self.0
+                .retain(|_, th| th.last_failure.max(th.locked_until) + 900 >= t);
+        }
+        match self.0.get(&ip) {
+            Some(th) => th.locked_until > t,
+            // Tabla llena de direcciones recientes: más vale rechazar que crecer sin límite.
+            None => self.0.len() >= MAX_THROTTLED,
+        }
+    }
+
+    fn fail(&mut self, ip: IpAddr, t: u64) {
+        let th = self.0.entry(Self::key(ip)).or_default();
+        // Fallos de hace más de 15 minutos no cuentan: no se acumulan durante días.
+        if th.last_failure.max(th.locked_until) + 900 < t {
+            th.failures = 0;
+        }
+        th.last_failure = t;
+        th.failures += 1;
+        if th.failures >= 5 {
+            // 30 s, 60 s, 2 min... hasta 15 minutos.
+            th.locked_until = t + (30u64 << (th.failures - 5).min(5)).min(900);
+        }
+    }
+
+    fn forget(&mut self, ip: IpAddr) {
+        self.0.remove(&Self::key(ip));
+    }
 }
 
 struct Hub {
@@ -74,7 +143,9 @@ struct Hub {
     /// Que dos recargas de `hub-auth.json` no se solapen y una lectura vieja no pise a una nueva.
     refresh_gate: Arc<Mutex<()>>,
     /// Fuera del cerrojo principal: mientras se comprueba una contraseña, los logins van de uno en uno.
-    throttle: Arc<Mutex<Throttle>>,
+    throttle: Arc<Mutex<Throttles>>,
+    /// Intentos fallidos de `/api/join`, por dirección.
+    joins: Throttles,
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -123,6 +194,7 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         sessions: HashMap::new(),
         refresh_gate: Arc::default(),
         throttle: Arc::default(),
+        joins: Throttles::default(),
     })))
 }
 
@@ -295,7 +367,7 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                 let device = Device {
                     hash,
                     last_seen: now(),
-                    shares,
+                    shares: Arc::new(shares),
                 };
                 let (dir, n) = (hub.dir.clone(), name.clone());
                 let saved = tokio::task::spawn_blocking(move || {
@@ -382,21 +454,34 @@ struct JoinRequest {
 /// Un equipo nuevo cambia el código de `rede invite` por su pase.
 async fn join(
     State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<JoinRequest>,
 ) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let home = state.lock().await.home.clone();
+    let home = {
+        let mut hub = state.lock().await;
+        if hub.joins.locked(peer.ip(), now()) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        hub.home.clone()
+    };
     let redeemed =
         tokio::task::spawn_blocking(move || auth::redeem(&home, &req.name, &req.code)).await;
     match redeemed {
         Ok(Ok(Ok(token))) => {
+            state.lock().await.joins.forget(peer.ip());
             refresh(&state).await;
             Json(serde_json::json!({ "token": token })).into_response()
         }
-        Ok(Ok(Err(status))) => status.into_response(),
+        Ok(Ok(Err(status))) => {
+            if status == StatusCode::FORBIDDEN {
+                state.lock().await.joins.fail(peer.ip(), now());
+            }
+            status.into_response()
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -432,9 +517,23 @@ async fn require_login(State(state): State<Shared>, req: Request, next: Next) ->
     }
 }
 
-const LOGIN_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Rede</title>\
-<form method=post action=/login><p><label>Contraseña <input type=password name=password autofocus></label>\
-<button>Entrar</button></form>";
+const LOGIN_PAGE: &str = include_str!("../web/login.html");
+
+/// Una página con un mensaje fijo: lo que escribe el usuario nunca se devuelve.
+fn login_html(status: StatusCode, msg: &str) -> Response {
+    (
+        status,
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::response::Html(LOGIN_PAGE.replace("{{msg}}", msg)),
+    )
+        .into_response()
+}
 
 async fn login_page(State(state): State<Shared>) -> Response {
     if state.lock().await.auth.password.is_none() {
@@ -444,14 +543,7 @@ async fn login_page(State(state): State<Shared>) -> Response {
         )
             .into_response();
     }
-    (
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
-        )],
-        Html(LOGIN_PAGE),
-    )
-        .into_response()
+    login_html(StatusCode::OK, "")
 }
 
 #[derive(Deserialize)]
@@ -459,7 +551,11 @@ struct LoginForm {
     password: String,
 }
 
-async fn login(State(state): State<Shared>, Form(form): Form<LoginForm>) -> Response {
+async fn login(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Form(form): Form<LoginForm>,
+) -> Response {
     let (throttle, phc) = {
         let hub = state.lock().await;
         (hub.throttle.clone(), hub.auth.password.clone())
@@ -467,33 +563,23 @@ async fn login(State(state): State<Shared>, Form(form): Form<LoginForm>) -> Resp
     let Some(phc) = phc else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Se mantiene mientras se comprueba la contraseña: en la Pi, un Argon2 a la vez.
     let mut throttle = throttle.lock().await;
-    if throttle.locked_until > now() {
-        return (
+    if throttle.locked(peer.ip(), now()) {
+        return login_html(
             StatusCode::TOO_MANY_REQUESTS,
-            "demasiados intentos, espera un poco",
-        )
-            .into_response();
+            "Demasiados intentos, espera un poco.",
+        );
     }
     let attempt = form.password;
     let ok = tokio::task::spawn_blocking(move || auth::verify(&phc, &attempt))
         .await
         .unwrap_or(false);
     if !ok {
-        // Fallos de hace más de 15 minutos no cuentan: no se acumulan durante días.
-        if throttle.last_failure + 900 < now() {
-            throttle.failures = 0;
-        }
-        throttle.last_failure = now();
-        throttle.failures += 1;
-        if throttle.failures >= 5 {
-            // 30 s, 60 s, 2 min... hasta 15 minutos.
-            let wait = (30u64 << (throttle.failures - 5).min(5)).min(900);
-            throttle.locked_until = now() + wait;
-        }
-        return StatusCode::UNAUTHORIZED.into_response();
+        throttle.fail(peer.ip(), now());
+        return login_html(StatusCode::UNAUTHORIZED, "Contraseña incorrecta.");
     }
-    throttle.failures = 0;
+    throttle.forget(peer.ip());
     let Ok(id) = random_hex32() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -506,7 +592,7 @@ async fn login(State(state): State<Shared>, Form(form): Form<LoginForm>) -> Resp
     // Sin `Secure`: el hub habla HTTP. SameSite=Strict impide que otra web use la sesión.
     let cookie =
         format!("{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_LIFE}");
-    let mut res = Redirect::to("/api/devices").into_response();
+    let mut res = Redirect::to("/").into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -530,56 +616,168 @@ struct DeviceView {
     name: String,
     online: bool,
     last_seen: u64,
-    shares: Shares,
+    /// Carpeta -> cuántos archivos tiene. La lista entera va aparte, en `/api/files/{device}`.
+    shares: BTreeMap<String, usize>,
 }
 
-async fn devices(State(state): State<Shared>) -> Json<Vec<DeviceView>> {
+fn no_store<T: IntoResponse>(body: T) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+async fn devices(State(state): State<Shared>) -> Response {
     let hub = state.lock().await;
-    Json(
+    no_store(Json(
         hub.devices
             .iter()
             .map(|(name, d)| DeviceView {
                 name: name.clone(),
                 online: hub.conns.contains_key(name),
                 last_seen: d.last_seen,
-                shares: d.shares.clone(),
+                shares: d.shares.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
             })
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+    ))
 }
 
-fn router(state: Shared, port: u16) -> Router {
-    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+async fn files(State(state): State<Shared>, UrlPath(device): UrlPath<String>) -> Response {
+    // Se copia el Arc y se suelta el cerrojo: serializar 100 000 archivos no debe parar al hub.
+    let shares = state
+        .lock()
+        .await
+        .devices
+        .get(&device)
+        .map(|d| d.shares.clone());
+    match shares {
+        Some(shares) => no_store(Json(shares)),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn asset(body: &'static str, kind: &'static str, csp: Option<&'static str>) -> Response {
+    let mut res = (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response();
+    if let Some(csp) = csp {
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
+        );
+    }
+    res
+}
+
+/// Ni scripts ni estilos en línea, nada externo, y solo se habla con este mismo hub.
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// ¿Este `Host` es una dirección por la que de verdad se llega al hub?
+/// Una IP escrita tal cual no puede ser un dominio del atacante apuntado aquí (DNS rebinding);
+/// un nombre solo vale si el dueño lo ha dado de alta.
+fn host_ok(host: &str, port: u16, names: &[String]) -> bool {
+    let Some(rest) = host.strip_suffix(&format!(":{port}")) else {
+        return false;
+    };
+    rest.parse::<Ipv4Addr>().is_ok()
+        || rest
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .is_some_and(|r| r.parse::<Ipv6Addr>().is_ok())
+        || names.iter().any(|n| n.eq_ignore_ascii_case(rest))
+}
+
+fn request_ok(req: &Request, port: u16, names: &[String]) -> bool {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    let Some(host) = host.filter(|h| host_ok(h, port, names)) else {
+        return false;
+    };
+    // Si el navegador dice que la petición la provoca otra web, fuera.
+    let site_ok = req
+        .headers()
+        .get("sec-fetch-site")
+        .is_none_or(|v| v == "same-origin" || v == "none");
+    // Safari 14 no manda Sec-Fetch-Site, pero sí Origin en los POST.
+    let origin_ok = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) || req
+        .headers()
+        .get(header::ORIGIN)
+        .is_none_or(|o| o.to_str().is_ok_and(|o| o == format!("http://{host}")));
+    site_ok && origin_ok
+}
+
+async fn form_timeout(req: Request, next: Next) -> Response {
+    timeout(FORM_WAIT, next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+}
+
+fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
     // Lo que ve el usuario va detrás de la contraseña.
     let web = Router::new()
         .route("/api/devices", get(devices))
+        .route("/api/files/{device}", get(files))
         .route("/dl/{device}/{share}/{*path}", get(download::download))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
+        .route(
+            "/",
+            get(|| async {
+                asset(
+                    include_str!("../web/index.html"),
+                    "text/html; charset=utf-8",
+                    Some(PAGE_CSP),
+                )
+            }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                asset(
+                    include_str!("../web/app.js"),
+                    "text/javascript; charset=utf-8",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/app.css",
+            get(|| async {
+                asset(
+                    include_str!("../web/app.css"),
+                    "text/css; charset=utf-8",
+                    None,
+                )
+            }),
+        )
         .route("/api/agent", get(agent_ws))
         .route("/upload/{req_id}", post(download::upload))
-        .route("/api/join", post(join).layer(DefaultBodyLimit::max(4096)))
+        .route(
+            "/api/join",
+            post(join)
+                .layer(DefaultBodyLimit::max(4096))
+                .layer(middleware::from_fn(form_timeout)),
+        )
         .route(
             "/login",
             get(login_page)
                 .post(login)
-                .layer(DefaultBodyLimit::max(1024)),
+                .layer(DefaultBodyLimit::max(1024))
+                .layer(middleware::from_fn(form_timeout)),
         )
         .route("/logout", post(logout))
         .merge(web)
-        // Contra DNS rebinding: una web maliciosa puede apuntar su dominio a 127.0.0.1,
-        // pero el navegador seguirá mandando ese dominio en la cabecera Host.
+        // Contra DNS rebinding y contra otras webs que provoquen peticiones.
         .layer(middleware::from_fn(move |req: Request, next: Next| {
-            let ok = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .is_some_and(|h| allowed.iter().any(|a| a == h))
-                // Si el navegador dice que la petición la provoca otra web, fuera.
-                && req
-                    .headers()
-                    .get("sec-fetch-site")
-                    .is_none_or(|v| v == "same-origin" || v == "none");
+            let ok = request_ok(&req, port, &names);
             async move {
                 if ok {
                     next.run(req).await
@@ -591,21 +789,133 @@ fn router(state: Shared, port: u16) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(port: u16) -> io::Result<()> {
+/// Nombres con los que se puede llegar al hub, además de por IP: este equipo y los que dé el dueño.
+fn host_names(extra: Vec<String>) -> Vec<String> {
+    let mut names = extra;
+    names.push("localhost".into());
+    if let Ok(h) = config::hostname() {
+        names.push(format!("{h}.local"));
+    }
+    names
+}
+
+pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()> {
     let home = config::rede_home()?;
     drop(config::lock(&home)?); // crea la carpeta con sus permisos
-    // Fijo en loopback hasta la fase 5 (escuchar en la red de casa).
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
-    println!("hub escuchando en http://127.0.0.1:{port} (Ctrl-C para parar)");
-    serve_on(listener, home, async {
+    let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
+    let names = host_names(names);
+    println!("hub escuchando (Ctrl-C para parar). Ábrelo en el navegador con:");
+    if bind.is_unspecified() {
+        for ip in config::local_ipv4s() {
+            println!("  http://{ip}:{port}");
+        }
+        if let Some(n) = names.iter().find(|n| n.ends_with(".local")) {
+            println!("  http://{n}:{port}");
+        }
+    } else {
+        println!("  http://{bind}:{port}");
+    }
+    if !bind.is_loopback() {
+        println!(
+            "AVISO: va por HTTP sin cifrar. Solo para tu red de casa; no abras el puerto en el router."
+        );
+    }
+    serve_on(listener, home, names, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
 }
 
+/// Atiende conexiones una a una, con tope y con tiempo máximo para mandar las cabeceras.
+/// Es nuestro porque `axum::serve` no deja poner ni lo uno ni lo otro, ni da la IP de quien llama sin más.
+/// Resta una conexión abierta de esa dirección al acabar la tarea.
+struct Release(Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>, IpAddr);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let mut open = self.0.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Espera a que se pida parar. `wait_for` devuelve una referencia que no puede cruzar un await: aquí se descarta.
+async fn stopped(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|s| *s).await;
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    app: Router,
+    mut stopping: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+) {
+    let per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> = Arc::default();
+    loop {
+        // El permiso se pide antes de aceptar: con la tabla llena, el resto espera en la cola del sistema.
+        let permit = tokio::select! {
+            p = slots.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => return },
+            _ = stopped(&mut stopping) => return,
+        };
+        let (tcp, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    // Por ejemplo, demasiados archivos abiertos: no girar en vacío.
+                    eprintln!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            _ = stopped(&mut stopping) => return,
+        };
+        let ip = Throttles::key(peer.ip());
+        {
+            let mut open = per_ip.lock().unwrap();
+            let n = open.entry(ip).or_insert(0);
+            if *n >= MAX_CONNS_PER_IP {
+                continue; // se cierra sin más: tcp y permit se sueltan aquí
+            }
+            *n += 1;
+        }
+        let per_ip = per_ip.clone();
+        let app = app.clone();
+        let mut stop = stopping.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _count = Release(per_ip, ip);
+            let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                app.clone().call(req)
+            });
+            let mut http = http1::Builder::new();
+            // Sin temporizador, `header_read_timeout` hace panic.
+            http.timer(TokioTimer::new())
+                .header_read_timeout(HEADER_WAIT);
+            // `with_upgrades`: sin esto, el WebSocket de los agentes no funciona.
+            let conn = http
+                .serve_connection(TokioIo::new(tcp), svc)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ =  stopped(&mut stop) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
+        });
+    }
+}
+
 pub async fn serve_on(
     listener: TcpListener,
     home: PathBuf,
+    names: Vec<String>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let port = listener.local_addr()?.port();
@@ -625,34 +935,27 @@ pub async fn serve_on(
             }
         })
     };
-    let (signal, mut stopping) = watch::channel(false);
+    let (signal, stopping) = watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
         let _ = signal.send(true);
     });
-    let mut graceful = stopping.clone();
-    let server =
-        axum::serve(listener, router(state.clone(), port)).with_graceful_shutdown(async move {
-            let _ = graceful.wait_for(|stop| *stop).await;
-        });
-    // axum espera a que acaben las respuestas en curso, y una descarga puede durar horas.
-    let cut = async {
-        let _ = stopping.wait_for(|stop| *stop).await;
-        {
-            let mut hub = state.lock().await;
-            hub.conns.clear();
-            hub.pending.clear();
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    };
-    let result = tokio::select! {
-        r = async { server.await } => r,
-        _ = cut => Ok(()),
-    };
+    let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    accept_loop(
+        listener,
+        router(state.clone(), port, names),
+        stopping,
+        slots.clone(),
+    )
+    .await;
     watcher.abort();
-    result?;
-    // axum no espera a los WebSockets: soltar sus `orders` hace que cada uno se despida.
-    state.lock().await.conns.clear();
+    // Una descarga puede durar horas: se cortan, y se espera un poco a que las respuestas acaben.
+    {
+        let mut hub = state.lock().await;
+        hub.conns.clear(); // soltar `orders` hace que cada WebSocket se despida
+        hub.pending.clear();
+    }
+    let _ = timeout(Duration::from_secs(2), slots.acquire_many(MAX_CONNS as u32)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
 }
@@ -686,8 +989,15 @@ pub(crate) mod testutil {
         let state = load(home.to_owned()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let app = router(state.clone(), port);
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let app = router(state.clone(), port, vec!["pi.local".into()]);
+        let (tx, stopping) = watch::channel(false);
+        // Con el emisor vivo, el bucle no se para solo.
+        tokio::spawn(async move {
+            let _keep = tx;
+            std::future::pending::<()>().await
+        });
+        let slots = Arc::new(Semaphore::new(MAX_CONNS));
+        tokio::spawn(accept_loop(listener, app, stopping, slots));
         (state, port)
     }
 
@@ -759,6 +1069,8 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use rede_core::protocol::FileEntry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
     use tokio_tungstenite::tungstenite::Error as WsError;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::protocol::Message as Msg;
@@ -884,7 +1196,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(serve_on(listener, t.path().to_owned(), async {
+            let server = tokio::spawn(serve_on(listener, t.path().to_owned(), vec![], async {
                 let _ = stopped.await;
             }));
             let code = auth::issue_code(t.path()).unwrap();
@@ -912,7 +1224,7 @@ mod tests {
             let device = Device {
                 hash: "h1".into(),
                 last_seen: 1,
-                shares: Shares::new(),
+                shares: Shares::new().into(),
             };
             let dir = t.path().join("devices");
             std::fs::create_dir_all(&dir).unwrap();
@@ -971,7 +1283,7 @@ mod tests {
             expect_need_index(&mut c).await;
             say(&mut c, &index("a.txt")).await;
             until(&state, |h| h.devices.contains_key("mac")).await;
-            let listed = http(port, "GET", "/api/devices", &cookie, "").await;
+            let listed = http(port, "GET", "/api/files/mac", &cookie, "").await;
             assert!(listed.contains("a.txt"), "{listed}");
 
             auth::forget(t.path(), "mac").unwrap(); // lo que hace `rede forget`
@@ -985,6 +1297,8 @@ mod tests {
             ));
             let listed = http(port, "GET", "/api/devices", &cookie, "").await;
             assert!(listed.ends_with("[]"), "{listed}");
+            let gone = http(port, "GET", "/api/files/mac", &cookie, "").await;
+            assert!(gone.starts_with("http/1.1 404"), "{gone}");
             assert!(!t.path().join("devices/mac.json").exists());
             // Con el pase viejo ya no se entra.
             assert!(
@@ -1027,7 +1341,7 @@ mod tests {
     fn emparejar_con_codigo() {
         run(async {
             let t = tempfile::tempdir().unwrap();
-            let (_state, port) = start(t.path()).await;
+            let (state, port) = start(t.path()).await;
             let join = |name: &str, code: &str| {
                 let body = format!(r#"{{"name":"{name}","code":"{code}"}}"#);
                 async move {
@@ -1040,14 +1354,17 @@ mod tests {
                 "sin código"
             );
             let code = auth::issue_code(t.path()).unwrap();
-            for _ in 0..5 {
+            for _ in 0..4 {
                 assert!(join("mac", "AAAA-AAAA").await.starts_with("http/1.1 403"));
             }
+            // Cinco fallos desde esta dirección: se frena a quien falla, aunque acierte después...
             assert!(
-                join("mac", &code).await.starts_with("http/1.1 403"),
-                "el código debía estar quemado"
+                join("mac", &code).await.starts_with("http/1.1 429"),
+                "debía estar bloqueada esta dirección"
             );
-            let code = auth::issue_code(t.path()).unwrap();
+            // ...y el código sigue vivo para quien lo tiene de verdad (otra dirección).
+            assert!(auth::read(t.path()).unwrap().code.is_some());
+            state.lock().await.joins = Throttles::default();
             let ok = join("mac", &code).await;
             assert!(
                 ok.starts_with("http/1.1 200") && ok.contains(r#""token":""#),
@@ -1158,6 +1475,200 @@ mod tests {
                 login("otra-contrase%C3%B1a")
                     .await
                     .starts_with("http/1.1 429")
+            );
+        });
+    }
+
+    #[test]
+    fn host_permitido() {
+        let names = vec!["pi.local".to_string(), "localhost".into()];
+        for ok in [
+            "10.42.0.1:7070",
+            "127.0.0.1:7070",
+            "[::1]:7070",
+            "pi.local:7070",
+            "PI.Local:7070",
+            "localhost:7070",
+        ] {
+            assert!(host_ok(ok, 7070, &names), "{ok}");
+        }
+        for bad in [
+            "10.42.0.1:7071",
+            "10.42.0.1",
+            "evil.example:7070",
+            "1.2.3.4.evil.com:7070",
+            "127.1:7070",
+            "pi.local.evil.com:7070",
+            "[::1:7070",
+            ":7070",
+            "",
+        ] {
+            assert!(!host_ok(bad, 7070, &names), "{bad}");
+        }
+    }
+
+    #[test]
+    fn el_bloqueo_es_por_direccion() {
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.5".parse().unwrap(), "10.0.0.6".parse().unwrap());
+        let mut t = Throttles::default();
+        for _ in 0..5 {
+            assert!(!t.locked(a, 100));
+            t.fail(a, 100);
+        }
+        assert!(t.locked(a, 101), "bloqueada");
+        assert!(!t.locked(b, 101), "otra dirección no se ve afectada");
+        assert!(!t.locked(a, 100 + 31), "el bloqueo acaba");
+        t.forget(a);
+        assert!(!t.locked(a, 101));
+        // Fallos de hace horas no cuentan.
+        for _ in 0..4 {
+            t.fail(b, 100);
+        }
+        t.fail(b, 100 + 3600);
+        assert!(!t.locked(b, 100 + 3601));
+        // Una red IPv6 /64 es una sola dirección.
+        let (x, y): (IpAddr, IpAddr) = (
+            "2001:db8:1:2::1".parse().unwrap(),
+            "2001:db8:1:2:ffff::9".parse().unwrap(),
+        );
+        for _ in 0..5 {
+            t.fail(x, 100);
+        }
+        assert!(t.locked(y, 101));
+        // Con la tabla llena de direcciones recientes, las nuevas se rechazan.
+        let mut full = Throttles::default();
+        for i in 0..MAX_THROTTLED as u32 {
+            full.fail(IpAddr::from(Ipv4Addr::from(i + 1)), 100);
+        }
+        assert!(full.locked("200.0.0.1".parse().unwrap(), 101));
+        assert!(
+            !full.locked("200.0.0.1".parse().unwrap(), 100 + 1000),
+            "caducadas, se limpian"
+        );
+    }
+
+    #[test]
+    fn la_web_se_sirve_con_csp_estricta() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (_state, port) = start(t.path()).await;
+            let page = http(port, "GET", "/", "", "").await;
+            assert!(page.starts_with("http/1.1 200"), "{page}");
+            assert!(
+                page.contains("content-security-policy: default-src 'none'; script-src 'self'")
+            );
+            assert!(page.contains("src=\"/app.js\""));
+            // Ningún script en línea: la CSP no los dejaría ejecutarse.
+            assert!(!page.contains("<script>") && !page.contains("onclick"));
+            let js = http(port, "GET", "/app.js", "", "").await;
+            assert!(js.contains("content-type: text/javascript"), "{js}");
+            assert!(js.contains("x-content-type-options: nosniff"));
+            assert!(!js.contains("innerhtml"), "la web no debe usar innerHTML");
+            assert!(
+                http(port, "GET", "/app.css", "", "")
+                    .await
+                    .contains("content-type: text/css")
+            );
+            // El hueco del mensaje se rellena, no se deja a la vista.
+            let login = http(port, "GET", "/login", "", "").await;
+            assert!(!login.contains("{{msg}}"));
+        });
+    }
+
+    #[test]
+    fn logout_ajeno_no_hace_nada() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (state, port) = start(t.path()).await;
+            let cookie = cookie(&state, port).await;
+            let evil = format!("{cookie}Origin: http://evil.example\r\n");
+            let res = http(port, "POST", "/logout", &evil, "").await;
+            assert!(res.starts_with("http/1.1 403"), "{res}");
+            let ok = http(port, "GET", "/api/devices", &cookie, "").await;
+            assert!(
+                ok.starts_with("http/1.1 200"),
+                "la sesión debía seguir viva: {ok}"
+            );
+            let own = format!("{cookie}Origin: http://127.0.0.1:{port}\r\n");
+            let res = http(port, "POST", "/logout", &own, "").await;
+            assert!(res.starts_with("http/1.1 303"), "{res}");
+        });
+    }
+
+    #[test]
+    fn cabeceras_lentas_se_cortan() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (_state, port) = start(t.path()).await;
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\n").await.unwrap(); // y no termina las cabeceras
+            let mut out = Vec::new();
+            timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+                .await
+                .expect("la conexión debía cortarse")
+                .ok();
+        });
+    }
+
+    #[test]
+    fn devices_cuenta_y_files_lista() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (state, port) = start(t.path()).await;
+            let cookie = cookie(&state, port).await;
+            let token = pair(&state, "mac").await;
+            let mut c = ws(port, Some(&token)).await.unwrap();
+            hello(&mut c, "h1").await;
+            expect_need_index(&mut c).await;
+            say(&mut c, &index("Música/canción.mp3")).await;
+            until(&state, |h| h.devices.contains_key("mac")).await;
+            let devices = http(port, "GET", "/api/devices", &cookie, "").await;
+            assert!(devices.contains(r#""shares":{"docs":1}"#), "{devices}");
+            assert!(
+                !devices.contains("canción"),
+                "la lista de archivos va aparte"
+            );
+            assert!(devices.contains("cache-control: no-store"));
+            let files = http(port, "GET", "/api/files/mac", &cookie, "").await;
+            assert!(files.contains("canción.mp3"), "{files}");
+            assert!(
+                http(port, "GET", "/api/files/otro", &cookie, "")
+                    .await
+                    .starts_with("http/1.1 404")
+            );
+            assert!(
+                http(port, "GET", "/api/files/mac", "", "")
+                    .await
+                    .starts_with("http/1.1 401")
+            );
+        });
+    }
+
+    #[test]
+    fn una_direccion_no_llena_el_hub() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (_state, port) = start(t.path()).await;
+            let mut held = Vec::new();
+            for _ in 0..MAX_CONNS_PER_IP {
+                held.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // La siguiente se acepta en el sistema pero el hub la cierra sin atenderla.
+            let mut extra = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            extra
+                .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .ok();
+            let mut out = Vec::new();
+            let _ = timeout(Duration::from_secs(2), extra.read_to_end(&mut out)).await;
+            assert!(out.is_empty(), "no debía contestar");
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                http(port, "GET", "/", "", "")
+                    .await
+                    .starts_with("http/1.1 200")
             );
         });
     }

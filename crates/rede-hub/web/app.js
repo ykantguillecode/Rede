@@ -1,0 +1,210 @@
+// Sin frameworks. Nunca se inserta HTML: los nombres de archivo entran siempre como texto.
+(function () {
+  'use strict';
+  var main = document.getElementById('main');
+  var crumbs = document.getElementById('crumbs');
+  var player = document.getElementById('player');
+  var msg = document.getElementById('msg');
+  var box = document.getElementById('q');
+  var devices = [];
+  var files = Object.create(null); // equipo -> { carpeta: [ {path,size,mtime} ] }
+  var MEDIA = /\.(mp4|m4v|mov|webm|mp3|m4a|aac|wav|ogg|oga|opus|flac|jpe?g|png|gif|webp)$/i;
+  var SHOW_MAX = 200;
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  function enc(s) { return encodeURIComponent(s); }
+  function say(text) { msg.textContent = text || ''; }
+
+  function api(url) {
+    return fetch(url, { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; throw new Error('sesión'); }
+      if (!r.ok) throw new Error(r.status === 503 ? 'el hub no está listo' : 'error ' + r.status);
+      return r.json();
+    });
+  }
+
+  function size(n) {
+    if (n < 1024) return n + ' B';
+    var u = ['KB', 'MB', 'GB', 'TB'], i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+    return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
+  }
+  function when(d) {
+    if (d.online) return 'conectado';
+    return d.last_seen ? 'visto ' + new Date(d.last_seen * 1000).toLocaleString() : 'sin datos';
+  }
+  // Para buscar: sin tildes ni mayúsculas, y NFC y NFD (macOS) quedan iguales.
+  function fold(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+  // El enlace se hace con la ruta tal cual: el agente la busca byte a byte.
+  function link(dev, share, path) {
+    return '/dl/' + enc(dev) + '/' + enc(share) + '/' + path.split('/').map(enc).join('/');
+  }
+  function hash(parts) { return '#/' + parts.map(enc).join('/'); }
+
+  function loadFiles(dev) {
+    if (files[dev]) return Promise.resolve(files[dev]);
+    return api('/api/files/' + enc(dev)).then(function (f) { files[dev] = f; return f; });
+  }
+  function loadDevices() {
+    return api('/api/devices').then(function (list) {
+      list.forEach(function (d) {
+        var old = devices.filter(function (o) { return o.name === d.name; })[0];
+        if (old && old.last_seen !== d.last_seen) delete files[d.name];
+      });
+      devices = list;
+    });
+  }
+
+  function play(a, path) {
+    clear(player);
+    var type = /\.(mp4|m4v|mov|webm)$/i.test(path) ? 'video' : /\.(jpe?g|png|gif|webp)$/i.test(path) ? 'img' : 'audio';
+    var m = document.createElement(type);
+    if (type !== 'img') { m.controls = true; m.preload = 'metadata'; }
+    m.src = a;
+    player.appendChild(m);
+    player.scrollIntoView();
+  }
+
+  function fileRow(dev, share, path, name, bytes) {
+    var online = devices.filter(function (d) { return d.name === dev; })[0];
+    var row = el('div', 'row' + (online && online.online ? '' : ' off'));
+    var href = link(dev, share, path);
+    row.appendChild(el('span', 'name', name));
+    row.appendChild(el('span', 'meta', size(bytes)));
+    if (MEDIA.test(path)) {
+      var p = el('button', 'act', '▶');
+      p.type = 'button';
+      p.title = 'Reproducir';
+      p.onclick = function () { play(href, path); };
+      row.appendChild(p);
+    }
+    var a = el('a', 'act', '⬇');
+    a.href = href;
+    a.title = 'Descargar';
+    row.appendChild(a);
+    return row;
+  }
+
+  function crumbsFor(parts) {
+    clear(crumbs);
+    var all = [['Equipos', []]];
+    for (var i = 0; i < parts.length; i++) all.push([parts[i], parts.slice(0, i + 1)]);
+    all.forEach(function (c, i) {
+      if (i) crumbs.appendChild(document.createTextNode(' / '));
+      var a = el('a', '', c[0]);
+      a.href = hash(c[1]);
+      crumbs.appendChild(a);
+    });
+  }
+
+  function viewDevices() {
+    crumbsFor([]);
+    clear(main);
+    if (!devices.length) main.appendChild(el('p', '', 'Aún no hay equipos. En el hub: rede invite'));
+    devices.forEach(function (d) {
+      var n = Object.keys(d.shares).reduce(function (t, k) { return t + d.shares[k]; }, 0);
+      var row = el('a', 'row' + (d.online ? '' : ' off'));
+      row.href = hash([d.name]);
+      row.appendChild(el('span', 'dot'));
+      row.appendChild(el('span', 'name', d.name));
+      row.appendChild(el('span', 'meta', n + ' archivos · ' + when(d)));
+      main.appendChild(row);
+    });
+  }
+
+  function viewShares(dev) {
+    var d = devices.filter(function (x) { return x.name === dev; })[0];
+    crumbsFor([dev]);
+    clear(main);
+    if (!d) { main.appendChild(el('p', '', 'Ese equipo no existe.')); return; }
+    Object.keys(d.shares).sort().forEach(function (share) {
+      var row = el('a', 'row' + (d.online ? '' : ' off'));
+      row.href = hash([dev, share]);
+      row.appendChild(el('span', 'name', share));
+      row.appendChild(el('span', 'meta', d.shares[share] + ' archivos'));
+      main.appendChild(row);
+    });
+  }
+
+  function viewDir(dev, share, dir) {
+    crumbsFor([dev, share].concat(dir));
+    var prefix = dir.length ? dir.join('/') + '/' : '';
+    return loadFiles(dev).then(function (f) {
+      var folders = Object.create(null), list = [];
+      (f[share] || []).forEach(function (e) {
+        if (e.path.indexOf(prefix) !== 0) return;
+        var rest = e.path.slice(prefix.length), i = rest.indexOf('/');
+        if (i < 0) list.push([rest, e]); else folders[rest.slice(0, i)] = (folders[rest.slice(0, i)] || 0) + 1;
+      });
+      clear(main);
+      Object.keys(folders).sort().forEach(function (name) {
+        var row = el('a', 'row');
+        row.href = hash([dev, share].concat(dir, [name]));
+        row.appendChild(el('span', 'name', '📁 ' + name));
+        row.appendChild(el('span', 'meta', folders[name] + ' archivos'));
+        main.appendChild(row);
+      });
+      list.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; }).forEach(function (x) {
+        main.appendChild(fileRow(dev, share, x[1].path, x[0], x[1].size));
+      });
+      if (!main.firstChild) main.appendChild(el('p', '', 'Carpeta vacía.'));
+    });
+  }
+
+  var folded = Object.create(null); // ruta -> ruta sin tildes, para no recalcularla en cada tecla
+  function search(q) {
+    crumbsFor([]);
+    var needle = fold(q);
+    return Promise.all(devices.map(function (d) { return loadFiles(d.name); })).then(function () {
+      var hits = [], total = 0;
+      devices.forEach(function (d) {
+        var f = files[d.name] || {};
+        Object.keys(f).forEach(function (share) {
+          f[share].forEach(function (e) {
+            var k = folded[e.path] || (folded[e.path] = fold(e.path));
+            if (k.indexOf(needle) < 0) return;
+            total++;
+            if (hits.length < SHOW_MAX) hits.push([d.name, share, e]);
+          });
+        });
+      });
+      clear(main);
+      hits.forEach(function (h) {
+        var row = fileRow(h[0], h[1], h[2].path, h[2].path, h[2].size);
+        row.insertBefore(el('span', 'meta', h[0] + ' · ' + h[1]), row.children[1]);
+        main.appendChild(row);
+      });
+      if (total > hits.length) main.appendChild(el('p', '', 'y ' + (total - hits.length) + ' más: afina la búsqueda'));
+      if (!total) main.appendChild(el('p', '', 'Nada encontrado.'));
+    });
+  }
+
+  function route() {
+    say('');
+    var q = box.value.trim();
+    var work;
+    if (q.length >= 2) work = search(q);
+    else {
+      var p = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+      if (!p.length) work = Promise.resolve(viewDevices());
+      else if (p.length === 1) work = Promise.resolve(viewShares(p[0]));
+      else work = viewDir(p[0], p[1], p.slice(2));
+    }
+    work.catch(function (e) { if (e.message !== 'sesión') say(e.message); });
+  }
+
+  var timer;
+  box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(route, 200); });
+  window.addEventListener('hashchange', function () { box.value = ''; route(); });
+  // Cada 30 s se refresca quién está conectado, sin tocar lo que se está mirando si hay búsqueda.
+  setInterval(function () {
+    loadDevices().then(function () { if (box.value.trim().length < 2 && !location.hash.replace('#', '').replace('/', '')) route(); }).catch(function () {});
+  }, 30000);
+  loadDevices().then(route).catch(function (e) { if (e.message !== 'sesión') say(e.message); });
+})();

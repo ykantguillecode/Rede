@@ -673,6 +673,8 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "rede-core",
  "serde",
@@ -680,6 +682,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tower-service",
 ]
 
 [[package]]
