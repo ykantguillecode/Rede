@@ -59,7 +59,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 
 - [x] **0. Local**: config, `share` / `unshare` / `list`, `safe_join` con tests.
       Aprendes: crates, serde, path traversal. Prueba: `cargo test`, `rede share ~/Música && rede list`.
-- [ ] **1. Hub y heartbeat** (solo en `127.0.0.1`): lista de equipos, gris a los 35 s.
+- [x] **1. Hub y heartbeat** (solo en `127.0.0.1`): lista de equipos, gris a los 35 s.
       Aprendes: cliente/servidor, HTTP, JSON. Prueba: `curl localhost:7070/api/devices`, matar el agente.
 - [ ] **2. WebSocket de control** + hash del índice.
       Aprendes: conexiones persistentes, reconexión. Prueba: reiniciar el hub y ver volver al agente.
@@ -72,7 +72,20 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - [ ] **6. Tailscale.** Aprendes: VPN, NAT. Prueba: abrir la web con datos móviles.
 - [ ] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer.
 - [ ] **8. Arranque automático**: systemd y launchd. Prueba: reiniciar el equipo.
-- [ ] **9. App con Tauri** (opcional): icono en la bandeja y selector de carpetas.
+- [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
+      equipos con Rede sin emparejar. Encontrar no es confiar: unirse sigue pidiendo un código. Por Tailscale
+      no hay mDNS, así que la dirección a mano se queda. Aprendes: multicast, DNS.
+- [ ] **10. App con Tauri**: elegir desde la GUI si este equipo es hub, agente o ambos, emparejar con un hub
+      encontrado, elegir carpetas, icono en la bandeja. Aprendes: apps de escritorio.
+
+## Notas para fases futuras (de las revisiones de seguridad)
+
+- Fase 2: separar latido e índice; guardar el índice por equipo (menos escrituras en la SD de la Pi).
+  `last_seen` solo se persiste cuando cambia el índice.
+- Fase 4: el nombre del equipo sale del token, no del JSON. Auth como middleware, antes de leer el cuerpo.
+  Falta un comando para olvidar un equipo.
+- Fase 5: al escuchar en la LAN, ampliar a la vez la lista de `Host` permitidos y limitar peticiones simultáneas.
+  Pintar nombres con `textContent`, nunca `innerHTML`. Nombres NFC (Linux) frente a NFD (macOS).
 
 ## Descartado para la v1
 

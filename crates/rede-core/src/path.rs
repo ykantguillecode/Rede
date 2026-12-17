@@ -9,21 +9,28 @@ fn denied(why: &str) -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, why)
 }
 
+/// Comprobaciones sobre el texto de una ruta relativa, sin tocar el disco.
+/// El escáner usa la misma función, así el índice no lista nada que luego se negaría a servir.
+pub fn rel_ok(rel: &str) -> bool {
+    rel.len() <= 4096
+        && !rel.contains(['\0', '\\'])
+        // A mano: Path::components() se come `a//b` y `a/./b`, que queremos rechazar.
+        && !rel.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+}
+
 // Privada a propósito: fuera se usa safe_open, para que nadie valide una ruta y la abra después.
 fn walk(root: &Path, rel: &str) -> io::Result<(PathBuf, Metadata)> {
-    if rel.len() > 4096 || rel.contains(['\0', '\\']) {
-        return Err(denied("carácter no permitido"));
+    // Antes de tocar el disco, para no revelar qué existe.
+    if !rel_ok(rel) {
+        return Err(denied(
+            "ruta vacía, absoluta, con `..`, oculta o demasiado larga",
+        ));
     }
     if fs::canonicalize(root)? != root {
         return Err(denied("la carpeta compartida ahora es otra"));
     }
     let mut path = root.to_path_buf();
-    // A mano: Path::components() se come `a//b` y `a/./b`, que queremos rechazar.
-    // Se valida todo el texto antes de tocar el disco, para no revelar qué existe.
     let parts: Vec<&str> = rel.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || p.starts_with('.')) {
-        return Err(denied("ruta vacía, absoluta, con `..` u oculta"));
-    }
     let mut meta = None;
     for (i, part) in parts.iter().enumerate() {
         path.push(part);

@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct Config {
+    /// Nombre con el que este equipo aparece en el hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Dirección del hub al que llama el agente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
     #[serde(default)]
     pub shares: BTreeMap<String, PathBuf>,
 }
@@ -61,6 +67,27 @@ pub fn lock(home: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// Escribe en un temporal y lo renombra: un corte a medias no deja el archivo roto.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let written = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// `dir` debe ser canónica y `home` también.
 fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
     if !dir.is_absolute() || user_home.starts_with(dir) {
@@ -104,26 +131,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Escribe en un temporal y lo renombra: un corte a medias no deja la config rota.
     pub fn save(&self, home: &Path) -> io::Result<()> {
         create_home(home)?;
         let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
-        let tmp = home.join(format!("config.toml.tmp.{}", std::process::id()));
-        let written = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, home.join("config.toml"))
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written
+        write_atomic(&home.join("config.toml"), text.as_bytes())
     }
 
     pub fn add_share(
@@ -284,12 +295,30 @@ mod tests {
         add(&mut c, &e, &e.user.join("docs"), None).unwrap();
         let mut editada = Config {
             shares: c.shares.clone(),
+            ..Default::default()
         };
         editada.shares.insert("casa".into(), e.user.clone());
         editada.shares.insert("claves".into(), e.user.join(".ssh"));
         editada.shares.insert("a/b".into(), e.user.join("docs"));
         editada.save(&e.home).unwrap();
         assert_eq!(Config::load(&e.home, &e.user).unwrap(), c);
+    }
+
+    #[test]
+    fn compartir_no_borra_nombre_ni_hub() {
+        let e = env();
+        fs::create_dir(&e.home).unwrap();
+        fs::write(
+            e.home.join("config.toml"),
+            "name = \"mac\"\nhub = \"10.42.0.1:7070\"",
+        )
+        .unwrap();
+        let mut c = Config::load(&e.home, &e.user).unwrap();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        c.save(&e.home).unwrap();
+        let c = Config::load(&e.home, &e.user).unwrap();
+        assert_eq!(c.name.as_deref(), Some("mac"));
+        assert_eq!(c.hub.as_deref(), Some("10.42.0.1:7070"));
     }
 
     #[test]
