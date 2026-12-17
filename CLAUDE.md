@@ -61,6 +61,9 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
 ## Plataformas
 
 - Linux x86_64 (máquina de desarrollo, Ubuntu) y macOS 11 Big Sur x86_64 (hackintosh).
+- Windows 10/11 x86_64 solo como agente (el hub no). Se compila en el propio PC (MSVC). Desde Linux solo se puede
+  comprobar `rede-core`: `cargo clippy -p rede-core --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
+  Rutas en Windows: además, rechazar reparse points, ocultos/sistema, `:`, nombres de dispositivo y nombres que no sean el real.
 - El hub acabará en una Raspberry Pi 4B (Linux aarch64, 4 GB de RAM): tiene que ser ligero.
 - La versión de Mac se compila en el propio Mac; no intentes compilación cruzada desde Linux.
 - Usa `rustls`, no OpenSSL. Web con HTML/CSS/JS sencillo: el WebKit de Big Sur es antiguo.

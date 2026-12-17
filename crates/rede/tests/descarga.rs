@@ -1,4 +1,5 @@
 //! Descargas de extremo a extremo: hub y agente de verdad, emparejados y con sesión de verdad.
+#![cfg(unix)]
 
 use rede_core::config::Config;
 use std::fs;

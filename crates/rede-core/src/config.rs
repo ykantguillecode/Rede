@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -51,11 +52,10 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 /// cargar-modificar-guardar, o un `share` simultáneo puede deshacer un `unshare`.
 pub fn lock(home: &Path) -> io::Result<File> {
     create_home(home)?;
-    let f = OpenOptions::new()
+    let f = private_file()
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
         .open(home.join("config.lock"))?;
     f.lock()?;
     Ok(f)
@@ -66,11 +66,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp.{}", std::process::id()));
     let written = (|| {
-        let mut f = OpenOptions::new()
+        let mut f = private_file()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -84,6 +83,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// `dir` debe ser canónica y `home` también.
 fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
+    // En Windows solo discos locales (`C:`): nada de rutas de red (UNC).
+    #[cfg(windows)]
+    if !matches!(
+        dir.components().next(),
+        Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))
+    ) {
+        return Err(invalid(
+            "solo se pueden compartir carpetas de un disco local",
+        ));
+    }
     if !dir.is_absolute() || user_home.starts_with(dir) {
         return Err(invalid(format!(
             "{} incluye toda tu carpeta personal o no es absoluta; comparte una carpeta más concreta",
@@ -92,7 +101,11 @@ fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
     }
     // safe_open solo mira dentro del share, así que ~/.ssh hay que pararlo aquí.
     let visible = dir.strip_prefix(user_home).unwrap_or(dir);
-    if visible.components().any(|c| is_hidden(c.as_os_str())) {
+    let hidden_attribute = dir
+        .ancestors()
+        .take_while(|p| *p != user_home && p.parent().is_some())
+        .any(|p| fs::metadata(p).is_ok_and(|m| crate::path::hidden_or_link(&m)));
+    if hidden_attribute || visible.components().any(|c| is_hidden(c.as_os_str())) {
         return Err(invalid(format!("{} es una carpeta oculta", dir.display())));
     }
     let contains_home = home
@@ -182,8 +195,31 @@ fn is_hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
-fn create_home(home: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(home)
+/// Solo legible por ti. En Windows se hereda la ACL de tu perfil (tú, SYSTEM y administradores),
+/// que es el equivalente; si pones `REDE_HOME` fuera del perfil, revisa sus permisos.
+fn private_file() -> OpenOptions {
+    let options = OpenOptions::new();
+    #[cfg(unix)]
+    let mut options = options;
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+pub fn create_home(home: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(home)
+}
+
+/// Ruta para enseñar: sin el prefijo `\\?\` que Windows añade al canonicalizar.
+pub fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(text)
 }
 
 /// `equipo.local` (macOS) -> `equipo`.
@@ -191,6 +227,7 @@ pub fn short_hostname(full: &str) -> &str {
     full.split('.').next().unwrap_or(full)
 }
 
+#[cfg(unix)]
 pub fn hostname() -> io::Result<String> {
     let mut buf = [0u8; 256];
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
@@ -200,7 +237,14 @@ pub fn hostname() -> io::Result<String> {
     Ok(short_hostname(&String::from_utf8_lossy(&buf[..len])).to_owned())
 }
 
+#[cfg(windows)]
+pub fn hostname() -> io::Result<String> {
+    // En Windows, hasta 15 caracteres: valen como nombre de equipo.
+    std::env::var("COMPUTERNAME").map_err(|_| invalid("no sé el nombre de este equipo; usa --name"))
+}
+
 /// Direcciones IPv4 de este equipo (sin loopback): las que se pueden dar a otros equipos.
+#[cfg(unix)]
 pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     let mut out = Vec::new();
     // SAFETY: getifaddrs rellena una lista enlazada que se recorre sin modificarla y se libera al final.
@@ -226,7 +270,13 @@ pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     out
 }
 
-#[cfg(test)]
+/// En Windows el hub no se ejecuta, así que no hace falta listar las direcciones.
+#[cfg(not(unix))]
+pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

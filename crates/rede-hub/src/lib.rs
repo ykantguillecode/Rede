@@ -29,7 +29,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,10 +159,7 @@ fn tokens_of(auth: &AuthFile) -> Vec<(String, [u8; 32])> {
 
 fn load(home: PathBuf) -> io::Result<Shared> {
     let dir = home.join("devices");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    config::create_home(&dir)?;
     let auth = auth::read(&home)?;
     let mut devices = BTreeMap::new();
     for entry in std::fs::read_dir(&dir)? {

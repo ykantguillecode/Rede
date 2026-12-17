@@ -1,5 +1,6 @@
 //! Hub y agente de verdad, por un socket de verdad: si el hub se reinicia, el agente vuelve
 //! solo, con el pase que ya tenía.
+#![cfg(unix)]
 
 use std::path::Path;
 use std::time::Duration;

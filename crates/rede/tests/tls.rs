@@ -1,4 +1,5 @@
 //! La identidad del hub: el agente solo habla con quien tenga la clave que fijó al emparejarse.
+#![cfg(unix)]
 
 use std::io::ErrorKind;
 use std::path::PathBuf;

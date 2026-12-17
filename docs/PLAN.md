@@ -77,7 +77,11 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       El agente vigila con inotify/FSEvents, espera 0,4 s a que se calme y reescanea. Se mantiene el reescaneo cada 10 s
       como red de seguridad (cambios de config, avisos perdidos). Sin probar en macOS (FSEvents) ni con más de ~8000 carpetas
       en Linux (límite `fs.inotify.max_user_watches`: avisa y sigue con el reescaneo de 10 s).
-- [ ] **8. Arranque automático**: systemd y launchd. Prueba: reiniciar el equipo.
+- [x] **7b. Windows (agente)**: `share`, `unshare`, `list`, `join`, `agent`. El hub sigue siendo Linux/macOS.
+      Reglas de rutas propias de Windows en `rede-core/path.rs`. Solo comprobado que `rede-core` compila para Windows.
+- [x] **8. Arranque automático**: `rede install-service agent|hub` (systemd de usuario, LaunchAgent, Programador de tareas),
+      `--print` para ver el archivo sin instalar. Prueba: reiniciar el equipo. Registros: `journalctl --user -u rede-agent`,
+      `~/Library/Logs/rede-agent.log`, `~/.rede/agent.log`. Sin probar la instalación real en ningún sistema.
 - [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
       equipos con Rede sin emparejar. Encontrar no es confiar: unirse sigue pidiendo un código. Por Tailscale
       no hay mDNS, así que la dirección a mano se queda. Aprendes: multicast, DNS.
@@ -124,3 +128,18 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - WebKit y Tauri 2 en Big Sur.
 - En el hackintosh: que `canonicalize` devuelva las mayúsculas reales (APFS no distingue mayúsculas
   y la validación de carpetas prohibidas sí). Probar `rede share` con la ruta en otras mayúsculas.
+
+## Sin comprobar (Windows y arranque automático)
+
+- En un Windows real: compilar (rustup con MSVC + Visual Studio Build Tools, «Desarrollo de escritorio con C++», que `ring`
+  necesita), `cargo test`, los tests `cfg(windows)`, que `schtasks /Create /XML` funcione sin administrador, que
+  `FreeConsole` cierre la ventana con Windows Terminal, que las carpetas OneDrive se rechacen y que `notify` no impida renombrar.
+- Límite conocido en Windows: entre comprobar y abrir un archivo, un cambio no se detecta (no hay identificador estable en std).
+- macOS: `launchctl bootstrap` en Big Sur y que TCC deje leer `~/Documents` (puede pedir Acceso total al disco).
+- Raspberry: `loginctl enable-linger` y que tras reiniciar el certificado incluya la IP de la LAN (la unidad de usuario no
+  espera a la red).
+- Windows, mejora pendiente (revisión de seguridad): cambiar una carpeta intermedia por una junction entre la comprobación y
+  la apertura sacaría la lectura de la carpeta compartida (exige poder escribir en ella). Arreglo: `GetFinalPathNameByHandleW`
+  tras abrir (`windows-sys`, feature `Win32_Storage_FileSystem`).
+- Los registros del agente (`agent.log` en Windows, `StandardOutPath` en macOS) solo rotan al arrancar en Windows y nunca en
+  macOS; un bucle de errores puede llenarlos.

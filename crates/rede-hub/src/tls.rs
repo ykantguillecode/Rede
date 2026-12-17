@@ -172,12 +172,15 @@ mod tests {
         ));
         assert!(!cert_covers(&cert, &["otro.example".into()]));
         acceptor(t.path()).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(t.path().join(KEY))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(t.path().join(KEY))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

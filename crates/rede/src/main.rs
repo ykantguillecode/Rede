@@ -1,3 +1,5 @@
+mod service;
+
 use clap::{Parser, Subcommand};
 use rede_core::config::{self, Config};
 use std::io::{self, ErrorKind, IsTerminal};
@@ -36,7 +38,26 @@ enum Cmd {
         names: Vec<String>,
     },
     /// Arranca el agente: avisa al hub de que este equipo está encendido y qué comparte
-    Agent,
+    Agent {
+        /// (Windows, lo usa el arranque automático) sin ventana, escribiendo en `~/.rede/agent.log`
+        #[arg(long, hide = true)]
+        background: bool,
+    },
+    /// Hace que el agente o el hub arranquen solos al iniciar sesión
+    InstallService {
+        role: service::Role,
+        #[arg(long, default_value_t = 7070)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Solo enseña el archivo que se crearía, sin instalar nada
+        #[arg(long)]
+        print: bool,
+    },
+    /// Deshace `install-service`
+    UninstallService { role: service::Role },
     /// (En el hub) Pone o cambia la contraseña de la web
     Password,
     /// (En el hub) Da un código de un solo uso para emparejar un equipo nuevo
@@ -101,12 +122,38 @@ fn password(home: &std::path::Path) -> io::Result<()> {
 }
 
 fn run(cmd: Cmd) -> io::Result<()> {
+    // El hub está pensado para la Raspberry o un Linux/Mac siempre encendido.
+    if cfg!(windows)
+        && matches!(
+            cmd,
+            Cmd::Hub { .. } | Cmd::Password | Cmd::Invite | Cmd::Devices | Cmd::Forget { .. }
+        )
+    {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "el hub solo funciona en Linux y macOS (p. ej. la Raspberry); en Windows usa share, join y agent",
+        ));
+    }
     let home = config::rede_home()?;
     // Antes del bloqueo de la config: unos no terminan nunca y bloquearían a `share`,
     // y los demás toman el bloqueo por su cuenta (pedirlo dos veces seguidas lo atasca).
     let cmd = match cmd {
         Cmd::Hub { port, bind, names } => return run_async(rede_hub::serve(bind, port, names)),
-        Cmd::Agent => return run_async(rede_agent::run()),
+        Cmd::Agent { background } => {
+            if background {
+                config::create_home(&home)?;
+                rede_core::service::detach_console(&home.join("agent.log"))?;
+            }
+            return run_async(rede_agent::run());
+        }
+        Cmd::InstallService {
+            role,
+            port,
+            bind,
+            names,
+            print,
+        } => return service::install(role, service::HubArgs { port, bind, names }, print),
+        Cmd::UninstallService { role } => return service::uninstall(role),
         Cmd::Password => return password(&home),
         Cmd::Invite => {
             let pin = rede_core::auth::hex(&rede_hub::tls::pin(&home)?);
@@ -164,7 +211,7 @@ fn run(cmd: Cmd) -> io::Result<()> {
         Cmd::Share { dir, name } => {
             let (name, dir) = cfg.add_share(&home, &user_home, &dir, name.as_deref())?;
             cfg.save(&home)?;
-            println!("compartiendo {} como {name}", dir.display());
+            println!("compartiendo {} como {name}", config::display_path(&dir));
         }
         Cmd::Unshare { name } => {
             cfg.remove_share(&name)?;
@@ -174,7 +221,7 @@ fn run(cmd: Cmd) -> io::Result<()> {
         Cmd::List if cfg.shares.is_empty() => println!("no hay carpetas compartidas"),
         Cmd::List => {
             for (name, dir) in &cfg.shares {
-                println!("{name}\t{}", dir.display());
+                println!("{name}\t{}", config::display_path(dir));
             }
         }
         _ => unreachable!("el resto se ha atendido antes"),

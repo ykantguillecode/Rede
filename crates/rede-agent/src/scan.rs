@@ -1,11 +1,11 @@
 //! Recorre las carpetas compartidas y hace la lista de archivos.
 
-use rede_core::path::rel_ok;
+use rede_core::path::{hidden_or_link, rel_ok};
 use rede_core::protocol::{FileEntry, Shares};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 // shortcut: tope fijo de archivos por equipo, paginar el índice si alguien lo alcanza.
@@ -22,6 +22,24 @@ fn json_len(path: &str) -> usize {
 pub fn index_hash(shares: &Shares) -> String {
     let json = serde_json::to_vec(shares).expect("un índice siempre se puede serializar");
     format!("{:x}", Sha256::digest(json))
+}
+
+/// Ruta dentro de la carpeta, siempre con `/` (en Windows el separador es `\`, que el hub rechaza).
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    let parts = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_str());
+    Some(parts.collect::<Option<Vec<_>>>()?.join("/"))
+}
+
+/// Segundos desde 1970; negativos si es anterior.
+fn unix_secs(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as i64,
+        Err(before) => -(before.duration().as_secs() as i64),
+    }
 }
 
 pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
@@ -42,7 +60,9 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             .follow_root_links(false)
             .into_iter()
             .filter_entry(|e| {
-                e.depth() == 0 || !e.file_name().as_encoded_bytes().starts_with(b".")
+                e.depth() == 0
+                    || (!e.file_name().as_encoded_bytes().starts_with(b".")
+                        && !e.metadata().is_ok_and(|m| hidden_or_link(&m)))
             });
         for entry in walk {
             let entry = match entry {
@@ -55,14 +75,10 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             if !entry.file_type().is_file() {
                 continue;
             }
-            let Some(rel) = entry
-                .path()
-                .strip_prefix(root)
-                .ok()
-                .and_then(|p| p.to_str())
-            else {
+            let Some(rel) = relative(root, entry.path()) else {
                 continue;
             };
+            let rel = rel.as_str();
             let (true, Ok(meta)) = (rel_ok(rel), entry.metadata()) else {
                 continue;
             };
@@ -76,7 +92,7 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             files.push(FileEntry {
                 path: rel.to_owned(),
                 size: meta.len(),
-                mtime: meta.mtime(),
+                mtime: meta.modified().map_or(0, unix_secs),
             });
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -85,7 +101,7 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::ffi::{CString, OsStr};
@@ -157,5 +173,22 @@ mod tests {
             ("link".into(), base.join("atajo")),
         ]);
         assert!(scan(&shares).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod portable {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rutas_con_barra_y_fechas_antiguas() {
+        let root = Path::new("raiz");
+        assert_eq!(
+            relative(root, &root.join("sub").join("f.txt")).as_deref(),
+            Some("sub/f.txt")
+        );
+        assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_secs(5)), -5);
+        assert_eq!(unix_secs(UNIX_EPOCH + Duration::from_secs(5)), 5);
     }
 }

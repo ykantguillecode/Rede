@@ -970,6 +970,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

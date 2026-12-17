@@ -2,7 +2,10 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 fn denied(why: &str) -> io::Error {
@@ -16,6 +19,60 @@ pub fn rel_ok(rel: &str) -> bool {
         && !rel.contains(['\0', '\\'])
         // A mano: Path::components() se come `a//b` y `a/./b`, que queremos rechazar.
         && !rel.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+        // En Windows ciertos nombres significan otra cosa; en Linux `10:30.txt` es un archivo normal.
+        && (!cfg!(windows) || rel.split('/').all(win_part_ok))
+}
+
+/// ¿Es este trozo de ruta un nombre normal en Windows? Se compila siempre para poder probarlo en Linux.
+fn win_part_ok(part: &str) -> bool {
+    // `:` abre flujos alternativos (`f.txt:s`) y rutas de unidad (`C:x`), que sustituyen la ruta entera.
+    if part.contains(['<', '>', ':', '"', '|', '?', '*', '\\'])
+        || part.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Windows quita en silencio los puntos y espacios del final: `f.txt.` abre `f.txt`.
+    if part.ends_with('.') || part.ends_with(' ') {
+        return false;
+    }
+    // Nombres de dispositivo, con o sin extensión: `NUL.txt` sigue siendo NUL.
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut c = n.chars();
+            matches!(
+                (c.next(), c.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    !(matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT"))
+}
+
+/// En Windows, "oculto" es un atributo, y hay reparse points (OneDrive...) que no son symlinks.
+/// Se tratan como los archivos que empiezan por punto: no se comparten.
+pub fn hidden_or_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        const REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & (HIDDEN | SYSTEM | REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 // Privada a propósito: fuera se usa safe_open, para que nadie valide una ruta y la abra después.
@@ -37,15 +94,21 @@ fn walk(root: &Path, rel: &str) -> io::Result<(PathBuf, Metadata)> {
         let m = fs::symlink_metadata(&path)?;
         let last = i + 1 == parts.len();
         // is_file antes de abrir: abrir un FIFO para leer se queda colgado para siempre.
-        if (last && !m.is_file()) || (!last && !m.is_dir()) {
+        if (last && !m.is_file()) || (!last && !m.is_dir()) || hidden_or_link(&m) {
             return Err(denied("symlink o tipo de archivo no permitido"));
         }
         meta = Some(m);
+    }
+    // Mayúsculas distintas o nombres cortos 8.3 (`SSH~1` por `.ssh`) llegarían a otro nombre.
+    #[cfg(windows)]
+    if fs::canonicalize(&path)? != path {
+        return Err(denied("ese nombre no es el real del archivo"));
     }
     Ok((path, meta.expect("split siempre da al menos un trozo")))
 }
 
 /// Valida y abre. Devuelve el archivo ya abierto para no volver a resolver la ruta después.
+#[cfg(unix)]
 pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
     let (path, before) = walk(root, rel)?;
     // shortcut: no detecta una carpeta intermedia cambiada por un symlink entre el lstat y el open,
@@ -61,7 +124,25 @@ pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
     Ok((file, after))
 }
 
-#[cfg(test)]
+/// Valida y abre. Devuelve el archivo ya abierto para no volver a resolver la ruta después.
+#[cfg(windows)]
+pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let (path, _) = walk(root, rel)?;
+    // shortcut: std no da el identificador de archivo en Windows estable, así que un cambio entre la
+    // comprobación y la apertura no se detecta; usar GetFinalPathNameByHandleW si hace falta.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let after = file.metadata()?;
+    if !after.is_file() || hidden_or_link(&after) {
+        return Err(denied("el archivo cambió mientras se abría"));
+    }
+    Ok((file, after))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Read;
@@ -181,5 +262,80 @@ mod tests {
                 .unwrap();
             assert_eq!(got, rel);
         }
+    }
+}
+
+/// Reglas que solo dependen del texto: se prueban también en Linux.
+#[cfg(test)]
+mod windows_names {
+    use super::win_part_ok;
+
+    #[test]
+    fn nombres_que_windows_interpreta_se_rechazan() {
+        for bad in [
+            "CON", "con", "nul.txt", "Aux.c", "COM1", "lpt9.log", "COM¹", "a:b", "f.txt:s", "C:x",
+            "f.", "f ", "x<y", "x|y", "x?y", "x*y", "x\"y", "a\u{1}b", "CONIN$",
+        ] {
+            assert!(!win_part_ok(bad), "{bad:?}");
+        }
+        for ok in [
+            "canción.mp3",
+            "console.txt",
+            "com",
+            "COM10",
+            "a.b.c",
+            "~notas",
+            "Año 2024",
+        ] {
+            assert!(win_part_ok(ok), "{ok:?}");
+        }
+    }
+}
+
+/// Solo se pueden ejecutar en un Windows de verdad.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap().join("share");
+        fs::create_dir(&root).unwrap();
+        (t, root)
+    }
+
+    #[test]
+    fn rechaza_ocultos_mayusculas_flujos_y_junctions() {
+        let (t, root) = root();
+        fs::write(root.join("foto.txt"), "x").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .attributes(0x2)
+            .open(root.join("oculto.txt"))
+            .unwrap();
+        for rel in ["FOTO.TXT", "oculto.txt", "foto.txt:s", "foto.txt."] {
+            assert!(safe_open(&root, rel).is_err(), "{rel}");
+        }
+        let outside = t.path().canonicalize().unwrap().join("fuera");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secreto"), "x").unwrap();
+        // `mklink /J` no necesita permisos de administrador.
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(
+                root.join("enlace")
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches(r"\\?\"),
+            )
+            .arg(outside.to_str().unwrap().trim_start_matches(r"\\?\"))
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert!(safe_open(&root, "enlace/secreto").is_err());
+        assert!(safe_open(&root, "foto.txt").is_ok());
     }
 }
