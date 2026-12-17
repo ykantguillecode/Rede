@@ -28,6 +28,7 @@ pub struct HubArgs {
     pub port: u16,
     pub bind: IpAddr,
     pub names: Vec<String>,
+    pub no_mdns: bool,
 }
 
 fn arguments(role: Role, hub: &HubArgs) -> Vec<String> {
@@ -43,6 +44,9 @@ fn arguments(role: Role, hub: &HubArgs) -> Vec<String> {
                 "--bind".into(),
                 hub.bind.to_string(),
             ]);
+            if hub.no_mdns {
+                args.push("--no-mdns".into());
+            }
             for name in &hub.names {
                 args.extend(["--name".into(), name.clone()]);
             }

@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod discover;
 pub mod path;
 pub mod protocol;
 pub mod service;

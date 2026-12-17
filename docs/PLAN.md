@@ -82,9 +82,16 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - [x] **8. Arranque automático**: `rede install-service agent|hub` (systemd de usuario, LaunchAgent, Programador de tareas),
       `--print` para ver el archivo sin instalar. Prueba: reiniciar el equipo. Registros: `journalctl --user -u rede-agent`,
       `~/Library/Logs/rede-agent.log`, `~/.rede/agent.log`. Sin probar la instalación real en ningún sistema.
-- [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
-      equipos con Rede sin emparejar. Encontrar no es confiar: unirse sigue pidiendo un código. Por Tailscale
-      no hay mDNS, así que la dirección a mano se queda. Aprendes: multicast, DNS.
+- [x] **9. Descubrimiento automático** con mDNS (`mdns-sd`, en `rede-core/discover.rs`): `rede discover` enseña hubs y
+      equipos esperando emparejarse; `rede join --fingerprint …` sin dirección busca el hub y solo
+      manda el código al que tenga esa huella. Encontrar no es confiar: unirse sigue
+      pidiendo código y huella. El agente solo se anuncia mientras dura `rede join`; el hub, solo si no escucha en
+      127.0.0.1 (`--no-mdns` lo apaga). Probado en Linux (con `avahi-browse` y en la misma máquina).
+      Límites: una búsqueda puede salir vacía (repetir); 32 anuncios falsos pueden tapar al bueno (escribir la
+      dirección); mdns-sd no limita su caché, así que el hub recrea el anunciador cada 2 min (una inundación desde la
+      red aún puede gastar memoria en ese intervalo; `--no-mdns` lo evita); si cambia la IP del hub el agente no la busca solo (usar
+      `nombre.local:7070` o reservar la IP en el router). Por Tailscale no hay mDNS. Sin probar: entre dos equipos, las
+      dos interfaces de la Raspberry, el aviso del cortafuegos de Windows y Big Sur.
 - [ ] **10. App con Tauri**: elegir desde la GUI si este equipo es hub, agente o ambos, emparejar con un hub
       encontrado, elegir carpetas, icono en la bandeja. Aprendes: apps de escritorio.
 

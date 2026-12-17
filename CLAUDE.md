@@ -55,6 +55,8 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
 - **Auth en hub y agentes**: un pase por equipo (el hub solo guarda su hash; el nombre del equipo sale del pase, nunca del JSON). Un `req_id` de subida solo lo puede usar el equipo al que se le pidió. La web va con contraseña (Argon2) y cookie `HttpOnly; SameSite=Strict`.
 - **El hub solo habla HTTPS** (certificado propio; los agentes fijan su huella) y por defecto escucha en `127.0.0.1`; `--bind 0.0.0.0` lo abre a la LAN. Nunca abrir puertos en el router: para salir de casa, Tailscale (fase 6b).
 - **Los archivos compartidos no son de fiar en el navegador**: servirlos con `X-Content-Type-Options: nosniff` y sin ejecutar HTML/SVG en el origen del hub.
+- **Un hub encontrado por mDNS no es de fiar**: el código solo va a quien tenga la huella completa; la confirmación
+  a mano pide al menos 16 caracteres y nunca muestra la huella que ve este equipo.
 - **v1 es de solo lectura.**
 - **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.
 

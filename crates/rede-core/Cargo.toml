@@ -12,6 +12,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 rustls-pki-types = "1.16.0"
+mdns-sd = { version = "0.23.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
