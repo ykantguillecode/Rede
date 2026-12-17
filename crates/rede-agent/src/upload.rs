@@ -16,9 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 #[derive(Debug, PartialEq)]
 enum Range {
@@ -155,6 +154,7 @@ fn body_of(
 async fn send(
     host: &str,
     token: &str,
+    pin: [u8; 32],
     home: PathBuf,
     user_home: PathBuf,
     fetch: Fetch,
@@ -199,7 +199,7 @@ async fn send(
     }
     let request = request.body(body_of(answer.file, still_shared))?;
     // shortcut: si el hub desaparece sin cerrar, la escritura espera al timeout de TCP.
-    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(host)).await??;
+    let (tcp, _) = crate::tls::connect(host, Some(pin)).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
     tokio::select! {
         response = sender.send_request(request) => { response?; }
@@ -211,6 +211,7 @@ async fn send(
 pub(crate) async fn run(
     host: String,
     token: String,
+    pin: [u8; 32],
     home: PathBuf,
     user_home: PathBuf,
     fetch: Fetch,
@@ -219,7 +220,7 @@ pub(crate) async fn run(
     let what = format!("{}/{}", fetch.share, fetch.path);
     // El permiso se queda aquí hasta que acaba la subida.
     let has_room = permit.is_some();
-    if let Err(e) = send(&host, &token, home, user_home, fetch, has_room).await {
+    if let Err(e) = send(&host, &token, pin, home, user_home, fetch, has_room).await {
         eprintln!("la subida de {what:?} no terminó: {e}");
     }
     drop(permit);

@@ -2,12 +2,14 @@
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
 mod scan;
+pub mod tls;
 mod upload;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
+use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
 use serde::{Deserialize, Serialize};
@@ -18,11 +20,12 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 const EVERY: Duration = Duration::from_secs(10);
 const DEAD_AFTER: Duration = Duration::from_secs(35);
@@ -35,6 +38,8 @@ struct Key {
     /// A este hub, y solo a este, se le manda el pase.
     hub: String,
     token: String,
+    /// Huella (hex) de la clave pública del hub, fijada al emparejar.
+    hub_pin: String,
 }
 
 fn read_key(home: &Path) -> io::Result<Key> {
@@ -48,8 +53,12 @@ fn read_key(home: &Path) -> io::Result<Key> {
         ErrorKind::NotFound => missing(),
         _ => e,
     })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("agent.json: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("agent.json no es válido o es de antes de HTTPS ({e}): vuelve a emparejar con `rede join`"),
+        )
+    })
 }
 
 /// Lo último que se sabe de este equipo: qué comparte.
@@ -70,41 +79,65 @@ impl Snapshot {
 
 fn host_port(addr: &str) -> &str {
     let addr = addr.trim_end_matches('/');
-    addr.strip_prefix("http://")
-        .or_else(|| addr.strip_prefix("ws://"))
+    ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .find_map(|p| addr.strip_prefix(p))
         .unwrap_or(addr)
 }
 
 fn ws_url(addr: &str) -> String {
-    let addr = host_port(addr);
-    let scheme = if addr.contains("://") { "" } else { "ws://" };
-    format!("{scheme}{addr}/api/agent")
+    format!("wss://{}/api/agent", host_port(addr))
+}
+
+fn parse_pin(hex: &str) -> io::Result<[u8; 32]> {
+    rede_core::auth::from_hex32(hex.trim()).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "huella no válida: son 64 caracteres hexadecimales",
+        )
+    })
 }
 
 /// Empareja este equipo con un hub: cambia el código de `rede invite` por un pase y lo guarda.
 /// Devuelve el nombre con el que ha quedado registrado.
-pub async fn join(home: &Path, hub: &str, name: Option<String>, code: &str) -> io::Result<String> {
+pub async fn join(
+    home: &Path,
+    hub: &str,
+    name: Option<String>,
+    code: &str,
+    confirm: impl FnOnce(&str) -> bool,
+) -> io::Result<String> {
     let name = match name {
         Some(n) => n,
         None => config::hostname()?,
     };
     validate_name(&name)?;
     let host = host_port(hub).to_owned();
-    let token = request_token(&host, &name, code).await?;
+    // Primero se mira QUIÉN contesta, y solo si es el hub esperado se le manda el código.
+    let (probe, seen) = tls::connect(&host, None).await?;
+    drop(probe);
+    if !confirm(&hex(&seen)) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "la huella no coincide: no se ha enviado el código",
+        ));
+    }
+    let token = request_token(&host, seen, &name, code).await?;
     // El bloqueo va después de la petición: si hub y agente comparten carpeta, el hub necesita el suyo.
     let _lock = config::lock(home)?;
-    let key = serde_json::to_vec(&Key { hub: host, token })?;
+    let key = serde_json::to_vec(&Key {
+        hub: host,
+        token,
+        hub_pin: hex(&seen),
+    })?;
     write_atomic(&home.join("agent.json"), &key)?;
     Ok(name)
 }
 
-async fn request_token(host: &str, name: &str, code: &str) -> io::Result<String> {
+async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io::Result<String> {
     let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
     let body = serde_json::to_vec(&serde_json::json!({ "name": name, "code": code }))?;
-    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(host))
-        .await
-        .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("el hub no responde en {host}")))?
-        .map_err(|e| io::Error::new(e.kind(), format!("no puedo conectar con {host}: {e}")))?;
+    let (tcp, _) = tls::connect(host, Some(pin)).await?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tcp))
             .await
@@ -179,6 +212,7 @@ pub async fn run() -> io::Result<()> {
 /// Como `run`, con las carpetas dadas (así se puede probar sin tocar el entorno).
 pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
     let key = read_key(&home)?;
+    let pin = parse_pin(&key.hub_pin)?;
     println!("agente en marcha, hub en {} (Ctrl-C para parar)", key.hub);
 
     let work = async {
@@ -188,7 +222,7 @@ pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
             .map_err(io::Error::other)??;
         let (tx, rx) = watch::channel(first);
         tokio::spawn(scanner(home.clone(), user_home.clone(), tx));
-        connect_loop(key.hub, key.token, home, user_home, rx).await;
+        connect_loop(key.hub, key.token, pin, home, user_home, rx).await;
         Ok(())
     };
     tokio::select! {
@@ -201,6 +235,7 @@ pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
 async fn connect_loop(
     hub: String,
     token: String,
+    pin: [u8; 32],
     home: PathBuf,
     user_home: PathBuf,
     mut snap: watch::Receiver<Snapshot>,
@@ -232,17 +267,25 @@ async fn connect_loop(
         if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
             request.headers_mut().insert("authorization", value);
         }
-        match timeout(
-            Duration::from_secs(5),
-            connect_async_with_config(request, Some(limits), false),
-        )
-        .await
-        {
+        let connected = async {
+            let (stream, _) = tls::connect(host_port(&hub), Some(pin)).await?;
+            client_async_with_config(request, stream, Some(limits))
+                .await
+                .map_err(Fail::Ws)
+        };
+        match timeout(Duration::from_secs(10), connected).await {
             Ok(Ok((ws, _))) => {
                 say(format!("conectado a {url}"));
                 let started = Instant::now();
-                let reason =
-                    session(ws, &hub, &token, (&home, &user_home), &uploads, &mut snap).await;
+                let reason = session(
+                    ws,
+                    &hub,
+                    (&token, pin),
+                    (&home, &user_home),
+                    &uploads,
+                    &mut snap,
+                )
+                .await;
                 say(format!("conexión cerrada: {reason}"));
                 // Solo una conexión que aguantó cuenta como buena. Si no, dos agentes con el
                 // mismo nombre se echarían el uno al otro cada segundo.
@@ -250,10 +293,15 @@ async fn connect_loop(
                     wait = 1;
                 }
             }
-            Ok(Err(WsError::Http(res))) if res.status() == 401 => {
+            Ok(Err(Fail::Ws(WsError::Http(res)))) if res.status() == 401 => {
                 say("el hub no reconoce este equipo (¿lo olvidaste con `rede forget`?): vuelve a emparejarlo con `rede join`".into());
             }
-            Ok(Err(e)) => say(format!(
+            // Una huella distinta no se reintenta en silencio: se dice claro, y no se envía el pase.
+            Ok(Err(Fail::Io(e))) if e.kind() == ErrorKind::PermissionDenied => say(e.to_string()),
+            Ok(Err(Fail::Io(e))) => say(format!(
+                "el hub no responde en {url} ({e}). Sigo intentándolo"
+            )),
+            Ok(Err(Fail::Ws(e))) => say(format!(
                 "el hub no responde en {url} ({e}). Sigo intentándolo"
             )),
             Err(_) => say(format!("el hub no responde en {url}. Sigo intentándolo")),
@@ -264,7 +312,18 @@ async fn connect_loop(
     }
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocketStream<TlsStream<TcpStream>>;
+
+enum Fail {
+    Io(io::Error),
+    Ws(WsError),
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Fail::Io(e)
+    }
+}
 
 async fn send(ws: &mut Socket, msg: Message) -> Result<(), String> {
     match timeout(DEAD_AFTER, ws.send(msg)).await {
@@ -282,7 +341,7 @@ async fn say_to(ws: &mut Socket, msg: &AgentMsg) -> Result<(), String> {
 async fn session(
     mut ws: Socket,
     hub: &str,
-    token: &str,
+    (token, pin): (&str, [u8; 32]),
     (home, user_home): (&Path, &Path),
     uploads: &Arc<Semaphore>,
     snap: &mut watch::Receiver<Snapshot>,
@@ -337,6 +396,7 @@ async fn session(
                             tokio::spawn(upload::run(
                                 host_port(hub).to_owned(),
                                 token.to_owned(),
+                                pin,
                                 home.to_owned(),
                                 user_home.to_owned(),
                                 fetch,
@@ -370,11 +430,11 @@ mod tests {
         for addr in [
             "10.42.0.1:7070",
             "http://10.42.0.1:7070/",
+            "https://10.42.0.1:7070",
             "ws://10.42.0.1:7070",
         ] {
-            assert_eq!(ws_url(addr), "ws://10.42.0.1:7070/api/agent");
+            assert_eq!(ws_url(addr), "wss://10.42.0.1:7070/api/agent");
         }
-        assert_eq!(ws_url("https://pi"), "https://pi/api/agent");
     }
 
     #[test]

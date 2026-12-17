@@ -21,8 +21,17 @@ struct World {
     agent: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
-async fn raw(port: u16, request: &str) -> Vec<u8> {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+/// Conexión TLS como la de un cliente que ya conoce la huella del hub.
+async fn tls(port: u16, home: &std::path::Path) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let pin = rede_hub::tls::pin(home).unwrap();
+    rede_agent::tls::connect(&format!("127.0.0.1:{port}"), Some(pin))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn raw(port: u16, home: &std::path::Path, request: &str) -> Vec<u8> {
+    let mut s = tls(port, home).await;
     s.write_all(request.as_bytes()).await.unwrap();
     let mut out = Vec::new();
     timeout(Duration::from_secs(30), s.read_to_end(&mut out))
@@ -32,8 +41,14 @@ async fn raw(port: u16, request: &str) -> Vec<u8> {
     out
 }
 
-async fn open(port: u16, method: &str, path: &str, extra: &str) -> TcpStream {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+async fn open(
+    port: u16,
+    home: &std::path::Path,
+    method: &str,
+    path: &str,
+    extra: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut s = tls(port, home).await;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
     );
@@ -82,6 +97,7 @@ async fn world() -> World {
         &format!("127.0.0.1:{port}"),
         Some("pc".into()),
         &code,
+        |_| true,
     )
     .await
     .unwrap();
@@ -94,7 +110,7 @@ async fn world() -> World {
          Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let reply = String::from_utf8_lossy(&raw(port, &login).await).to_lowercase();
+    let reply = String::from_utf8_lossy(&raw(port, &home, &login).await).to_lowercase();
     let value = reply
         .split("set-cookie: ")
         .nth(1)
@@ -106,7 +122,7 @@ async fn world() -> World {
     let cookie = format!("Cookie: {value}\r\n");
 
     timeout(Duration::from_secs(10), async {
-        while !String::from_utf8_lossy(&raw_get(port, "/api/devices", &cookie).await.2)
+        while !String::from_utf8_lossy(&raw_get(port, &home, "/api/devices", &cookie).await.2)
             .contains(r#""online":true"#)
         {
             sleep(Duration::from_millis(50)).await;
@@ -127,18 +143,23 @@ async fn world() -> World {
     }
 }
 
-async fn raw_get(port: u16, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
+async fn raw_get(
+    port: u16,
+    home: &std::path::Path,
+    path: &str,
+    extra: &str,
+) -> (u16, String, Vec<u8>) {
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
     );
-    parse(raw(port, &req).await)
+    parse(raw(port, home, &req).await)
 }
 
 impl World {
     /// Una petición del navegador, ya con sesión.
     async fn http(&self, method: &str, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
         let extra = format!("{}{extra}", self.cookie);
-        let mut s = open(self.port, method, path, &extra).await;
+        let mut s = open(self.port, &self.home, method, path, &extra).await;
         let mut out = Vec::new();
         timeout(Duration::from_secs(30), s.read_to_end(&mut out))
             .await
@@ -147,8 +168,8 @@ impl World {
         parse(out)
     }
 
-    async fn start(&self, path: &str) -> TcpStream {
-        open(self.port, "GET", path, &self.cookie).await
+    async fn start(&self, path: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
+        open(self.port, &self.home, "GET", path, &self.cookie).await
     }
 }
 
@@ -197,11 +218,12 @@ async fn descarga_entera_y_por_trozos() {
 async fn sin_sesion_no_se_descarga_nada() {
     let w = world().await;
     fs::write(w.docs.join("secreto.txt"), "no").unwrap();
-    let (status, _, body) = raw_get(w.port, "/dl/pc/docs/secreto.txt", "").await;
+    let (status, _, body) = raw_get(w.port, &w.home, "/dl/pc/docs/secreto.txt", "").await;
     assert_eq!(status, 401);
     assert!(!String::from_utf8_lossy(&body).contains("no\n"));
     let (status, ..) = raw_get(
         w.port,
+        &w.home,
         "/dl/pc/docs/secreto.txt",
         "Cookie: rede_session=inventada\r\n",
     )

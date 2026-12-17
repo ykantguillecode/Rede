@@ -69,7 +69,10 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aprendes: tokens, hashing, cookies. Prueba: `curl` sin token da 401.
 - [x] **5. Web** embebida, ya con auth; a partir de aquí se puede escuchar en la LAN.
       Aprendes: HTML/JS mínimo, MIME. Prueba: abrirla en el móvil y ver un vídeo.
-- [ ] **6. Tailscale.** Aprendes: VPN, NAT. Prueba: abrir la web con datos móviles.
+- [x] **6. HTTPS propio** (`rustls` + `ring`, certificado autofirmado del hub; el agente fija la huella de su clave).
+      Aprendes: TLS, certificados, fijar huellas (pinning). Prueba: `curl -k https://IP:7070/`.
+- [ ] **6b. Tailscale** (opcional, para entrar desde fuera de casa): guía y prueba con datos móviles.
+      Rede no depende de él: solo hay que dar de alta su nombre con `rede hub --name`. El hub podría imprimir la IP `100.x` de Tailscale al arrancar.
 - [ ] **7. `notify`**: cambios al momento. Prueba: crear un archivo y verlo aparecer.
 - [ ] **8. Arranque automático**: systemd y launchd. Prueba: reiniciar el equipo.
 - [ ] **9. Descubrimiento automático** con mDNS (`mdns-sd`): el agente encuentra hubs en su red y el hub ve
@@ -83,7 +86,15 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
   (el `hub.json` de la fase 1 ya no se usa).
 - El `POST /upload` del agente usa `hyper` directamente (ya venía con axum), no `reqwest`.
-- Fase 6: el pase y la contraseña viajan en claro por HTTP; el agente no comprueba la identidad del hub.
+- Fase 6 hecha: el hub solo habla HTTPS (sin HTTP en claro). `hub-key.pem` (0600) y `hub-cert.pem` se crean al primer
+  arranque; el certificado se regenera con la MISMA clave si cambian las IPs/nombres o a los 700 días, así que las huellas
+  fijadas siguen valiendo. `agent.json` lleva `hub_pin`. Los agentes de antes de la fase 6 hay que emparejarlos de nuevo
+  (`rede forget` + `rede invite` + `rede join ... --fingerprint ...`).
+- Fase 6, pendiente de probar: el navegador avisa una vez del certificado propio. Falta ver si el `<video>` de Safari/iOS
+  funciona tras aceptar la excepción; si no, habrá que instalar el certificado como confiable, lo que exige `CA:TRUE`
+  (hoy `curl --cacert` falla con KEYUSAGE_NO_CERTSIGN por ser un certificado de servidor). La clave no cambia, las huellas siguen.
+- Fase 6, futuro: dominio propio + Let's Encrypt quitaría el aviso del navegador. Si cambia la IP con el hub encendido, solo los
+  navegadores lo notan (certificado nuevo en el siguiente arranque).
 - Fase 5 hecha: el hub escucha con `--bind` (0.0.0.0 para la LAN) y acepta `Host` que sean una IP o un nombre dado
   de alta (`--name`, `localhost`, `<hostname>.local`). La IP y el `.local` son orígenes distintos: cada uno pide login.
   Throttle de login y de `/api/join` por IP (IPv6 por /64). Bucle de aceptación propio: 64 conexiones, 10 s de cabeceras.

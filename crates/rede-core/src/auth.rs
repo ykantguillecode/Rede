@@ -45,6 +45,24 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// Huella (SHA-256) de la clave pública de un certificado. Se fija la clave y no el certificado:
+/// así el hub puede renovar el certificado (nuevas IPs, caducidad) sin que los agentes lo rechacen.
+pub fn cert_pin(cert_der: &[u8]) -> io::Result<[u8; 32]> {
+    let der = rustls_pki_types::CertificateDer::from(cert_der);
+    let cert = webpki::EndEntityCert::try_from(&der).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("certificado no válido: {e}"),
+        )
+    })?;
+    Ok(spki_pin(cert.subject_public_key_info().as_ref()))
+}
+
+/// Huella de una clave pública ya en formato SPKI (DER).
+pub fn spki_pin(spki: &[u8]) -> [u8; 32] {
+    Sha256::digest(spki).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

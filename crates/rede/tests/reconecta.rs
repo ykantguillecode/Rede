@@ -8,8 +8,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
-async fn get(port: u16, path: &str, extra: &str) -> String {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+async fn tls(port: u16, home: &Path) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let pin = rede_hub::tls::pin(home).unwrap();
+    rede_agent::tls::connect(&format!("127.0.0.1:{port}"), Some(pin))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn get(port: u16, home: &Path, path: &str, extra: &str) -> String {
+    let mut s = tls(port, home).await;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
     );
@@ -19,8 +27,8 @@ async fn get(port: u16, path: &str, extra: &str) -> String {
     out
 }
 
-async fn login(port: u16) -> String {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+async fn login(port: u16, home: &Path) -> String {
+    let mut s = tls(port, home).await;
     let body = "password=correcta-123";
     let req = format!(
         "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
@@ -40,9 +48,9 @@ async fn login(port: u16) -> String {
     format!("Cookie: {value}\r\n")
 }
 
-async fn wait_online(port: u16, cookie: &str) {
+async fn wait_online(port: u16, home: &Path, cookie: &str) {
     timeout(Duration::from_secs(20), async {
-        while !get(port, "/api/devices", cookie)
+        while !get(port, home, "/api/devices", cookie)
             .await
             .contains(r#""online":true"#)
         {
@@ -80,20 +88,20 @@ async fn el_agente_vuelve_tras_reiniciar_el_hub() {
     // Se empareja de verdad: código -> POST /api/join -> agent.json.
     let code = rede_hub::auth::issue_code(&home).unwrap();
     let hub_addr = format!("127.0.0.1:{port}");
-    rede_agent::join(&home, &hub_addr, Some("pc1".into()), &code)
+    rede_agent::join(&home, &hub_addr, Some("pc1".into()), &code, |_| true)
         .await
         .unwrap();
     let agent = tokio::spawn(rede_agent::run_in(home.clone(), t.path().into()));
     sleep(Duration::from_millis(1200)).await; // el hub relee la contraseña
-    let cookie = login(port).await;
-    wait_online(port, &cookie).await;
+    let cookie = login(port, &home).await;
+    wait_online(port, &home, &cookie).await;
 
     stop.send(()).unwrap();
     hub.await.unwrap();
     let (_, _stop, _hub) = start_hub(port, &home).await;
     sleep(Duration::from_millis(1200)).await;
     // El hub nuevo no sabe nada de la sesión: hay que volver a entrar.
-    let cookie = login(port).await;
-    wait_online(port, &cookie).await;
+    let cookie = login(port, &home).await;
+    wait_online(port, &home, &cookie).await;
     agent.abort();
 }

@@ -16,6 +16,12 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 tower-service = "0.3.3"
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt", "net", "signal", "sync", "macros", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
+time = "0.3.55"
+rustls-pki-types = "1.16.0"
+webpki = { version = "0.103", package = "rustls-webpki", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -52,6 +52,9 @@ enum Cmd {
         /// Nombre de este equipo (por defecto, su hostname)
         #[arg(long)]
         name: Option<String>,
+        /// Huella del hub (la muestra `rede invite`). Sin ella, se pregunta
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
 }
 
@@ -106,9 +109,11 @@ fn run(cmd: Cmd) -> io::Result<()> {
         Cmd::Agent => return run_async(rede_agent::run()),
         Cmd::Password => return password(&home),
         Cmd::Invite => {
+            let pin = rede_core::auth::hex(&rede_hub::tls::pin(&home)?);
             let code = rede_hub::auth::issue_code(&home)?;
             println!("Código: {code}  (vale 10 minutos y un solo uso)");
-            println!("En el otro equipo: rede join <dirección-del-hub>:7070");
+            println!("Huella del hub: {pin}");
+            println!("En el otro equipo: rede join <dirección-del-hub>:7070 --fingerprint {pin}");
             return Ok(());
         }
         Cmd::Devices => {
@@ -128,10 +133,24 @@ fn run(cmd: Cmd) -> io::Result<()> {
             );
             return Ok(());
         }
-        Cmd::Join { hub, name } => {
+        Cmd::Join {
+            hub,
+            name,
+            fingerprint,
+        } => {
             let code = ask("Código que te dio `rede invite`: ")?;
+            let confirm = |seen: &str| match &fingerprint {
+                Some(f) => f.trim().eq_ignore_ascii_case(seen),
+                None if io::stdin().is_terminal() => {
+                    // Obligar a teclear el final de la huella evita aceptarla pulsando "s" sin leerla.
+                    eprintln!("Huella que ve este equipo: {seen}");
+                    ask("Escribe los 8 últimos caracteres de la huella que muestra `rede invite` en el hub: ")
+                        .is_ok_and(|a| a.len() == 8 && seen.ends_with(&a.to_ascii_lowercase()))
+                }
+                None => false,
+            };
             return run_async(async {
-                let name = rede_agent::join(&home, &hub, name, &code).await?;
+                let name = rede_agent::join(&home, &hub, name, &code, confirm).await?;
                 println!("Emparejado como «{name}». Ahora: rede agent");
                 Ok(())
             });

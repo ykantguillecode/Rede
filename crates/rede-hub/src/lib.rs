@@ -3,6 +3,7 @@
 
 pub mod auth;
 mod download;
+pub mod tls;
 
 use auth::{AuthFile, now};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -19,7 +20,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rede_core::auth::{from_hex32, random_hex32, same, sha256};
+use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::path::rel_ok;
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
@@ -589,9 +590,9 @@ async fn login(
         hub.sessions.retain(|_, expires| *expires > t);
         hub.sessions.insert(sha256(&id), t + SESSION_LIFE);
     }
-    // Sin `Secure`: el hub habla HTTP. SameSite=Strict impide que otra web use la sesión.
+    // `Secure`: solo viaja por HTTPS. SameSite=Strict impide que otra web use la sesión.
     let cookie =
-        format!("{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_LIFE}");
+        format!("{COOKIE}={id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={SESSION_LIFE}");
     let mut res = Redirect::to("/").into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().insert(header::SET_COOKIE, value);
@@ -604,7 +605,7 @@ async fn logout(State(state): State<Shared>, headers: HeaderMap) -> Response {
         state.lock().await.sessions.remove(&sha256(&id));
     }
     let mut res = Redirect::to("/login").into_response();
-    let gone = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let gone = format!("{COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0");
     if let Ok(value) = HeaderValue::from_str(&gone) {
         res.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -710,7 +711,7 @@ fn request_ok(req: &Request, port: u16, names: &[String]) -> bool {
     ) || req
         .headers()
         .get(header::ORIGIN)
-        .is_none_or(|o| o.to_str().is_ok_and(|o| o == format!("http://{host}")));
+        .is_none_or(|o| o.to_str().is_ok_and(|o| o == format!("https://{host}")));
     site_ok && origin_ok
 }
 
@@ -804,21 +805,24 @@ pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()
     drop(config::lock(&home)?); // crea la carpeta con sus permisos
     let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
     let names = host_names(names);
+    tls::ensure(&home, &names)?;
     println!("hub escuchando (Ctrl-C para parar). Ábrelo en el navegador con:");
     if bind.is_unspecified() {
         for ip in config::local_ipv4s() {
-            println!("  http://{ip}:{port}");
+            println!("  https://{ip}:{port}");
         }
         if let Some(n) = names.iter().find(|n| n.ends_with(".local")) {
-            println!("  http://{n}:{port}");
+            println!("  https://{n}:{port}");
         }
     } else {
-        println!("  http://{bind}:{port}");
+        println!("  https://{bind}:{port}");
     }
+    println!("huella del hub: {}", hex(&tls::pin(&home)?));
+    println!(
+        "El navegador avisará una vez de que el certificado es propio: es normal (ver docs/PLAN.md)."
+    );
     if !bind.is_loopback() {
-        println!(
-            "AVISO: va por HTTP sin cifrar. Solo para tu red de casa; no abras el puerto en el router."
-        );
+        println!("Va cifrado, pero no abras el puerto en el router.");
     }
     serve_on(listener, home, names, async {
         let _ = tokio::signal::ctrl_c().await;
@@ -853,6 +857,7 @@ async fn accept_loop(
     app: Router,
     mut stopping: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) {
     let per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     loop {
@@ -884,10 +889,30 @@ async fn accept_loop(
         }
         let per_ip = per_ip.clone();
         let app = app.clone();
-        let mut stop = stopping.clone();
+        let stop = stopping.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _count = Release(per_ip, ip);
+            match tls {
+                None => serve_conn(tcp, app, peer, stop).await,
+                Some(acceptor) => {
+                    // El apretón de manos TLS también tiene tiempo máximo (cliente que se calla).
+                    if let Ok(Ok(stream)) = timeout(HEADER_WAIT, acceptor.accept(tcp)).await {
+                        serve_conn(stream, app, peer, stop).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn serve_conn<S>(io: S, app: Router, peer: SocketAddr, mut stop: watch::Receiver<bool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    {
+        {
             let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
                 req.extensions_mut().insert(ConnectInfo(peer));
                 app.clone().call(req)
@@ -897,9 +922,7 @@ async fn accept_loop(
             http.timer(TokioTimer::new())
                 .header_read_timeout(HEADER_WAIT);
             // `with_upgrades`: sin esto, el WebSocket de los agentes no funciona.
-            let conn = http
-                .serve_connection(TokioIo::new(tcp), svc)
-                .with_upgrades();
+            let conn = http.serve_connection(TokioIo::new(io), svc).with_upgrades();
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => {}
@@ -908,7 +931,7 @@ async fn accept_loop(
                     let _ = conn.await;
                 }
             }
-        });
+        }
     }
 }
 
@@ -918,7 +941,24 @@ pub async fn serve_on(
     names: Vec<String>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    run_hub(listener, home, names, shutdown, true).await
+}
+
+/// `secure = false` (solo en pruebas del propio hub) deja el hub en TCP plano.
+async fn run_hub(
+    listener: TcpListener,
+    home: PathBuf,
+    names: Vec<String>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    secure: bool,
+) -> io::Result<()> {
     let port = listener.local_addr()?.port();
+    let acceptor = if secure {
+        tls::ensure(&home, &names)?;
+        Some(tls::acceptor(&home)?)
+    } else {
+        None
+    };
     let state = load(home)?;
     if state.lock().await.auth.password.is_none() {
         eprintln!(
@@ -946,6 +986,7 @@ pub async fn serve_on(
         router(state.clone(), port, names),
         stopping,
         slots.clone(),
+        acceptor,
     )
     .await;
     watcher.abort();
@@ -997,7 +1038,7 @@ pub(crate) mod testutil {
             std::future::pending::<()>().await
         });
         let slots = Arc::new(Semaphore::new(MAX_CONNS));
-        tokio::spawn(accept_loop(listener, app, stopping, slots));
+        tokio::spawn(accept_loop(listener, app, stopping, slots, None));
         (state, port)
     }
 
@@ -1196,9 +1237,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(serve_on(listener, t.path().to_owned(), vec![], async {
-                let _ = stopped.await;
-            }));
+            let server = tokio::spawn(run_hub(
+                listener,
+                t.path().to_owned(),
+                vec![],
+                async {
+                    let _ = stopped.await;
+                },
+                false,
+            ));
             let code = auth::issue_code(t.path()).unwrap();
             let token = auth::redeem(t.path(), "mac", &code).unwrap().unwrap();
             tokio::time::sleep(Duration::from_millis(1200)).await; // el hub relee el archivo
@@ -1589,7 +1636,7 @@ mod tests {
                 ok.starts_with("http/1.1 200"),
                 "la sesión debía seguir viva: {ok}"
             );
-            let own = format!("{cookie}Origin: http://127.0.0.1:{port}\r\n");
+            let own = format!("{cookie}Origin: https://127.0.0.1:{port}\r\n");
             let res = http(port, "POST", "/logout", &own, "").await;
             assert!(res.starts_with("http/1.1 303"), "{res}");
         });
