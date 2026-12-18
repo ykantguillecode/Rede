@@ -60,8 +60,16 @@ pub struct State {
     red: bool,
     mensaje_agente: String,
     carpetas: Vec<(String, String)>,
+    /// Dónde caen los archivos que mandan otros equipos; `None`: no se reciben.
+    bandeja: Option<String>,
     direcciones: Vec<String>,
     equipos: Vec<String>,
+}
+
+fn inbox() -> io::Result<Option<PathBuf>> {
+    let (home, user) = (config::rede_home()?, config::user_home()?);
+    let _lock = config::lock(&home)?;
+    Ok(Config::load(&home, &user)?.inbox)
 }
 
 fn shares() -> io::Result<Vec<(String, String)>> {
@@ -134,6 +142,7 @@ pub async fn estado() -> Answer<State> {
                 .is_some_and(|ip| !ip.is_loopback()),
             mensaje_agente: std::fs::read_to_string(device::status_file(&home)).unwrap_or_default(),
             carpetas: shares()?,
+            bandeja: inbox()?.map(|dir| config::display_path(&dir)),
             direcciones: addresses(),
             equipos: rede_hub::auth::paired(&home)
                 .unwrap_or_default()
@@ -362,6 +371,36 @@ pub async fn anadir_carpeta(app: AppHandle) -> Answer<()> {
             start_agent(pair_here()?);
         }
         Ok(())
+    })
+    .await
+}
+
+/// Enciende (eligiendo la carpeta) o apaga la recepción de archivos.
+#[tauri::command]
+pub async fn bandeja(app: AppHandle, encender: bool) -> Answer<()> {
+    blocking(move || {
+        let dir = if encender {
+            let Some(picked) = app.dialog().file().blocking_pick_folder() else {
+                return Ok(());
+            };
+            Some(picked.into_path().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let (home, user) = (config::rede_home()?, config::user_home()?);
+        let _lock = config::lock(&home)?;
+        let mut cfg = Config::load(&home, &user)?;
+        cfg.set_inbox(&home, &user, dir.as_deref())?;
+        cfg.save(&home)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn abrir_bandeja() -> Answer<()> {
+    blocking(|| match inbox()? {
+        Some(dir) => crate::archivos::abrir(dir.as_os_str()),
+        None => Ok(()),
     })
     .await
 }

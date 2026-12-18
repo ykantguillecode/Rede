@@ -164,6 +164,10 @@ function render(s) {
   ]);
 
   status("agente-estado", s.agente);
+  $("bandeja-boton").textContent = t(s.bandeja ? "turnOff" : "turnOn");
+  $("bandeja-boton").setAttribute("aria-label", t(s.bandeja ? "turnOff" : "turnOn") + " " + t("receive"));
+  $("bandeja-estado").textContent = s.bandeja ? t("receivingIn", { path: s.bandeja }) : t("receiveHint");
+  $("bandeja-abrir").hidden = !s.bandeja;
   toggle("agente-boton", s.agente, t("theConnection"));
   $("agente-boton").disabled = !s.hub_emparejado && !s.agente.instalado;
   const detail = s.hub_emparejado
@@ -508,6 +512,8 @@ async function explore() {
       if (at.carpeta) listing = await invoke("listar", at);
       if (mine !== visit) return;
     }
+    const target = found && found.filter((d) => d.nombre === at.equipo)[0];
+    $("enviar").hidden = !(target && target.recibe);
     const signature = JSON.stringify([lang, at, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
     if (signature !== painted) {
       painted = signature;
@@ -535,6 +541,25 @@ $("actualizar").addEventListener("click", () => {
 });
 $("navegador").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_archivos")));
 $("mostrar").addEventListener("click", (e) => act(e.target, "", () => invoke("mostrar_descarga")));
+$("bandeja-boton").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("bandeja", { encender: !state.bandeja })));
+$("bandeja-abrir").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_bandeja")));
+$("enviar").addEventListener("click", async (e) => {
+  const button = e.target;
+  const equipo = at.equipo;
+  button.disabled = true;
+  $("mostrar").hidden = true;
+  const progress = new window.__TAURI__.core.Channel();
+  progress.onmessage = (p) =>
+    say(t("sending", { name: clean(p.nombre), done: bytes(p.hecho), total: bytes(p.total) }));
+  try {
+    const sent = await invoke("enviar", { equipo, progreso: progress });
+    say(sent ? t("sent", { n: sent, device: clean(equipo) }) : "");
+  } catch (err) {
+    say(String(err), true);
+  }
+  button.disabled = false;
+});
 $("salir").addEventListener("click", async () => {
   await invoke("salir");
   at = { equipo: null, carpeta: null, ruta: "" };

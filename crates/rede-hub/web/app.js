@@ -123,11 +123,57 @@
     });
   }
 
+  // Envío de archivos, de uno en uno. XHR y no fetch: es lo que dice cuánto se ha subido (Safari 14).
+  var sending = false;
+  function sendOne(dev, file) {
+    return new Promise(function (done, fail) {
+      var x = new XMLHttpRequest();
+      x.open('POST', '/api/send/' + enc(dev) + '/' + enc(file.name));
+      x.setRequestHeader('x-rede-send', '1');
+      x.upload.onprogress = function (e) { say(tr('Sending ', 'Enviando ') + file.name + ': ' + size(e.loaded) + ' / ' + size(file.size)); };
+      x.onload = function () {
+        if (x.status === 401) location.href = '/login';
+        if (x.status === 201) return done();
+        fail(new Error(x.status === 507 ? tr('there is not enough room on that device', 'no cabe en ese equipo') : x.responseText || 'error ' + x.status));
+      };
+      x.onerror = function () { fail(new Error(tr('the file did not arrive', 'el archivo no ha llegado'))); };
+      x.send(file);
+    });
+  }
+  function sendBox(dev) {
+    var row = el('div', 'row');
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.hidden = true;
+    var button = el('button', 'act', tr('Send files…', 'Enviar archivos…'));
+    button.type = 'button';
+    button.disabled = sending;
+    button.onclick = function () { input.click(); };
+    input.onchange = function () {
+      var list = Array.prototype.slice.call(input.files);
+      var name = '';
+      if (!list.length) return;
+      sending = button.disabled = true;
+      list.reduce(function (before, file) {
+        return before.then(function () { name = file.name; return sendOne(dev, file); });
+      }, Promise.resolve()).then(function () {
+        say(tr('Files sent: ', 'Archivos enviados: ') + list.length);
+      }, function (e) {
+        say(name + ': ' + e.message);
+      }).then(function () { sending = button.disabled = false; input.value = ''; });
+    };
+    row.appendChild(input);
+    row.appendChild(button);
+    return row;
+  }
+
   function viewShares(dev) {
     var d = devices.filter(function (x) { return x.name === dev; })[0];
     crumbsFor([dev]);
     clear(main);
     if (!d) { main.appendChild(el('p', '', tr('That device does not exist.', 'Ese equipo no existe.'))); return; }
+    if (d.inbox) main.appendChild(sendBox(dev));
     Object.keys(d.shares).sort().forEach(function (share) {
       var row = el('a', 'row' + (d.online ? '' : ' off'));
       row.href = hash([dev, share]);

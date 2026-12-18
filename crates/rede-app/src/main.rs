@@ -102,12 +102,15 @@ fn window() -> io::Result<()> {
             commands::invitar,
             commands::olvidar,
             commands::abrir_archivos,
+            commands::bandeja,
+            commands::abrir_bandeja,
             archivos::entrar,
             archivos::salir,
             archivos::equipos_hub,
             archivos::listar,
             archivos::descargar,
             archivos::mostrar_descarga,
+            archivos::enviar,
         ])
         .setup(|app| {
             tauri::async_runtime::spawn_blocking(commands::first_run);

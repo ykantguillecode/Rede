@@ -123,6 +123,8 @@ pub struct EquipoVista {
     nombre: String,
     conectado: bool,
     visto: u64,
+    /// Conectado y aceptando archivos.
+    recibe: bool,
     carpetas: BTreeMap<String, usize>,
 }
 
@@ -160,6 +162,7 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoV
                 nombre: d.name,
                 conectado: d.online,
                 visto: d.last_seen,
+                recibe: d.inbox,
                 carpetas: d.shares,
             })
             .collect(),
@@ -291,6 +294,55 @@ pub async fn descargar(
         *last = Some(to);
     }
     Ok(Some(shown))
+}
+
+/// Cuánto va del envío: qué archivo, y bytes hechos y totales.
+#[derive(Serialize, Clone)]
+pub struct Envio {
+    nombre: String,
+    hecho: u64,
+    total: u64,
+}
+
+/// Pregunta qué archivos y los manda a `equipo`. Devuelve cuántos han llegado.
+#[tauri::command]
+pub async fn enviar(
+    app: AppHandle,
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    progreso: Channel<Envio>,
+) -> Answer<usize> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_files())
+            .await
+            .map_err(|e| e.to_string())?;
+    let files = picked.unwrap_or_default();
+    let count = files.len();
+    for file in files {
+        let from = file.into_path().map_err(|e| e.to_string())?;
+        let nombre = from
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let total = std::fs::metadata(&from).map_or(0, |m| m.len());
+        let (tell, name, mut told) = (progreso.clone(), nombre.clone(), 0);
+        let report = move |hecho| {
+            if hecho == 0 || hecho - told >= STEP {
+                told = hecho;
+                let _ = tell.send(Envio {
+                    nombre: name.clone(),
+                    hecho,
+                    total,
+                });
+            }
+        };
+        web::send_file(&entrada.target, &entrada.cookie, &equipo, &from, report)
+            .await
+            .map_err(|e| format!("{nombre}: {}", sesion.failed(e)))?;
+    }
+    Ok(count)
 }
 
 /// Abre una carpeta o una dirección con lo que use el sistema.
