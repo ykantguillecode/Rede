@@ -284,7 +284,12 @@ pub async fn descargar(
         return Ok(None);
     };
     let to = to.into_path().map_err(|e| e.to_string())?;
-    let mut url = format!("/dl/{}/{}", web::encode(&equipo), web::encode(&carpeta));
+    let mut url = format!(
+        "{}/{}/{}",
+        protocol::DOWNLOAD_PATH,
+        web::encode(&equipo),
+        web::encode(&carpeta)
+    );
     for part in ruta.split('/') {
         url.push('/');
         url.push_str(&web::encode(part));

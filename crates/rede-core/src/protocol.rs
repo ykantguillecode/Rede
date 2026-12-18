@@ -14,6 +14,8 @@ pub const JOIN_PATH: &str = "/api/join";
 /// La lista de equipos, y la de archivos de uno en `{FILES_PATH}/{equipo}`.
 pub const DEVICES_PATH: &str = "/api/devices";
 pub const FILES_PATH: &str = "/api/files";
+/// El navegador descarga en `{DOWNLOAD_PATH}/{equipo}/{carpeta}/{ruta}`.
+pub const DOWNLOAD_PATH: &str = "/dl";
 /// El agente entrega un archivo en `{UPLOAD_PATH}/{req_id}`.
 pub const UPLOAD_PATH: &str = "/upload";
 

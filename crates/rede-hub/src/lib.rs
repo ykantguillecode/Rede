@@ -795,7 +795,10 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
     let web = Router::new()
         .route(protocol::DEVICES_PATH, get(devices))
         .route(&format!("{}/{{device}}", protocol::FILES_PATH), get(files))
-        .route("/dl/{device}/{share}/{*path}", get(download::download))
+        .route(
+            &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DOWNLOAD_PATH),
+            get(download::download),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
         .route(

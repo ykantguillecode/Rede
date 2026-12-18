@@ -371,24 +371,46 @@ fn unit_text(role: Role) -> Option<String> {
     fs::read_to_string(files(role).ok()?.0).ok()
 }
 
-/// El programa y las opciones que arranca un archivo de servicio (systemd o launchd).
+/// El programa y las opciones que arranca un archivo de servicio (systemd o launchd), deshaciendo
+/// lo que escapan `systemd_unit` y `launchd_plist`.
 fn unit_args(unit: &str) -> Vec<String> {
-    let items: Vec<&str> = if unit.contains("<plist") {
+    if unit.contains("<plist") {
         // Solo la lista de argumentos: el plist lleva más textos (etiqueta, registro).
         let list = unit
             .split("<key>ProgramArguments</key>")
             .nth(1)
             .unwrap_or("");
         let list = list.split("</array>").next().unwrap_or("");
-        list.split("<string>")
+        return list
+            .split("<string>")
             .skip(1)
             .filter_map(|s| s.split("</string>").next())
-            .collect()
-    } else {
-        let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
-        line.unwrap_or("").split('"').skip(1).step_by(2).collect()
-    };
-    items.into_iter().map(str::to_owned).collect()
+            .map(unxml)
+            .collect();
+    }
+    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let mut args = Vec::new();
+    let mut chars = line.unwrap_or("").chars();
+    while chars.any(|c| c == '"') {
+        let mut arg = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => arg.extend(chars.next()),
+                c => arg.push(c),
+            }
+        }
+        args.push(arg.replace("%%", "%").replace("$$", "$"));
+    }
+    args
+}
+
+fn unxml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Lo que dice el hub instalado (`None` si no hay servicio, o en Windows).
@@ -622,11 +644,12 @@ mod tests {
         let hub = HubArgs {
             port: 8443,
             bind: "192.168.1.7".parse().unwrap(),
-            names: vec!["pi.lan".into()],
+            names: vec!["pi.lan".into(), r#"a b$%"q\&<'&amp;"#.into()],
             no_mdns: true,
         };
         let exe = Path::new("/usr/bin/rede");
         // Las opciones se escriben como las escribía la CLI: un servicio ya instalado no cambia.
+        let odd = hub.names[1].as_str();
         assert_eq!(
             hub.to_args(),
             args(&[
@@ -637,7 +660,9 @@ mod tests {
                 "192.168.1.7",
                 "--no-mdns",
                 "--name",
-                "pi.lan"
+                "pi.lan",
+                "--name",
+                odd
             ])
         );
         // La app las escribía en otro orden: esos archivos se tienen que seguir leyendo.
@@ -647,6 +672,8 @@ mod tests {
             "192.168.1.7",
             "--name",
             "pi.lan",
+            "--name",
+            odd,
             "--port",
             "8443",
             "--no-mdns",

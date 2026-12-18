@@ -7,7 +7,7 @@ mod archivos;
 mod commands;
 
 use rede_core::config;
-use rede_core::service::HubArgs;
+use rede_core::service::{HubArgs, Role};
 use rede_core::tr;
 use std::io;
 use std::process::ExitCode;
@@ -20,7 +20,7 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    if role == "agent" {
+    if role == Role::Agent.name() {
         if args.iter().any(|a| a == "--background") {
             rede_core::service::background_log()?;
         }
