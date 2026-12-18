@@ -20,6 +20,9 @@ window.TEXTS = {
     "optBothHint": "If this is your only device for now, or it also stores files.",
     "folders": "Shared folders",
     "addFolder": "Add folder…",
+    "searchFiles": "Search files on all devices…",
+    "noHits": "Nothing found.",
+    "narrow": "And {n} more: narrow your search.",
     "receive": "Receive files",
     "receiveHint": "Off. Turn it on and pick a folder: files sent from your other devices appear there.",
     "receivingIn": "Files sent to this device are saved in {path}",
@@ -117,7 +120,7 @@ window.TEXTS = {
     "showInFolder": "Show in folder",
     "noShares": "This device shares nothing yet.",
     "emptyFolder": "Empty folder.",
-    "andMore": "and {n} more: open the web page to search them.",
+    "andMore": "and {n} more: use the search box.",
     "deviceOff": "This device is off: its files cannot be downloaded now."
   },
   "es": {
@@ -140,6 +143,9 @@ window.TEXTS = {
     "optBothHint": "Si de momento solo tienes este equipo, o si además guarda archivos.",
     "folders": "Carpetas compartidas",
     "addFolder": "Añadir carpeta…",
+    "searchFiles": "Buscar archivos en todos los equipos…",
+    "noHits": "Nada encontrado.",
+    "narrow": "Y {n} más: afina la búsqueda.",
     "receive": "Recibir archivos",
     "receiveHint": "Apagado. Enciéndelo y elige una carpeta: ahí aparecerán los archivos que mandes desde tus otros equipos.",
     "receivingIn": "Lo que manden a este equipo se guarda en {path}",
@@ -237,7 +243,7 @@ window.TEXTS = {
     "showInFolder": "Ver en la carpeta",
     "noShares": "Este equipo todavía no comparte nada.",
     "emptyFolder": "Carpeta vacía.",
-    "andMore": "y {n} más: búscalos desde la web.",
+    "andMore": "y {n} más: usa el buscador.",
     "deviceOff": "Este equipo está apagado: ahora no se pueden descargar sus archivos."
   }
 };

@@ -458,11 +458,36 @@ function folderButton(name, equipo, carpeta, ruta) {
   return button;
 }
 
+function fileRow(label, name, size, mtime, args, online) {
+  const button = element("button", "bajar", t("download"));
+  button.setAttribute("aria-label", t("download") + " " + clean(name));
+  button.disabled = !online;
+  button.addEventListener("click", () => download(button, name, size, args));
+  return tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), button]);
+}
+
 function paintRows(listing) {
   const rows = $("filas");
   rows.textContent = "";
   let note = "";
-  if (!at.equipo) {
+  if (listing && listing.lista) {
+    for (const [equipo, carpeta, ruta, size, mtime] of listing.lista) {
+      const slash = ruta.lastIndexOf("/");
+      const name = ruta.slice(slash + 1);
+      const where = element("button", "carpeta", [equipo, carpeta, ruta.slice(0, Math.max(slash, 0))].filter(Boolean).map(clean).join(" / "));
+      where.addEventListener("click", () => {
+        $("q").value = "";
+        move(equipo, carpeta, ruta.slice(0, Math.max(slash, 0)));
+      });
+      const label = element("div");
+      label.appendChild(element("span", "nombre", clean(name)));
+      label.appendChild(where);
+      const online = devices.some((d) => d.nombre === equipo && d.conectado);
+      rows.appendChild(fileRow(label, name, size, mtime, { equipo, carpeta, ruta }, online));
+    }
+    if (listing.total > listing.lista.length) note = t("narrow", { n: listing.total - listing.lista.length });
+    else if (!listing.total) note = t("noHits");
+  } else if (!at.equipo) {
     for (const d of devices)
       rows.appendChild(tableRow([folderButton(d.nombre, d.nombre), t(d.conectado ? "online" : "offline"),
         d.visto && !d.conectado ? new Date(d.visto * 1000).toLocaleDateString(lang) : "", null]));
@@ -479,13 +504,9 @@ function paintRows(listing) {
     for (const [name, count] of listing.carpetas)
       rows.appendChild(tableRow([folderButton(name, at.equipo, at.carpeta, prefix + name), filesCount(count), "", null]));
     for (const [name, size, mtime] of listing.archivos) {
-      const button = element("button", "bajar", t("download"));
-      button.setAttribute("aria-label", t("download") + " " + clean(name));
-      button.disabled = !(device && device.conectado);
       const args = { equipo: at.equipo, carpeta: at.carpeta, ruta: prefix + name };
-      button.addEventListener("click", () => download(button, name, size, args));
-      rows.appendChild(tableRow([element("span", "nombre", clean(name)), bytes(size),
-        new Date(mtime * 1000).toLocaleDateString(lang), button]));
+      const online = Boolean(device && device.conectado);
+      rows.appendChild(fileRow(element("span", "nombre", clean(name)), name, size, mtime, args, online));
     }
     if (listing.resto) note = t("andMore", { n: listing.resto });
     else if (!rows.firstChild) note = t("emptyFolder");
@@ -509,11 +530,15 @@ async function explore() {
     let listing = null;
     if (found !== null) {
       if (at.equipo && !found.some((d) => d.nombre === at.equipo)) at = { equipo: null, carpeta: null, ruta: "" };
-      if (at.carpeta) listing = await invoke("listar", at);
+      const texto = $("q").value.trim();
+      if (texto.length >= 2) listing = await invoke("buscar_archivos", { equipos: found.map((d) => d.nombre), texto });
+      else if (at.carpeta) listing = await invoke("listar", at);
       if (mine !== visit) return;
     }
     const target = found && found.filter((d) => d.nombre === at.equipo)[0];
     $("enviar").hidden = !(target && target.recibe);
+    $("q").setAttribute("placeholder", t("searchFiles"));
+    $("q").setAttribute("aria-label", t("searchFiles"));
     const signature = JSON.stringify([lang, at, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
     if (signature !== painted) {
       painted = signature;
@@ -559,6 +584,11 @@ $("enviar").addEventListener("click", async (e) => {
     say(String(err), true);
   }
   button.disabled = false;
+});
+let typing;
+$("q").addEventListener("input", () => {
+  clearTimeout(typing);
+  typing = setTimeout(explore, 200);
 });
 $("salir").addEventListener("click", async () => {
   await invoke("salir");

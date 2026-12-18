@@ -146,3 +146,6 @@ dd.ayuda, dd button { font-family: Inter, sans-serif; word-break: normal; }
 #pie p > span:last-child { margin: 0 0 0 .375rem; font-weight: 500; color: var(--texto); }
 #pie .estado::before { width: .55rem; height: .55rem; margin-right: .375rem; }
 #arbol p { margin: .25rem .4rem; unicode-bidi: isolate; }
+
+#q { width: 100%; margin-bottom: 12px; }
+#filas td div .carpeta { display: block; font-size: .85em; }

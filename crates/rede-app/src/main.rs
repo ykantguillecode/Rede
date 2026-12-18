@@ -108,6 +108,7 @@ fn window() -> io::Result<()> {
             archivos::salir,
             archivos::equipos_hub,
             archivos::listar,
+            archivos::buscar_archivos,
             archivos::descargar,
             archivos::mostrar_descarga,
             archivos::enviar,

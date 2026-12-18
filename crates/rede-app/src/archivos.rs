@@ -25,6 +25,7 @@ type Answer<T> = Result<T, String>;
 /// Tope de la lista de equipos o de archivos de uno: son solo nombres y tamaños.
 const MAX_JSON: usize = 64 << 20;
 /// Lo que se dibuja de una carpeta; el resto se cuenta.
+const SEARCH_MAX: usize = 200;
 const SHOW_MAX: usize = 500;
 /// Lo que dura una lista de archivos antes de volver a pedirla.
 const FRESH: Duration = Duration::from_secs(5);
@@ -212,6 +213,94 @@ fn hijos(files: &[FileEntry], dir: &str) -> Listado {
     }
 }
 
+/// La lista de archivos de un equipo, de la caché si es reciente.
+async fn shares_of(sesion: &Sesion, equipo: &str) -> Answer<Arc<Shares>> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let cached = entrada
+        .cache
+        .get(equipo)
+        .filter(|(at, _)| at.elapsed() < FRESH);
+    if let Some((_, shares)) = cached {
+        return Ok(shares.clone());
+    }
+    let path = format!("{}/{}", protocol::FILES_PATH, web::encode(equipo));
+    let shares: Shares = web::get_json(&entrada.target, &entrada.cookie, &path, MAX_JSON)
+        .await
+        .map_err(|e| sesion.failed(e))?;
+    let shares = Arc::new(shares);
+    if let Ok(mut slot) = sesion.entrada.lock()
+        && let Some(e) = slot.as_mut()
+    {
+        e.cache
+            .insert(equipo.to_owned(), (Instant::now(), shares.clone()));
+    }
+    Ok(shares)
+}
+
+/// Para comparar al buscar: sin mayúsculas ni tildes, y da igual cómo estén escritas (macOS las
+/// guarda descompuestas, NFD).
+// shortcut: solo letras latinas; las demás escrituras se comparan tal cual.
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
+}
+
+#[derive(Serialize, Debug, PartialEq, Default)]
+pub struct Aciertos {
+    /// (equipo, carpeta, ruta, tamaño, fecha)
+    lista: Vec<(String, String, String, u64, i64)>,
+    total: usize,
+}
+
+/// Añade a `found` los archivos de un equipo cuya ruta contiene `needle` (ya plegada).
+fn matches(found: &mut Aciertos, equipo: &str, shares: &Shares, needle: &str) {
+    for (carpeta, files) in shares {
+        for f in files.iter().filter(|f| fold(&f.path).contains(needle)) {
+            found.total += 1;
+            if found.lista.len() < SEARCH_MAX {
+                found.lista.push((
+                    equipo.to_owned(),
+                    carpeta.clone(),
+                    f.path.clone(),
+                    f.size,
+                    f.mtime,
+                ));
+            }
+        }
+    }
+}
+
+/// Busca por nombre en todos los equipos.
+#[tauri::command]
+pub async fn buscar_archivos(
+    sesion: State<'_, Sesion>,
+    equipos: Vec<String>,
+    texto: String,
+) -> Answer<Aciertos> {
+    let needle = fold(texto.trim());
+    let mut found = Aciertos::default();
+    if needle.chars().count() < 2 {
+        return Ok(found);
+    }
+    for equipo in equipos {
+        let shares = shares_of(&sesion, &equipo).await?;
+        matches(&mut found, &equipo, &shares, &needle);
+    }
+    Ok(found)
+}
+
 #[tauri::command]
 pub async fn listar(
     sesion: State<'_, Sesion>,
@@ -219,28 +308,7 @@ pub async fn listar(
     carpeta: String,
     ruta: String,
 ) -> Answer<Listado> {
-    let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let cached = entrada
-        .cache
-        .get(&equipo)
-        .filter(|(at, _)| at.elapsed() < FRESH)
-        .map(|(_, shares)| shares.clone());
-    let shares = match cached {
-        Some(shares) => shares,
-        None => {
-            let path = format!("{}/{}", protocol::FILES_PATH, web::encode(&equipo));
-            let shares: Shares = web::get_json(&entrada.target, &entrada.cookie, &path, MAX_JSON)
-                .await
-                .map_err(|e| sesion.failed(e))?;
-            let shares = Arc::new(shares);
-            if let Ok(mut slot) = sesion.entrada.lock()
-                && let Some(e) = slot.as_mut()
-            {
-                e.cache.insert(equipo, (Instant::now(), shares.clone()));
-            }
-            shares
-        }
-    };
+    let shares = shares_of(&sesion, &equipo).await?;
     Ok(hijos(
         shares.get(&carpeta).map_or(&[][..], Vec::as_slice),
         &ruta,
@@ -395,5 +463,27 @@ mod tests {
         assert_eq!(a.archivos, [("e".into(), 1, 2)]);
         let many: Vec<_> = (0..SHOW_MAX + 3).map(|i| file(&format!("{i}"))).collect();
         assert_eq!(hijos(&many, "").resto, 3);
+    }
+
+    #[test]
+    fn busca_sin_tildes_ni_mayusculas_en_todos_los_equipos() {
+        for text in ["Canción", "Cancio\u{301}n", "CANCIÓN"] {
+            assert_eq!(fold(text), "cancion");
+        }
+        let file = |path: String| FileEntry {
+            path,
+            size: 1,
+            mtime: 2,
+        };
+        let mac = Shares::from([("m".into(), vec![file("Cancio\u{301}n.mp3".into())])]);
+        let pc = Shares::from([(
+            "d".into(),
+            (0..300).map(|i| file(format!("x/canción {i}"))).collect(),
+        )]);
+        let mut found = Aciertos::default();
+        matches(&mut found, "mac", &mac, "cancion");
+        matches(&mut found, "pc", &pc, "cancion");
+        assert_eq!((found.total, found.lista.len()), (301, SEARCH_MAX));
+        assert_eq!(found.lista[0].0, "mac");
     }
 }
