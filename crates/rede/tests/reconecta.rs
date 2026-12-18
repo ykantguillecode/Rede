@@ -84,8 +84,9 @@ async fn start_hub(
 async fn el_agente_vuelve_tras_reiniciar_el_hub() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path().canonicalize().unwrap().join(".rede");
-    let (port, stop, hub) = start_hub(0, &home).await;
+    // La contraseña antes de arrancar: así no hay que esperar a que el hub la relea.
     rede_hub::auth::set_password(&home, "correcta-123").unwrap();
+    let (port, stop, hub) = start_hub(0, &home).await;
     // Se empareja de verdad: código -> POST /api/join -> agent.json.
     let code = rede_hub::auth::issue_code(&home).unwrap();
     let hub_addr = format!("127.0.0.1:{port}");
@@ -93,14 +94,12 @@ async fn el_agente_vuelve_tras_reiniciar_el_hub() {
         .await
         .unwrap();
     let agent = tokio::spawn(rede_agent::run_in(home.clone(), t.path().into()));
-    sleep(Duration::from_millis(1200)).await; // el hub relee la contraseña
     let cookie = login(port, &home).await;
     wait_online(port, &home, &cookie).await;
 
     stop.send(()).unwrap();
     hub.await.unwrap();
     let (_, _stop, _hub) = start_hub(port, &home).await;
-    sleep(Duration::from_millis(1200)).await;
     // El hub nuevo no sabe nada de la sesión: hay que volver a entrar.
     let cookie = login(port, &home).await;
     wait_online(port, &home, &cookie).await;

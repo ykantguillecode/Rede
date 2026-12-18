@@ -1408,6 +1408,9 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            // Emparejado antes de arrancar: el hub lo lee al empezar.
+            let code = auth::issue_code(t.path()).unwrap();
+            let token = auth::redeem(t.path(), "mac", &code).unwrap().unwrap();
             let server = tokio::spawn(run_hub(
                 listener,
                 t.path().to_owned(),
@@ -1417,9 +1420,6 @@ mod tests {
                 },
                 false,
             ));
-            let code = auth::issue_code(t.path()).unwrap();
-            let token = auth::redeem(t.path(), "mac", &code).unwrap().unwrap();
-            tokio::time::sleep(Duration::from_millis(1200)).await; // el hub relee el archivo
             let mut c = ws(port, Some(&token)).await.unwrap();
             hello(&mut c, "h1").await;
             expect_need_index(&mut c).await;
@@ -1883,8 +1883,7 @@ mod tests {
             for _ in 0..MAX_CONNS_PER_IP {
                 held.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            // La siguiente se acepta en el sistema pero el hub la cierra sin atenderla.
+            // La siguiente (el sistema las entrega en orden, así que las anteriores ya cuentan) se acepta en el sistema pero el hub la cierra sin atenderla.
             let mut extra = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             extra
                 .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -1894,12 +1893,17 @@ mod tests {
             let _ = timeout(Duration::from_secs(2), extra.read_to_end(&mut out)).await;
             assert!(out.is_empty(), "no debía contestar");
             drop(held);
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                http(port, "GET", "/", "", "")
+            // El hueco vuelve en cuanto el hub ve los cierres.
+            timeout(Duration::from_secs(5), async {
+                while !http(port, "GET", "/", "", "")
                     .await
                     .starts_with("http/1.1 200")
-            );
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("no volvió a atender");
         });
     }
 

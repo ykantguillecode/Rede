@@ -79,6 +79,8 @@ async fn world() -> World {
     cfg.add_share(&home, &user, &docs, None).unwrap();
     cfg.save(&home).unwrap();
 
+    // Antes de arrancar el hub, que así lo lee al empezar.
+    rede_hub::auth::set_password(&home, "correcta-123").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -91,7 +93,6 @@ async fn world() -> World {
         .unwrap();
     });
 
-    rede_hub::auth::set_password(&home, "correcta-123").unwrap();
     let code = rede_hub::auth::issue_code(&home).unwrap();
     rede_agent::join(
         &home,
@@ -103,7 +104,6 @@ async fn world() -> World {
     .await
     .unwrap();
     let agent = tokio::spawn(rede_agent::run_in(home.clone(), user.clone()));
-    sleep(Duration::from_millis(1200)).await; // el hub relee hub-auth.json cada segundo
 
     let body = "password=correcta-123";
     let login = format!(
@@ -390,7 +390,6 @@ async fn un_archivo_nuevo_aparece_en_segundos() {
         let (_, _, body) = world.http("GET", "/api/files/pc", "").await;
         String::from_utf8_lossy(&body).contains(name)
     };
-    let start = std::time::Instant::now();
     fs::write(w.docs.join("recien_llegado.txt"), "hola").unwrap();
     // El reescaneo periódico tarda hasta 10 s: si sale antes, es por el aviso del sistema.
     timeout(Duration::from_secs(6), async {
@@ -400,7 +399,6 @@ async fn un_archivo_nuevo_aparece_en_segundos() {
     })
     .await
     .expect("no apareció en 6 s");
-    assert!(start.elapsed() < Duration::from_secs(6));
     fs::remove_file(w.docs.join("recien_llegado.txt")).unwrap();
     timeout(Duration::from_secs(6), async {
         while listed("recien_llegado.txt").await {

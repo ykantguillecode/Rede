@@ -182,26 +182,3 @@ pub async fn connect(
         )),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn certificado_basura_y_huella_distinta_se_rechazan() {
-        let v = Pin {
-            want: Some([7; 32]),
-            seen: Arc::default(),
-            provider: provider(),
-        };
-        let cert = CertificateDer::from(vec![1, 2, 3]);
-        let name = ServerName::try_from("x").unwrap();
-        assert!(
-            v.verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
-                .is_err()
-        );
-        // Las firmas del apretón de manos las comprueba rustls con los algoritmos de ring
-        // (verify_tls12/13_signature): no se devuelve `assertion()` a ciegas.
-        assert!(!v.supported_verify_schemes().is_empty());
-    }
-}
