@@ -190,3 +190,11 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
   carpeta en el equipo del hub lo empareja solo. Se conserva el `--bind` que ya tuviera.
 - El agente, tras tres fallos, busca el hub por mDNS (solo vale la clave fijada) sin reescribir `agent.json`.
 - Sin probar: emparejar entre dos máquinas reales, el icono en la Raspberry, «Ver archivos» en macOS.
+
+## Explorador de archivos en la app (hecho)
+
+- Barra lateral de secciones (Archivos, Este equipo, Hub, Ajustes), panel de equipos con su estado y
+  explorador con migas y descargas. Ventana de 1100×720.
+- La app entra en el hub con la contraseña de la web (`rede_agent::web`), por TLS con la huella fijada;
+  la cookie vive solo en memoria. El pase de agente no sirve para mirar archivos.
+- Sin probar: el diálogo de guardar en WebKitGTK real, carpetas enormes, macOS y Windows.

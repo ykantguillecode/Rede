@@ -1,0 +1,378 @@
+//! El explorador de archivos de la app: entra en el hub con su contraseña, como la web, y navega y
+//! descarga por las mismas rutas. La cookie vive solo en memoria y nunca llega a la ventana.
+
+use crate::commands::{hub_port, local_host};
+use rede_agent::web::{self, Target};
+use rede_core::config;
+use rede_core::protocol::{FileEntry, Shares};
+use rede_core::service;
+use rede_core::tr;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+
+type Answer<T> = Result<T, String>;
+
+/// Tope de la lista de equipos o de archivos de uno: son solo nombres y tamaños.
+const MAX_JSON: usize = 64 << 20;
+/// Lo que se dibuja de una carpeta; el resto se cuenta.
+const SHOW_MAX: usize = 500;
+/// Lo que dura una lista de archivos antes de volver a pedirla.
+const FRESH: Duration = Duration::from_secs(5);
+/// Cada cuántos bytes se avisa a la ventana de cómo va una descarga.
+const STEP: u64 = 512 * 1024;
+
+#[derive(Default)]
+pub struct Sesion {
+    entrada: Mutex<Option<Entrada>>,
+    ultima: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Clone)]
+struct Entrada {
+    target: Target,
+    cookie: String,
+    cache: HashMap<String, (Instant, Arc<Shares>)>,
+}
+
+/// El hub de este equipo si hace de hub; si no, aquel con el que está emparejado.
+pub fn destino() -> io::Result<Option<Target>> {
+    let home = config::rede_home()?;
+    if service::installed("hub")
+        && let Ok(pin) = rede_hub::tls::pin(&home)
+    {
+        let host = local_host();
+        let host = if host == "localhost" {
+            "127.0.0.1"
+        } else {
+            &host
+        };
+        let addr = format!("{host}:{}", hub_port());
+        return Ok(Some(Target { addr, pin }));
+    }
+    let Ok(bytes) = std::fs::read(home.join("agent.json")) else {
+        return Ok(None);
+    };
+    let key: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let pin = key["hub_pin"]
+        .as_str()
+        .and_then(rede_core::auth::from_hex32);
+    Ok(match (key["hub"].as_str(), pin) {
+        (Some(addr), Some(pin)) => Some(Target {
+            addr: addr.to_owned(),
+            pin,
+        }),
+        _ => None,
+    })
+}
+
+fn not_signed_in() -> String {
+    tr!("sign in again", "vuelve a entrar")
+}
+
+impl Sesion {
+    fn current(&self) -> Option<Entrada> {
+        self.entrada.lock().ok()?.clone()
+    }
+
+    fn set(&self, entrada: Option<Entrada>) {
+        if let Ok(mut slot) = self.entrada.lock() {
+            *slot = entrada;
+        }
+    }
+
+    /// Una sesión caducada se olvida, para que la ventana vuelva a pedir la contraseña.
+    fn failed(&self, e: io::Error) -> String {
+        if e.kind() == ErrorKind::PermissionDenied {
+            self.set(None);
+        }
+        e.to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn entrar(sesion: State<'_, Sesion>, clave: String) -> Answer<()> {
+    let target = destino().map_err(|e| e.to_string())?.ok_or_else(|| {
+        tr!(
+            "pair this device with a hub first",
+            "primero empareja este equipo con un hub"
+        )
+    })?;
+    let cookie = web::login(&target, &clave)
+        .await
+        .map_err(|e| e.to_string())?;
+    sesion.set(Some(Entrada {
+        target,
+        cookie,
+        cache: HashMap::new(),
+    }));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn salir(sesion: State<'_, Sesion>) -> Answer<()> {
+    if let Some(entrada) = sesion.current() {
+        sesion.set(None);
+        // Si el hub no contesta, aquí la sesión ya está olvidada.
+        let _ = web::logout(&entrada.target, &entrada.cookie).await;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Device {
+    name: String,
+    online: bool,
+    last_seen: u64,
+    shares: BTreeMap<String, usize>,
+}
+
+#[derive(Serialize)]
+pub struct EquipoVista {
+    nombre: String,
+    conectado: bool,
+    visto: u64,
+    carpetas: BTreeMap<String, usize>,
+}
+
+/// `None`: no hay sesión y hay que pedir la contraseña.
+#[tauri::command]
+pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoVista>>> {
+    let Some(entrada) = sesion.current() else {
+        return Ok(None);
+    };
+    // Si el equipo cambió de hub, la sesión del anterior no sirve.
+    let now = destino().map_err(|e| e.to_string())?;
+    if now.is_none_or(|t| t.pin != entrada.target.pin) {
+        sesion.set(None);
+        return Ok(None);
+    }
+    let devices: Vec<Device> =
+        match web::get_json(&entrada.target, &entrada.cookie, "/api/devices", MAX_JSON).await {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                sesion.set(None);
+                return Ok(None);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+    Ok(Some(
+        devices
+            .into_iter()
+            .map(|d| EquipoVista {
+                nombre: d.name,
+                conectado: d.online,
+                visto: d.last_seen,
+                carpetas: d.shares,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Listado {
+    /// (nombre, archivos que tiene dentro)
+    carpetas: Vec<(String, usize)>,
+    /// (nombre, tamaño, fecha)
+    archivos: Vec<(String, u64, i64)>,
+    /// Los que no caben en la lista.
+    resto: usize,
+}
+
+/// Lo que hay justo dentro de `dir` ("" es la raíz de la carpeta compartida).
+fn hijos(files: &[FileEntry], dir: &str) -> Listado {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut folders = BTreeMap::<&str, usize>::new();
+    let mut here = Vec::new();
+    for f in files {
+        let Some(rest) = f.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        match rest.split_once('/') {
+            Some((folder, _)) => *folders.entry(folder).or_default() += 1,
+            None => here.push((rest.to_owned(), f.size, f.mtime)),
+        }
+    }
+    here.sort();
+    let total = folders.len() + here.len();
+    let carpetas: Vec<_> = folders
+        .into_iter()
+        .take(SHOW_MAX)
+        .map(|(n, c)| (n.to_owned(), c))
+        .collect();
+    here.truncate(SHOW_MAX - carpetas.len());
+    Listado {
+        resto: total - carpetas.len() - here.len(),
+        carpetas,
+        archivos: here,
+    }
+}
+
+#[tauri::command]
+pub async fn listar(
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    carpeta: String,
+    ruta: String,
+) -> Answer<Listado> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let cached = entrada
+        .cache
+        .get(&equipo)
+        .filter(|(at, _)| at.elapsed() < FRESH)
+        .map(|(_, shares)| shares.clone());
+    let shares = match cached {
+        Some(shares) => shares,
+        None => {
+            let path = format!("/api/files/{}", web::encode(&equipo));
+            let shares: Shares = web::get_json(&entrada.target, &entrada.cookie, &path, MAX_JSON)
+                .await
+                .map_err(|e| sesion.failed(e))?;
+            let shares = Arc::new(shares);
+            if let Ok(mut slot) = sesion.entrada.lock()
+                && let Some(e) = slot.as_mut()
+            {
+                e.cache.insert(equipo, (Instant::now(), shares.clone()));
+            }
+            shares
+        }
+    };
+    Ok(hijos(
+        shares.get(&carpeta).map_or(&[][..], Vec::as_slice),
+        &ruta,
+    ))
+}
+
+/// El nombre que se propone al guardar. Viene de otro equipo: sin separadores de ruta, sin letras
+/// que den la vuelta al texto (para disfrazar la extensión) y sin convertirlo en oculto.
+fn saneado(name: &str) -> String {
+    let out: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !"/\\:<>\"|?*".contains(*c)
+                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    match out
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' '])
+    {
+        "" => "download".into(),
+        clean => clean.into(),
+    }
+}
+
+/// Pregunta dónde guardar y descarga. `None`: se canceló.
+#[tauri::command]
+pub async fn descargar(
+    app: AppHandle,
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    carpeta: String,
+    ruta: String,
+    progreso: Channel<u64>,
+) -> Answer<Option<String>> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let name = saneado(ruta.rsplit('/').next().unwrap_or_default());
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog().file().set_file_name(name).blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(to) = picked else {
+        return Ok(None);
+    };
+    let to = to.into_path().map_err(|e| e.to_string())?;
+    let mut url = format!("/dl/{}/{}", web::encode(&equipo), web::encode(&carpeta));
+    for part in ruta.split('/') {
+        url.push('/');
+        url.push_str(&web::encode(part));
+    }
+    let mut told = 0;
+    web::download(&entrada.target, &entrada.cookie, &url, &to, |total| {
+        if total - told >= STEP {
+            told = total;
+            let _ = progreso.send(total);
+        }
+    })
+    .await
+    .map_err(|e| sesion.failed(e))?;
+    let shown = config::display_path(&to);
+    if let Ok(mut last) = sesion.ultima.lock() {
+        *last = Some(to);
+    }
+    Ok(Some(shown))
+}
+
+/// Abre una carpeta o una dirección con lo que use el sistema.
+pub fn abrir(what: &std::ffi::OsStr) -> io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(opener).arg(what).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Enseña la carpeta de la última descarga. Nunca abre el archivo, y la ventana no pasa rutas.
+#[tauri::command]
+pub async fn mostrar_descarga(sesion: State<'_, Sesion>) -> Answer<()> {
+    let last = sesion.ultima.lock().ok().and_then(|l| l.clone());
+    match last.as_deref().and_then(std::path::Path::parent) {
+        Some(dir) => abrir(dir.as_os_str()).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_los_hijos_directos() {
+        let file = |path: &str| FileEntry {
+            path: path.into(),
+            size: 1,
+            mtime: 2,
+        };
+        let files = [
+            file("a/b/c"),
+            file("a/b/d"),
+            file("a/e"),
+            file("ab/f"),
+            file("g"),
+        ];
+        let root = hijos(&files, "");
+        assert_eq!(root.carpetas, [("a".into(), 3), ("ab".into(), 1)]);
+        assert_eq!(root.archivos, [("g".into(), 1, 2)]);
+        let a = hijos(&files, "a");
+        assert_eq!(a.carpetas, [("b".into(), 2)]);
+        assert_eq!(a.archivos, [("e".into(), 1, 2)]);
+        let many: Vec<_> = (0..SHOW_MAX + 3).map(|i| file(&format!("{i}"))).collect();
+        assert_eq!(hijos(&many, "").resto, 3);
+    }
+
+    #[test]
+    fn el_nombre_al_guardar_no_engana() {
+        assert_eq!(saneado("../x"), "x");
+        assert_eq!(saneado("foto\u{202e}gpj.exe"), "fotogpj.exe");
+        assert_eq!(saneado(".bashrc"), "bashrc");
+        assert_eq!(saneado(" .. "), "download");
+        assert_eq!(saneado("canción 1.mp3"), "canción 1.mp3");
+    }
+}

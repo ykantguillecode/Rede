@@ -9,15 +9,72 @@
 </head>
 <body>
   <header>
-    <img src="logo.svg" alt="" width="56" height="56">
+    <img src="logo.svg" alt="" width="36" height="36">
     <div class="titulo">
       <h1 translate="no">Rede</h1>
       <p id="resumen" data-i18n="loading">Loading…</p>
     </div>
-    <button id="ajustes-boton" data-i18n="settings">Settings</button>
   </header>
 
-  <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
+  <nav id="barra" hidden>
+    <button data-vista="archivos" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5h6l2 2h10v12H3z"/></svg>
+      <span data-i18n="navFiles">Files</span></button>
+    <button data-vista="equipo" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H4zM2 19h20"/></svg>
+      <span data-i18n="navDevice">This device</span></button>
+    <button id="nav-hub" data-vista="hub" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v6M5 19v-4h14v4M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
+      <span data-i18n="hubNav">Hub</span></button>
+    <button id="ajustes-boton" data-vista="ajustes" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"/></svg>
+      <span data-i18n="settings">Settings</span></button>
+  </nav>
+
+  <aside id="lateral" hidden>
+    <div class="cabecera">
+      <h2 data-i18n="devicesTitle">Devices</h2>
+      <button id="actualizar" class="plano" data-i18n="reload">Reload</button>
+    </div>
+    <ul id="arbol"></ul>
+    <p id="arbol-nota" class="ayuda"></p>
+  </aside>
+
+  <div id="contenido">
+  <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="mostrar" class="plano" data-i18n="showInFolder" hidden>Show in folder</button><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
+
+  <main id="explorador" hidden>
+    <section id="sin-hub" hidden>
+      <p data-i18n="pairToBrowse">Pair this device with a hub to see its files.</p>
+      <button id="ir-equipo" class="primario" data-i18n="navDevice">This device</button>
+    </section>
+    <section id="sesion" hidden>
+      <form id="entrar">
+        <label for="f-entrar" data-i18n="hubPassword">Hub password</label>
+        <div class="junto">
+          <input id="f-entrar" type="password" required autocomplete="current-password" aria-describedby="h-entrar">
+          <button type="submit" class="primario" data-i18n="signIn">Sign in</button>
+        </div>
+        <p id="h-entrar" class="ayuda" data-i18n="signInHint"></p>
+      </form>
+    </section>
+    <div id="navegacion" hidden>
+      <div class="cabecera">
+        <ol id="migas"></ol>
+        <div>
+          <button id="navegador" data-i18n="openBrowser">Open in browser</button>
+          <button id="salir" class="plano" data-i18n="signOut">Sign out</button>
+        </div>
+      </div>
+      <section>
+        <table>
+          <thead><tr><th data-i18n="colName">Name</th><th class="num" data-i18n="colSize">Size</th><th class="fecha" data-i18n="colDate">Modified</th><th></th></tr></thead>
+          <tbody id="filas"></tbody>
+        </table>
+        <p id="nota" class="ayuda"></p>
+      </section>
+    </div>
+  </main>
 
   <main id="inicio" hidden>
     <h2 data-i18n="firstTitle">What will this device do?</h2>
@@ -55,7 +112,7 @@
     </section>
   </main>
 
-  <main id="principal" hidden>
+  <main id="principal" class="columnas" hidden>
     <section>
       <div class="cabecera">
         <h2 data-i18n="folders">Shared folders</h2>
@@ -93,8 +150,11 @@
         <ul id="hubs" class="filas"></ul>
       </details>
     </section>
+  </main>
 
-    <section id="hub-caja">
+  <main id="hub" hidden>
+    <div id="hub-caja" class="columnas">
+    <section>
       <div class="cabecera">
         <h2 data-i18n="hubSection">This device as a hub</h2>
         <button id="hub-boton" disabled data-i18n="turnOn">Turn on</button>
@@ -113,7 +173,9 @@
       <label class="casilla"><input type="checkbox" id="red"> <span data-i18n="lan">Visible to the home network</span></label>
       <p class="ayuda" data-i18n="lanHint">Requires a password.</p>
 
-      <div id="hub-panel" hidden>
+    </section>
+
+    <section id="hub-panel" hidden>
         <div class="cabecera">
           <h3 data-i18n="openWeb">Open the web page</h3>
           <button id="archivos" class="primario" data-i18n="openFiles">Open files</button>
@@ -130,9 +192,15 @@
         </dl>
         <ul id="equipos" class="filas"></ul>
         <button id="aqui" data-i18n="pairHere">Pair this device too</button>
-      </div>
     </section>
+    </div>
   </main>
+  </div>
+
+  <footer id="pie" hidden>
+    <p><span data-i18n="connection">Connection to the hub</span>: <span id="pie-agente"></span></p>
+    <p id="pie-hub-caja"><span data-i18n="hubNav">Hub</span>: <span id="pie-hub"></span></p>
+  </footer>
 
   <script src="i18n.js"></script>
   <script src="app.js"></script>

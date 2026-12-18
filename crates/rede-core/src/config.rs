@@ -68,6 +68,13 @@ pub fn lock(home: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// La config se relee en cada descarga: el mismo aviso solo se imprime una vez.
+fn first_time(warning: String) -> bool {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    SEEN.lock().is_ok_and(|mut seen| seen.insert(warning))
+}
+
 /// Escribe en un temporal y lo renombra: un corte a medias no deja el archivo roto.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
@@ -80,7 +87,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        // Sin esto, un corte de luz justo después puede devolver la versión anterior.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -146,7 +159,9 @@ impl Config {
             // Si la carpeta ya no existe se comprueba tal cual; safe_open no la abrirá.
             let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
             let checked = validate_name(name).and_then(|_| check_dir(&home, user_home, &real));
-            if let Err(e) = &checked {
+            if let Err(e) = &checked
+                && first_time(format!("{name}: {e}"))
+            {
                 eprintln!(
                     "{}",
                     tr!(

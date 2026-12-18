@@ -13,19 +13,27 @@ cifrada entre tus dispositivos, y no hay que abrir ningún puerto en el router.
 3. El hackintosh (Big Sur) no puede: Tailscale pide macOS 12. Sigue entrando por la LAN, como hasta ahora.
 4. En la Pi, mira su dirección de Tailscale: `tailscale ip -4` (empieza por `100.`).
 
-## Cada vez
+## Dejar el hub preparado (una vez)
 
-Arranca el hub **después** de que Tailscale esté activo, para que su dirección entre en el certificado:
+El hub tiene que escuchar en **todas** las interfaces: si le pusiste `--bind` con la IP de casa, por
+Tailscale no contesta. En la Pi, después de `sudo tailscale up`:
 
 ```bash
-rede hub --bind 0.0.0.0
+rede install-service hub --bind 0.0.0.0
 ```
 
-El hub imprime sus direcciones y marca la de Tailscale. Con el móvil con **datos móviles** (wifi apagada)
-abre `https://100.x.y.z:7070`, acepta el aviso del certificado una vez e inicia sesión.
+Eso lo reinicia, deja el arranque automático y mete la dirección `100.x` en el certificado. En la app,
+«Abrir la web» marca cuál es la de fuera. Con el móvil con **datos móviles** (wifi apagada) y Tailscale
+encendido abre `https://100.x.y.z:7070`, acepta el aviso del certificado una vez e inicia sesión.
 
-Si quieres entrar por el nombre que Tailscale pone a la Pi (MagicDNS, por ejemplo `pi.tu-red.ts.net`),
-arráncalo con `rede hub --bind 0.0.0.0 --name pi.tu-red.ts.net`.
+Para entrar por el nombre que Tailscale pone a la Pi (MagicDNS, p. ej. `pi.tu-red.ts.net`), añade
+`--name pi.tu-red.ts.net` a esa orden.
+
+## Un portátil que comparte desde fuera
+
+Para que sus archivos sigan visibles cuando se lo lleva alguien fuera, emparéjalo con la dirección de
+Tailscale del hub: en la app, «Opciones avanzadas» → «Dirección del hub»; o `rede join 100.x.y.z:7070`.
+Si ya estaba emparejado, antes hay que olvidarlo en el hub («Olvidar» o `rede forget`).
 
 ## Qué protege y qué no
 

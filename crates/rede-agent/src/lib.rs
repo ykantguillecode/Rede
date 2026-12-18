@@ -5,6 +5,7 @@ mod pair;
 mod scan;
 pub mod tls;
 mod upload;
+pub mod web;
 
 pub use pair::{pair, pair_found};
 
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -265,7 +267,9 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
             _ = tokio::time::sleep(pause) => {}
             _ = wake.notified() => {
                 // Una copia grande manda miles de avisos: se espera a que pare para escanear una vez.
-                while timeout(SETTLE, wake.notified()).await.is_ok() {}
+                // Con tope: alguien escribiendo sin parar no puede dejar el índice viejo para siempre.
+                let limit = Instant::now() + EVERY;
+                while Instant::now() < limit && timeout(SETTLE, wake.notified()).await.is_ok() {}
             }
         }
         pause = EVERY;
@@ -514,7 +518,10 @@ async fn session(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // shortcut: con la tapa cerrada el reloj puede no avanzar, al despertar tarda hasta 35 s en notarlo.
     let mut last_heard = Instant::now();
+    // Las subidas son de esta conexión: si se corta, se abortan y sueltan su plaza en el acto.
+    let mut sending = JoinSet::new();
     loop {
+        while sending.try_join_next().is_some() {}
         let incoming = tokio::select! {
             msg = ws.next() => Some(msg),
             _ = tick.tick() => None,
@@ -554,7 +561,7 @@ async fn session(
                             // Sin plaza libre se contesta 503 en vez de abrir otro archivo.
                             let permit = uploads.clone().try_acquire_owned().ok();
                             // En su propia tarea: una descarga larga no puede parar los latidos.
-                            tokio::spawn(upload::run(
+                            sending.spawn(upload::run(
                                 host_port(hub).to_owned(),
                                 token.to_owned(),
                                 pin,

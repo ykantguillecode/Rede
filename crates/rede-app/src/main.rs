@@ -3,6 +3,7 @@
 //! (`rede-app agent` y `rede-app hub`), sin ventana.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archivos;
 mod commands;
 
 use rede_core::config;
@@ -30,15 +31,14 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
         }
         return runtime.block_on(rede_agent::run());
     }
-    let bind: IpAddr = args
-        .iter()
-        .skip_while(|a| *a != "--bind")
-        .nth(1)
+    let value = |flag: &str| args.iter().skip_while(|a| *a != flag).nth(1);
+    let bind: IpAddr = value("--bind")
         .and_then(|a| a.parse().ok())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    if !bind.is_loopback() {
+    let port: u16 = value("--port").and_then(|a| a.parse().ok()).unwrap_or(PORT);
+    if !bind.is_loopback() && !args.iter().any(|a| a == "--no-mdns") {
         let _ = config::hostname()
-            .and_then(|name| discover::advertise_forever(Kind::Hub, name, PORT, bind))
+            .and_then(|name| discover::advertise_forever(Kind::Hub, name, port, bind))
             .inspect_err(|e| {
                 eprintln!(
                     "{}",
@@ -54,7 +54,7 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
         .filter(|w| w[0] == "--name")
         .map(|w| w[1].clone())
         .collect();
-    runtime.block_on(rede_hub::serve(bind, PORT, names))
+    runtime.block_on(rede_hub::serve(bind, port, names))
 }
 
 fn show(app: &AppHandle) {
@@ -115,6 +115,7 @@ fn window() -> io::Result<()> {
     })?;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(archivos::Sesion::default())
         .invoke_handler(tauri::generate_handler![
             commands::estado,
             commands::ajustes,
@@ -129,6 +130,12 @@ fn window() -> io::Result<()> {
             commands::invitar,
             commands::olvidar,
             commands::abrir_archivos,
+            archivos::entrar,
+            archivos::salir,
+            archivos::equipos_hub,
+            archivos::listar,
+            archivos::descargar,
+            archivos::mostrar_descarga,
         ])
         .setup(|app| {
             tauri::async_runtime::spawn_blocking(commands::first_run);

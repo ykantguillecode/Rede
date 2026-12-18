@@ -410,3 +410,61 @@ async fn un_archivo_nuevo_aparece_en_segundos() {
     .await
     .expect("no desapareció en 6 s");
 }
+
+#[tokio::test]
+async fn la_app_entra_lista_y_descarga() {
+    use rede_agent::web::{self, Target};
+    let w = world().await;
+    // Con tilde descompuesta (como en macOS) y de varios trozos.
+    let name = "cancio\u{301}n #1?.bin";
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(w.docs.join(name), &data).unwrap();
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let impostor = Target {
+        pin: [0; 32],
+        ..target.clone()
+    };
+    assert!(web::login(&impostor, "correcta-123").await.is_err());
+    let err = web::login(&target, "mala-mala").await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let files: rede_core::protocol::Shares =
+                web::get_json(&target, &cookie, "/api/files/pc", 1 << 20)
+                    .await
+                    .unwrap();
+            if files["docs"].iter().any(|f| f.path == name) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("copia.bin");
+    let path = format!("/dl/pc/docs/{}", web::encode(name));
+    let got = web::download(&target, &cookie, &path, &to, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(got, data.len() as u64);
+    assert_eq!(fs::read(&to).unwrap(), data);
+
+    // Al dejar de compartir, ni archivo ni restos.
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.remove_share("docs").unwrap();
+    cfg.save(&w.home).unwrap();
+    let gone = out.path().join("otra.bin");
+    assert!(
+        web::download(&target, &cookie, &path, &gone, |_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+}

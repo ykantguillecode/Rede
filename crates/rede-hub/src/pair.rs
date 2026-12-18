@@ -21,10 +21,14 @@ pub(crate) async fn pair(
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Ok(slot) = state.lock().await.pairs.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     upgrade
         .max_message_size(4096)
         .max_frame_size(4096)
         .on_upgrade(move |mut ws| async move {
+            let _slot = slot;
             let _ = timeout(FORM_WAIT, async {
                 let reply = match exchange(&state, &mut ws, peer.ip()).await {
                     Ok(token) => Msg::Done { token },

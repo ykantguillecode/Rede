@@ -144,6 +144,10 @@ struct Hub {
     sessions: HashMap<[u8; 32], u64>,
     /// Que dos recargas de `hub-auth.json` no se solapen y una lectura vieja no pise a una nueva.
     refresh_gate: Arc<Mutex<()>>,
+    /// Los índices se guardan de uno en uno, fuera del cerrojo principal: en una SD tarda.
+    save_gate: Arc<Mutex<()>>,
+    /// Emparejamientos a la vez: sus WebSockets no cuentan en `MAX_CONNS`.
+    pairs: Arc<Semaphore>,
     /// Fuera del cerrojo principal: mientras se comprueba una contraseña, los logins van de uno en uno.
     throttle: Arc<Mutex<Throttles>>,
     /// Intentos fallidos de `/api/join`, por dirección.
@@ -199,6 +203,8 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         auth,
         sessions: HashMap::new(),
         refresh_gate: Arc::default(),
+        save_gate: Arc::default(),
+        pairs: Arc::new(Semaphore::new(16)),
         throttle: Arc::default(),
         joins: Throttles::default(),
     })))
@@ -377,9 +383,13 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                 asked = hash;
             }
             Ok(AgentMsg::Index { hash, shares }) if hash.len() <= 64 && valid(&shares) => {
-                // El mutex se mantiene durante la escritura: no hay dos guardados a la vez.
-                let mut hub = state.lock().await;
-                if hub.conns.get(&name).is_none_or(|c| c.id != id) {
+                let (gate, dir) = {
+                    let hub = state.lock().await;
+                    (hub.save_gate.clone(), hub.dir.clone())
+                };
+                let _saving = gate.lock().await;
+                let current = |hub: &Hub| hub.conns.get(&name).is_some_and(|c| c.id == id);
+                if !current(&*state.lock().await) {
                     continue; // otra conexión nos ha sustituido (o se ha olvidado el equipo)
                 }
                 let device = Device {
@@ -387,7 +397,7 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                     last_seen: now(),
                     shares: Arc::new(shares),
                 };
-                let (dir, n) = (hub.dir.clone(), name.clone());
+                let n = name.clone();
                 let saved = tokio::task::spawn_blocking(move || {
                     save(&dir, &n, &device)?;
                     Ok::<_, io::Error>(device)
@@ -395,6 +405,10 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                 .await
                 .map_err(io::Error::other)
                 .and_then(|r| r);
+                let mut hub = state.lock().await;
+                if !current(&hub) {
+                    continue;
+                }
                 match saved {
                     // Primero a disco y luego a memoria.
                     Ok(device) => {
@@ -682,6 +696,8 @@ struct DeviceView {
     name: String,
     online: bool,
     last_seen: u64,
+    /// Cambia solo cuando cambia la lista de archivos.
+    hash: String,
     /// Carpeta -> cuántos archivos tiene. La lista entera va aparte, en `/api/files/{device}`.
     shares: BTreeMap<String, usize>,
 }
@@ -699,6 +715,7 @@ async fn devices(State(state): State<Shared>) -> Response {
                 name: name.clone(),
                 online: hub.conns.contains_key(name),
                 last_seen: d.last_seen,
+                hash: d.hash.clone(),
                 shares: d.shares.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
             })
             .collect::<Vec<_>>(),

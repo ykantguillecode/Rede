@@ -75,7 +75,7 @@ fn shares() -> io::Result<Vec<(String, String)>> {
 }
 
 /// Cómo se llega al hub desde este mismo equipo: depende de dónde escuche.
-fn local_host() -> String {
+pub(crate) fn local_host() -> String {
     match service::hub_bind() {
         Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
         _ => "localhost".into(),
@@ -84,8 +84,8 @@ fn local_host() -> String {
 
 fn url(host: &str) -> String {
     match host.parse::<IpAddr>() {
-        Ok(ip) => format!("https://{}", SocketAddr::new(ip, PORT)),
-        Err(_) => format!("https://{host}:{PORT}"),
+        Ok(ip) => format!("https://{}", SocketAddr::new(ip, hub_port())),
+        Err(_) => format!("https://{host}:{}", hub_port()),
     }
 }
 
@@ -199,6 +199,27 @@ fn network_bind() -> String {
         .map_or_else(|| "0.0.0.0".into(), |ip| ip.to_string())
 }
 
+/// Lo que alguien puso al instalar el hub y la app no puede perder al reinstalarlo.
+fn kept_options(unit: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    for flag in ["--name", "--port"] {
+        for value in service::option_values(unit, flag) {
+            args.extend([flag.to_owned(), value]);
+        }
+    }
+    if unit.contains("--no-mdns") {
+        args.push("--no-mdns".into());
+    }
+    args
+}
+
+/// El puerto del hub de este equipo.
+pub(crate) fn hub_port() -> u16 {
+    service::unit_text("hub")
+        .and_then(|u| service::option_values(&u, "--port").first()?.parse().ok())
+        .unwrap_or(PORT)
+}
+
 fn arguments(name: &str, network: bool) -> Vec<String> {
     let mut args = vec![name.to_owned()];
     if name == "hub" {
@@ -209,9 +230,7 @@ fn arguments(name: &str, network: bool) -> Vec<String> {
         };
         args.extend(["--bind".into(), bind]);
         if let Some(unit) = service::unit_text("hub") {
-            for extra in service::option_values(&unit, "--name") {
-                args.extend(["--name".into(), extra]);
-            }
+            args.extend(kept_options(&unit));
         }
     } else if cfg!(windows) {
         args.push("--background".into());
@@ -361,16 +380,9 @@ pub async fn anadir_carpeta(app: AppHandle) -> Answer<()> {
 #[tauri::command]
 pub async fn abrir_archivos() -> Answer<()> {
     blocking(|| {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        let mut child = std::process::Command::new(opener)
-            .arg(url(&local_host()))
-            .spawn()?;
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        let addr = crate::archivos::destino()?
+            .map_or_else(|| url(&local_host()), |t| format!("https://{}", t.addr));
+        crate::archivos::abrir(addr.as_ref())
     })
     .await
 }
@@ -465,4 +477,20 @@ pub async fn invitar() -> Answer<String> {
 #[tauri::command]
 pub async fn olvidar(nombre: String) -> Answer<()> {
     blocking(move || rede_hub::auth::forget(&config::rede_home()?, &nombre)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reinstalar_el_hub_conserva_sus_opciones() {
+        let args = ["hub", "--port", "8443", "--no-mdns", "--name", "pi.lan"].map(String::from);
+        let exe = std::path::Path::new("/usr/bin/rede");
+        let unit = service::systemd_unit("hub", exe, &args).unwrap();
+        assert_eq!(
+            kept_options(&unit),
+            ["--name", "pi.lan", "--port", "8443", "--no-mdns"]
+        );
+    }
 }

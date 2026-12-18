@@ -58,7 +58,7 @@
     return api('/api/devices').then(function (list) {
       list.forEach(function (d) {
         var old = devices.filter(function (o) { return o.name === d.name; })[0];
-        if (old && old.last_seen !== d.last_seen) delete files[d.name];
+        if (old && old.hash !== d.hash) delete files[d.name];
       });
       devices = list;
     });

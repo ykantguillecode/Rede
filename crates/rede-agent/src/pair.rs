@@ -165,6 +165,7 @@ async fn attempt(
             "that hub is older: update Rede on the hub",
             "ese hub es antiguo: actualiza Rede en el hub"
         )),
+        WsError::Http(r) => refused(r.status().as_u16()),
         e => io::Error::other(e.to_string()),
     })?;
     let (mine, spake) = pake::start_agent(&pake::secret(code), &name, &seen);

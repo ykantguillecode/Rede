@@ -197,6 +197,9 @@ pub(crate) async fn upload(
         tx: reply,
         slot,
     } = pending;
+    // La plaza es de esta función y no del cuerpo de la respuesta: un navegador que deja de leer
+    // la suelta cuando esto se rinde (STALL), no cuando muere su conexión TCP.
+    let _slot = slot;
     let status = headers
         .get("x-rede-status")
         .and_then(|v| v.to_str().ok()?.parse::<u16>().ok())
@@ -212,8 +215,8 @@ pub(crate) async fn upload(
 
     // Como mucho 4 trozos en memoria: si el navegador va lento, se deja de leer del agente.
     let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(4);
-    let chunks = stream::unfold((rx, slot), |(mut rx, slot)| async move {
-        rx.recv().await.map(|item| (item, (rx, slot)))
+    let chunks = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
     let mut res = Response::new(Body::from_stream(chunks));
     *res.status_mut() = status;
@@ -227,8 +230,6 @@ pub(crate) async fn upload(
         return StatusCode::GONE.into_response();
     }
 
-    // shortcut: un navegador que deja de leer sin cerrar retiene su plaza, hyper no tiene
-    // timeout de escritura. El agente sí se libera aquí.
     let mut data = body.into_data_stream();
     let mut checked = tokio::time::Instant::now();
     while let Ok(Some(item)) = timeout(STALL, data.next()).await {

@@ -151,7 +151,7 @@ pub fn forget(home: &Path, name: &str) -> io::Result<()> {
             )
         })
     })?;
-    let _ = fs::remove_file(home.join("devices").join(format!("{name}.json")));
+    forget_index(home, name);
     Ok(())
 }
 

@@ -67,7 +67,8 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             .filter_entry(|e| {
                 e.depth() == 0
                     || (!e.file_name().as_encoded_bytes().starts_with(b".")
-                        && !e.metadata().is_ok_and(|m| hidden_or_link(&m)))
+                        // Solo Windows lo necesita, y en Unix costaría un `lstat` de más por archivo.
+                        && !(cfg!(windows) && e.metadata().is_ok_and(|m| hidden_or_link(&m))))
             });
         for entry in walk {
             let entry = match entry {
