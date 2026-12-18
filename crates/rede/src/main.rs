@@ -1,5 +1,6 @@
 mod service;
 
+use rede_agent::web::{self, Target};
 use rede_core::device;
 use rede_core::service::{HubArgs, Role};
 
@@ -32,6 +33,20 @@ enum Cmd {
     Unshare { name: String },
     /// List shared folders
     List,
+    /// Receive files sent from your other devices into this folder (off by default)
+    Inbox {
+        dir: Option<PathBuf>,
+        /// Stop receiving files
+        #[arg(long, conflicts_with = "dir")]
+        off: bool,
+    },
+    /// Send files to another device that receives them (asks for the hub password)
+    Send {
+        /// Name of the device, as `rede devices` shows it on the hub
+        device: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Run the hub: it knows which devices exist and what they share
     Hub {
         #[command(flatten)]
@@ -180,6 +195,37 @@ fn discover_all(home: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+fn send_files(home: &std::path::Path, device: &str, files: Vec<PathBuf>) -> io::Result<()> {
+    let key = device::Key::load(home)?;
+    let target = Target {
+        pin: key.pin()?,
+        addr: key.hub,
+    };
+    let password = secret(&tr!("Hub password: ", "Contraseña del hub: "))?;
+    run_async(async {
+        let cookie = web::login(&target, &password).await?;
+        let mut failed = Ok(());
+        for file in files {
+            match web::send_file(&target, &cookie, device, &file, |_| {}).await {
+                Ok(name) => println!(
+                    "{}",
+                    tr!(
+                        "sent {} -> {device}: {name}",
+                        "enviado {} -> {device}: {name}",
+                        file.display()
+                    )
+                ),
+                Err(e) => {
+                    failed = Err(io::Error::new(e.kind(), format!("{}: {e}", file.display())));
+                    break;
+                }
+            }
+        }
+        let _ = web::logout(&target, &cookie).await;
+        failed
+    })
+}
+
 fn run(cmd: Cmd) -> io::Result<()> {
     // El hub está pensado para la Raspberry o un Linux/Mac siempre encendido.
     if cfg!(windows)
@@ -223,6 +269,7 @@ fn run(cmd: Cmd) -> io::Result<()> {
             }
             return run_async(rede_hub::run(hub));
         }
+        Cmd::Send { device, files } => return send_files(&home, &device, files),
         Cmd::Discover => return discover_all(&home),
         Cmd::Language { lang } => {
             let mut settings = i18n::load(&home);
@@ -432,6 +479,23 @@ fn run(cmd: Cmd) -> io::Result<()> {
         Cmd::List => {
             for (name, dir) in &cfg.shares {
                 println!("{name}\t{}", config::display_path(dir));
+            }
+        }
+        Cmd::Inbox { dir, off } => {
+            if off || dir.is_some() {
+                cfg.set_inbox(&home, &user_home, dir.as_deref())?;
+                cfg.save(&home)?;
+            }
+            match &cfg.inbox {
+                Some(dir) => println!(
+                    "{}",
+                    tr!(
+                        "receiving files in {}",
+                        "recibiendo archivos en {}",
+                        config::display_path(dir)
+                    )
+                ),
+                None => println!("{}", tr!("not receiving files", "no recibo archivos")),
             }
         }
         _ => unreachable!("el resto se ha atendido antes"),

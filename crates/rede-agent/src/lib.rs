@@ -1,6 +1,7 @@
 //! Agente: mantiene un WebSocket abierto con el hub, le dice que sigue aquí
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
+mod inbox;
 mod pair;
 mod scan;
 pub mod tls;
@@ -45,13 +46,16 @@ const MAX_UPLOADS: usize = 4;
 struct Snapshot {
     hash: String,
     shares: Arc<Shares>,
+    /// ¿Se admiten archivos ahora mismo?
+    inbox: bool,
 }
 
 impl Snapshot {
-    fn new(shares: Shares) -> Self {
+    fn new(shares: Shares, inbox: bool) -> Self {
         Snapshot {
             hash: scan::index_hash(&shares),
             shares: Arc::new(shares),
+            inbox,
         }
     }
 }
@@ -176,9 +180,8 @@ async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io:
 }
 
 fn snapshot(home: &Path, user_home: &Path) -> io::Result<Snapshot> {
-    Ok(Snapshot::new(scan::scan(
-        &Config::load(home, user_home)?.shares,
-    )))
+    let cfg = Config::load(home, user_home)?;
+    Ok(Snapshot::new(scan::scan(&cfg.shares), cfg.inbox.is_some()))
 }
 
 /// Vigila las carpetas compartidas con los avisos del sistema (inotify en Linux, FSEvents en macOS).
@@ -237,7 +240,7 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
         match tokio::task::spawn_blocking(move || {
             let cfg = Config::load(&h, &u)?;
             Ok::<_, io::Error>((
-                Snapshot::new(scan::scan(&cfg.shares)),
+                Snapshot::new(scan::scan(&cfg.shares), cfg.inbox.is_some()),
                 cfg.shares.into_values().collect::<Vec<_>>(),
             ))
         })
@@ -248,7 +251,7 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
                     watch = Watch::new(roots, wake.clone());
                 }
                 tx.send_if_modified(|old| {
-                    let changed = old.hash != new.hash;
+                    let changed = old.hash != new.hash || old.inbox != new.inbox;
                     if changed {
                         *old = new;
                     }
@@ -289,6 +292,9 @@ pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
         let first = tokio::task::spawn_blocking(move || snapshot(&h, &u))
             .await
             .map_err(io::Error::other)??;
+        if let Some(dir) = Config::load(&home, &user_home)?.inbox {
+            inbox::sweep(&dir);
+        }
         let (tx, rx) = watch::channel(first);
         tokio::spawn(scanner(home.clone(), user_home.clone(), tx));
         connect_loop(key.hub, key.token, pin, home, user_home, rx).await;
@@ -322,6 +328,7 @@ async fn connect_loop(
     };
     // Uno para todas las conexiones: una reconexión no reinicia la cuenta de subidas.
     let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
+    let receiving = Arc::new(Semaphore::new(inbox::MAX_RECEIVING));
     // La dirección guardada no se toca: si el hub cambia de IP se le busca, pero quien emparejó por
     // Tailscale no debe quedarse con la de casa.
     let saved = hub;
@@ -363,7 +370,7 @@ async fn connect_loop(
                     &hub,
                     (&token, pin),
                     (&home, &user_home),
-                    &uploads,
+                    (&uploads, &receiving),
                     &mut snap,
                 )
                 .await;
@@ -464,11 +471,15 @@ async fn session(
     hub: &str,
     (token, pin): (&str, [u8; 32]),
     (home, user_home): (&Path, &Path),
-    uploads: &Arc<Semaphore>,
+    (uploads, receiving): (&Arc<Semaphore>, &Arc<Semaphore>),
     snap: &mut watch::Receiver<Snapshot>,
 ) -> String {
-    let hello = AgentMsg::Hello {
-        hash: snap.borrow().hash.clone(),
+    let hello = {
+        let now = snap.borrow();
+        AgentMsg::Hello {
+            hash: now.hash.clone(),
+            inbox: now.inbox,
+        }
     };
     if let Err(e) = say_to(&mut ws, &hello).await {
         return e;
@@ -479,6 +490,8 @@ async fn session(
     let mut last_heard = Instant::now();
     // Las subidas son de esta conexión: si se corta, se abortan y sueltan su plaza en el acto.
     let mut sending = JoinSet::new();
+    // Igual con lo que se está recibiendo; al terminar cada uno se le cuenta al hub.
+    let mut arriving: JoinSet<AgentMsg> = JoinSet::new();
     loop {
         while sending.try_join_next().is_some() {}
         let incoming = tokio::select! {
@@ -486,6 +499,14 @@ async fn session(
             _ = tick.tick() => None,
             // Un índice nuevo se anuncia en el acto, sin esperar al siguiente latido.
             Ok(()) = snap.changed() => None,
+            Some(done) = arriving.join_next() => {
+                if let Ok(done) = done
+                    && let Err(e) = say_to(&mut ws, &done).await
+                {
+                    return e;
+                }
+                continue;
+            }
         };
         let result = match incoming {
             None => {
@@ -495,8 +516,14 @@ async fn session(
                         "el hub lleva 35 s sin contestar"
                     );
                 }
-                let hash = snap.borrow_and_update().hash.clone();
-                match say_to(&mut ws, &AgentMsg::Beat { hash }).await {
+                let beat = {
+                    let now = snap.borrow_and_update();
+                    AgentMsg::Beat {
+                        hash: now.hash.clone(),
+                        inbox: now.inbox,
+                    }
+                };
+                match say_to(&mut ws, &beat).await {
                     // El ping obliga al hub a contestar: así notamos una conexión muerta.
                     Ok(()) => send(&mut ws, Message::Ping(Default::default())).await,
                     e => e,
@@ -528,6 +555,21 @@ async fn session(
                                 user_home.to_owned(),
                                 fetch,
                                 permit,
+                            ));
+                            Ok(())
+                        }
+                        Ok(HubMsg::Push(push)) => {
+                            let link = inbox::Link {
+                                host: host_port(hub).to_owned(),
+                                token: token.to_owned(),
+                                pin,
+                            };
+                            arriving.spawn(inbox::receive(
+                                link,
+                                home.to_owned(),
+                                user_home.to_owned(),
+                                push,
+                                receiving.clone().try_acquire_owned().ok(),
                             ));
                             Ok(())
                         }

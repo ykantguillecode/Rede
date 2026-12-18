@@ -5,6 +5,7 @@ use crate::commands::local_addr;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
+use rede_core::incoming::clean_name;
 use rede_core::protocol::{self, DeviceView};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
@@ -245,24 +246,6 @@ pub async fn listar(
 
 /// El nombre que se propone al guardar. Viene de otro equipo: sin separadores de ruta, sin letras
 /// que den la vuelta al texto (para disfrazar la extensión) y sin convertirlo en oculto.
-fn saneado(name: &str) -> String {
-    let out: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !"/\\:<>\"|?*".contains(*c)
-                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect();
-    match out
-        .trim_start_matches(['.', ' '])
-        .trim_end_matches(['.', ' '])
-    {
-        "" => "download".into(),
-        clean => clean.into(),
-    }
-}
-
 /// Pregunta dónde guardar y descarga. `None`: se canceló.
 #[tauri::command]
 pub async fn descargar(
@@ -274,7 +257,7 @@ pub async fn descargar(
     progreso: Channel<u64>,
 ) -> Answer<Option<String>> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let name = saneado(ruta.rsplit('/').next().unwrap_or_default());
+    let name = clean_name(ruta.rsplit('/').next().unwrap_or_default());
     let picked = tauri::async_runtime::spawn_blocking(move || {
         app.dialog().file().set_file_name(name).blocking_save_file()
     })
@@ -360,14 +343,5 @@ mod tests {
         assert_eq!(a.archivos, [("e".into(), 1, 2)]);
         let many: Vec<_> = (0..SHOW_MAX + 3).map(|i| file(&format!("{i}"))).collect();
         assert_eq!(hijos(&many, "").resto, 3);
-    }
-
-    #[test]
-    fn el_nombre_al_guardar_no_engana() {
-        assert_eq!(saneado("../x"), "x");
-        assert_eq!(saneado("foto\u{202e}gpj.exe"), "fotogpj.exe");
-        assert_eq!(saneado(".bashrc"), "bashrc");
-        assert_eq!(saneado(" .. "), "download");
-        assert_eq!(saneado("canción 1.mp3"), "canción 1.mp3");
     }
 }

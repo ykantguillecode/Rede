@@ -18,7 +18,8 @@ use tokio::time::timeout;
 
 // Pensado para una Raspberry.
 pub(crate) const MAX_DOWNLOADS: usize = 8;
-const AGENT_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+pub(crate) const AGENT_WAIT: Duration =
+    Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
 const STALL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Pending {
@@ -294,7 +295,11 @@ mod tests {
         let token = pair(&state, "pc").await;
         let mut ws = ws(port, Some(&token)).await.unwrap();
         ws.send(Message::text(
-            serde_json::to_string(&AgentMsg::Hello { hash: "h".into() }).unwrap(),
+            serde_json::to_string(&AgentMsg::Hello {
+                hash: "h".into(),
+                inbox: false,
+            })
+            .unwrap(),
         ))
         .await
         .unwrap();

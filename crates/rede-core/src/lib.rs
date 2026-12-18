@@ -5,6 +5,7 @@ pub mod config;
 pub mod device;
 pub mod discover;
 pub mod i18n;
+pub mod incoming;
 pub mod pake;
 pub mod path;
 pub mod protocol;

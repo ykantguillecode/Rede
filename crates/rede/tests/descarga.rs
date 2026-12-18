@@ -466,3 +466,61 @@ async fn la_app_entra_lista_y_descarga() {
     );
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn un_archivo_enviado_aparece_solo_en_la_carpeta_de_entrada() {
+    use rede_agent::web::{self, Target};
+    let w = world().await;
+    let inbox = w.user.join("recibido");
+    fs::create_dir(&inbox).unwrap();
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, Some(&inbox)).unwrap();
+    cfg.save(&w.home).unwrap();
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let devices: Vec<rede_core::protocol::DeviceView> =
+                web::get_json(&target, &cookie, "/api/devices", 1 << 20)
+                    .await
+                    .unwrap();
+            if devices.iter().any(|d| d.inbox) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no anunció que recibe");
+
+    let out = tempfile::tempdir().unwrap();
+    // Más que el límite por defecto del servidor (2 MB) y con tilde descompuesta, como en macOS.
+    let name = "cancio\u{301}n #1?.bin";
+    let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    let from = out.path().join(name);
+    fs::write(&from, &data).unwrap();
+    let send = |from: PathBuf| {
+        let (target, cookie) = (target.clone(), cookie.clone());
+        async move { web::send_file(&target, &cookie, "pc", &from, |_| {}).await }
+    };
+    let saved = send(from.clone()).await.unwrap();
+    assert_eq!(saved, "cancio\u{301}n #1.bin");
+    assert_eq!(fs::read(inbox.join(&saved)).unwrap(), data);
+    let again = send(from.clone()).await.unwrap();
+    assert_eq!(again, "cancio\u{301}n #1 (2).bin");
+
+    let hidden = out.path().join(".bashrc");
+    fs::write(&hidden, "").unwrap();
+    assert_eq!(send(hidden).await.unwrap(), "bashrc");
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 3, "sin temporales");
+
+    // Apagar corta en el acto, aunque el hub aún crea que admite.
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, None).unwrap();
+    cfg.save(&w.home).unwrap();
+    assert!(send(from).await.is_err());
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 3);
+}

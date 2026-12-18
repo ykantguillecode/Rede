@@ -25,7 +25,7 @@ pub fn rel_ok(rel: &str) -> bool {
 }
 
 /// ¿Es este trozo de ruta un nombre normal en Windows? Se compila siempre para poder probarlo en Linux.
-fn win_part_ok(part: &str) -> bool {
+pub(crate) fn win_part_ok(part: &str) -> bool {
     // `:` abre flujos alternativos (`f.txt:s`) y rutas de unidad (`C:x`), que sustituyen la ruta entera.
     if part.contains(['<', '>', ':', '"', '|', '?', '*', '\\'])
         || part.chars().any(char::is_control)

@@ -4,6 +4,7 @@
 pub mod auth;
 mod download;
 mod pair;
+mod send;
 pub mod tls;
 
 use auth::{AuthFile, now};
@@ -70,6 +71,8 @@ struct Conn {
     id: u64,
     /// Por aquí se le mandan órdenes al agente. Soltarlo cierra su conexión.
     orders: mpsc::Sender<HubMsg>,
+    /// ¿Admite archivos de otros equipos?
+    inbox: bool,
 }
 
 #[derive(Default)]
@@ -137,6 +140,9 @@ struct Hub {
     /// Descargas pedidas a un agente que todavía no ha empezado a subirlas, por `req_id`.
     pending: HashMap<String, download::Pending>,
     slots: Arc<Semaphore>,
+    /// Envíos en curso hacia un equipo, por `req_id`.
+    sending: HashMap<String, send::Sending>,
+    send_slots: Arc<Semaphore>,
     /// Lo último leído de `hub-auth.json`.
     auth: AuthFile,
     /// Huella del pase de cada equipo emparejado.
@@ -200,6 +206,8 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         dir,
         pending: HashMap::new(),
         slots: Arc::new(Semaphore::new(download::MAX_DOWNLOADS)),
+        sending: HashMap::new(),
+        send_slots: Arc::new(Semaphore::new(send::MAX_SENDS)),
         tokens: tokens_of(&auth),
         auth,
         sessions: HashMap::new(),
@@ -228,6 +236,7 @@ fn apply(hub: &mut Hub, new: AuthFile) {
     for name in &forgotten {
         hub.conns.remove(name); // soltar `orders` cierra su WebSocket
         hub.pending.retain(|_, p| p.device != *name);
+        hub.sending.retain(|_, s| s.device != *name);
         hub.devices.remove(name);
         let _ = std::fs::remove_file(index_file(&hub.dir, name));
     }
@@ -292,7 +301,7 @@ async fn order(ws: &mut WebSocket, msg: &HubMsg) -> bool {
     }
 }
 
-async fn read_hello(ws: &mut WebSocket) -> Option<String> {
+async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool)> {
     let first = async {
         loop {
             match ws.recv().await?.ok()? {
@@ -303,13 +312,13 @@ async fn read_hello(ws: &mut WebSocket) -> Option<String> {
         }
     };
     match timeout(Duration::from_secs(10), first).await.ok()?? {
-        AgentMsg::Hello { hash } if hash.len() <= 64 => Some(hash),
+        AgentMsg::Hello { hash, inbox } if hash.len() <= 64 => Some((hash, inbox)),
         _ => None,
     }
 }
 
 async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
-    let Some(hash) = read_hello(&mut ws).await else {
+    let Some((hash, inbox)) = read_hello(&mut ws).await else {
         return;
     };
     let (tx, mut orders) = mpsc::channel(16);
@@ -322,7 +331,14 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
         let id = hub.next_id;
         hub.next_id += 1;
         // Si ya había una conexión con este nombre, esto suelta su `orders` y la cierra.
-        hub.conns.insert(name.clone(), Conn { id, orders: tx });
+        hub.conns.insert(
+            name.clone(),
+            Conn {
+                id,
+                orders: tx,
+                inbox,
+            },
+        );
         let need = match hub.devices.get_mut(&name) {
             Some(d) => {
                 d.last_seen = now();
@@ -368,8 +384,27 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
             _ => break,
         };
         match serde_json::from_str::<AgentMsg>(&text) {
-            Ok(AgentMsg::Beat { hash }) if hash.len() <= 64 => {
+            Ok(AgentMsg::Received {
+                req_id,
+                status,
+                name: saved,
+            }) if saved.len() <= 255 => {
                 let mut hub = state.lock().await;
+                // Solo quien tenía el pedido, por la misma conexión.
+                if hub
+                    .sending
+                    .get(&req_id)
+                    .is_some_and(|s| s.device == name && s.conn_id == id)
+                    && let Some(sending) = hub.sending.remove(&req_id)
+                {
+                    sending.finish(status, saved);
+                }
+            }
+            Ok(AgentMsg::Beat { hash, inbox }) if hash.len() <= 64 => {
+                let mut hub = state.lock().await;
+                if let Some(c) = hub.conns.get_mut(&name).filter(|c| c.id == id) {
+                    c.inbox = inbox;
+                }
                 let stale = match hub.devices.get_mut(&name) {
                     Some(d) => {
                         d.last_seen = now();
@@ -433,6 +468,8 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
         }
     }
     let mut hub = state.lock().await;
+    // Lo que se le estaba mandando por esta conexión ya no va a llegar.
+    hub.sending.retain(|_, s| s.conn_id != id);
     // Solo si seguimos siendo nosotros: una conexión vieja no debe apagar a la nueva.
     if hub.conns.get(&name).is_some_and(|c| c.id == id) {
         hub.conns.remove(&name);
@@ -701,6 +738,7 @@ async fn devices(State(state): State<Shared>) -> Response {
             .map(|(name, d)| DeviceView {
                 name: name.clone(),
                 online: hub.conns.contains_key(name),
+                inbox: hub.conns.get(name).is_some_and(|c| c.inbox),
                 last_seen: d.last_seen,
                 hash: d.hash.clone(),
                 shares: d.shares.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
@@ -799,6 +837,10 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DOWNLOAD_PATH),
             get(download::download),
         )
+        .route(
+            &format!("{}/{{device}}/{{name}}", protocol::SEND_PATH),
+            post(send::send),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
         .route(
@@ -863,6 +905,10 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
         )
         .route(protocol::AGENT_PATH, get(agent_ws))
         .route(protocol::PAIR_PATH, get(pair::pair))
+        .route(
+            &format!("{}/{{req_id}}", protocol::INBOX_PATH),
+            get(send::inbox),
+        )
         .route(
             &format!("{}/{{req_id}}", protocol::UPLOAD_PATH),
             post(download::upload),
@@ -1273,7 +1319,14 @@ pub(crate) mod testutil {
     }
 
     pub async fn hello(ws: &mut Client, hash: &str) {
-        say(ws, &AgentMsg::Hello { hash: hash.into() }).await;
+        say(
+            ws,
+            &AgentMsg::Hello {
+                hash: hash.into(),
+                inbox: false,
+            },
+        )
+        .await;
     }
 }
 
@@ -1334,7 +1387,14 @@ mod tests {
             c.send(Msg::Ping("x".into())).await.unwrap();
             assert_eq!(c.next().await.unwrap().unwrap(), Msg::Pong("x".into()));
             // Huella nueva en un latido: ahora sí lo pide.
-            say(&mut c, &AgentMsg::Beat { hash: "h2".into() }).await;
+            say(
+                &mut c,
+                &AgentMsg::Beat {
+                    hash: "h2".into(),
+                    inbox: false,
+                },
+            )
+            .await;
             expect_need_index(&mut c).await;
         });
     }

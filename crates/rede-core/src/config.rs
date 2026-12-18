@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     #[serde(default)]
     pub shares: BTreeMap<String, PathBuf>,
+    /// Carpeta donde caen los archivos que envían otros equipos. `None` (por defecto): no se admiten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<PathBuf>,
 }
 
 fn invalid(why: impl Into<String>) -> io::Error {
@@ -172,6 +175,22 @@ impl Config {
             }
             checked.is_ok()
         });
+        if let Some(dir) = cfg.inbox.take() {
+            match check_dir(&home, user_home, &dir) {
+                Ok(()) => cfg.inbox = Some(dir),
+                Err(e) => {
+                    if first_time(format!("inbox: {e}")) {
+                        eprintln!(
+                            "{}",
+                            tr!(
+                                "warning: not receiving files: {e}",
+                                "aviso: no recibo archivos: {e}"
+                            )
+                        );
+                    }
+                }
+            }
+        }
         Ok(cfg)
     }
 
@@ -223,6 +242,34 @@ impl Config {
         }
         self.shares.insert(name.clone(), dir.clone());
         Ok((name, dir))
+    }
+
+    /// Enciende la recepción de archivos en `dir`, o la apaga con `None`.
+    pub fn set_inbox(
+        &mut self,
+        home: &Path,
+        user_home: &Path,
+        dir: Option<&Path>,
+    ) -> io::Result<()> {
+        self.inbox = match dir {
+            None => None,
+            Some(dir) => {
+                let dir = dir
+                    .canonicalize()
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+                if !dir.is_dir() || dir.to_str().is_none() {
+                    return Err(invalid(tr!(
+                        "{} is not a folder",
+                        "{} no es una carpeta",
+                        dir.display()
+                    )));
+                }
+                create_home(home)?;
+                check_dir(&home.canonicalize()?, user_home, &dir)?;
+                Some(dir)
+            }
+        };
+        Ok(())
     }
 
     pub fn remove_share(&mut self, name: &str) -> io::Result<()> {
@@ -356,6 +403,30 @@ mod tests {
     }
 
     #[test]
+    fn la_bandeja_va_apagada_y_solo_admite_carpetas_sensatas() {
+        let t = tempfile::tempdir().unwrap();
+        let user = t.path().canonicalize().unwrap();
+        let home = user.join(".rede");
+        let inbox = user.join("recibido");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(user.join(".ssh")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.toml"), "[shares]\n").unwrap();
+        let mut cfg = Config::load(&home, &user).unwrap();
+        assert_eq!(cfg.inbox, None);
+        for bad in [user.join(".ssh"), user.clone(), home.clone()] {
+            assert!(cfg.set_inbox(&home, &user, Some(&bad)).is_err(), "{bad:?}");
+        }
+        cfg.set_inbox(&home, &user, Some(&inbox)).unwrap();
+        cfg.save(&home).unwrap();
+        assert_eq!(Config::load(&home, &user).unwrap().inbox, Some(inbox));
+        // Editada a mano hacia un sitio que no vale: se ignora.
+        let bad = format!("inbox = {:?}\n", user.join(".ssh"));
+        fs::write(home.join("config.toml"), bad).unwrap();
+        assert_eq!(Config::load(&home, &user).unwrap().inbox, None);
+    }
+
+    #[test]
     fn guardar_y_cargar() {
         let e = env();
         assert_eq!(Config::load(&e.home, &e.user).unwrap(), Config::default());
@@ -431,6 +502,7 @@ mod tests {
         let mut c = Config::default();
         add(&mut c, &e, &e.user.join("docs"), None).unwrap();
         let mut editada = Config {
+            inbox: None,
             shares: c.shares.clone(),
         };
         editada.shares.insert("casa".into(), e.user.clone());

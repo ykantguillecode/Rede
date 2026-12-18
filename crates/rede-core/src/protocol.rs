@@ -19,6 +19,14 @@ pub const DOWNLOAD_PATH: &str = "/dl";
 /// El agente entrega un archivo en `{UPLOAD_PATH}/{req_id}`.
 pub const UPLOAD_PATH: &str = "/upload";
 
+/// Quien envía hace `POST {SEND_PATH}/{equipo}/{nombre}` con `SEND_HEADER`.
+pub const SEND_PATH: &str = "/api/send";
+pub const SEND_HEADER: &str = "x-rede-send";
+/// El equipo que recibe recoge el archivo con `GET {INBOX_PATH}/{req_id}`.
+pub const INBOX_PATH: &str = "/inbox";
+/// Con qué puede contestar quien recibe: lo quiero, no admito, ocupado, no cabe.
+pub const INBOX_STATUSES: [u16; 4] = [200, 403, 429, 507];
+
 /// En qué quedó el pedido; el hub solo acepta estos.
 pub const STATUS_HEADER: &str = "x-rede-status";
 pub const UPLOAD_STATUSES: [u16; 6] = [200, 206, 403, 404, 416, 503];
@@ -40,6 +48,9 @@ pub struct DeviceView {
     /// Cambia solo cuando cambia la lista de archivos.
     #[serde(default)]
     pub hash: String,
+    /// Conectado y aceptando archivos ahora mismo.
+    #[serde(default)]
+    pub inbox: bool,
     /// Carpeta -> cuántos archivos tiene. La lista entera va aparte.
     pub shares: BTreeMap<String, usize>,
 }
@@ -59,14 +70,26 @@ pub enum AgentMsg {
     /// Primer mensaje de cada conexión. El nombre del equipo no viaja: el hub lo saca del pase.
     Hello {
         hash: String,
+        /// Admite archivos de otros equipos ahora mismo.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inbox: bool,
     },
     /// "Sigo aquí, y la huella de mi índice es esta".
     Beat {
         hash: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inbox: bool,
     },
     Index {
         hash: String,
         shares: Shares,
+    },
+    /// En qué quedó un `Push`: 201 guardado como `name`; cualquier otra cosa, no.
+    Received {
+        req_id: String,
+        status: u16,
+        #[serde(default)]
+        name: String,
     },
 }
 
@@ -77,6 +100,16 @@ pub enum HubMsg {
     NeedIndex,
     /// "Súbeme este archivo a `/upload/{req_id}`".
     Fetch(Fetch),
+    /// "Te mandan un archivo: recógelo en `{INBOX_PATH}/{req_id}`". Solo a quien admite.
+    Push(Push),
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct Push {
+    pub req_id: String,
+    /// El que puso quien envía: quien recibe lo limpia antes de usarlo.
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -97,11 +130,17 @@ mod tests {
     fn formato_en_el_cable() {
         for (msg, json) in [
             (
-                AgentMsg::Hello { hash: "a3".into() },
+                AgentMsg::Hello {
+                    hash: "a3".into(),
+                    inbox: false,
+                },
                 r#"{"type":"hello","hash":"a3"}"#,
             ),
             (
-                AgentMsg::Beat { hash: "a3".into() },
+                AgentMsg::Beat {
+                    hash: "a3".into(),
+                    inbox: false,
+                },
                 r#"{"type":"beat","hash":"a3"}"#,
             ),
             (
@@ -115,6 +154,20 @@ mod tests {
             assert_eq!(serde_json::to_string(&msg).unwrap(), json);
             assert_eq!(serde_json::from_str::<AgentMsg>(json).unwrap(), msg);
         }
+        let beat = AgentMsg::Beat {
+            hash: "a3".into(),
+            inbox: true,
+        };
+        let json = r#"{"type":"beat","hash":"a3","inbox":true}"#;
+        assert_eq!(serde_json::to_string(&beat).unwrap(), json);
+        let push = HubMsg::Push(Push {
+            req_id: "a1".into(),
+            name: "x.pdf".into(),
+            size: 7,
+        });
+        let json = r#"{"type":"push","req_id":"a1","name":"x.pdf","size":7}"#;
+        assert_eq!(serde_json::to_string(&push).unwrap(), json);
+        assert_eq!(serde_json::from_str::<HubMsg>(json).unwrap(), push);
         assert_eq!(
             serde_json::to_string(&HubMsg::NeedIndex).unwrap(),
             r#"{"type":"need_index"}"#

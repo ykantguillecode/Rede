@@ -2,16 +2,20 @@
 //! contraseña y sesión, y siempre por TLS con la huella fijada (nunca a un hub sin comprobar).
 
 use crate::tls;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use futures_util::stream;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::{Method, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
+use rede_core::protocol;
 use rede_core::tr;
 use serde::de::DeserializeOwned;
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Lo más que se espera sin recibir nada. El hub aguarda a que el otro equipo empiece a enviar.
@@ -147,6 +151,129 @@ pub async fn get_json<T: DeserializeOwned>(
         .map_err(|_| silent())?
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(serde_json::from_slice(&body.to_bytes())?)
+}
+
+/// Manda el archivo `from` al equipo `device`, leyéndolo a trozos. Devuelve el nombre con el
+/// que se ha guardado allí.
+pub async fn send_file(
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    from: &Path,
+    mut progress: impl FnMut(u64) + Send + 'static,
+) -> io::Result<String> {
+    let name = from.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            tr!("that is not a file", "eso no es un archivo"),
+        )
+    })?;
+    let file = tokio::fs::File::open(from).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            tr!("that is not a file", "eso no es un archivo"),
+        ));
+    }
+    let size = meta.len();
+    let moved = Arc::new(AtomicU64::new(0));
+    let count = moved.clone();
+    // Exactamente `size` bytes: si el archivo crece mientras tanto, lo nuevo no va.
+    let chunks = stream::try_unfold((file.take(size), 0u64), move |(mut file, sent)| {
+        let count = count.clone();
+        let mut buf = vec![0u8; 64 * 1024];
+        async move {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                return if sent == size {
+                    Ok(None)
+                } else {
+                    Err(io::Error::from(ErrorKind::UnexpectedEof))
+                };
+            }
+            buf.truncate(n);
+            count.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(Some((
+                Frame::data(Bytes::from(buf)),
+                (file, sent + n as u64),
+            )))
+        }
+    });
+
+    let (stream, _) = tls::connect(&target.addr, Some(target.pin)).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(connection);
+    let path = format!(
+        "{}/{}/{}",
+        protocol::SEND_PATH,
+        encode(device),
+        encode(name)
+    );
+    let request = hyper::Request::post(path)
+        .header(header::HOST, &target.addr)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_LENGTH, size)
+        .header(protocol::SEND_HEADER, "1")
+        .body(StreamBody::new(chunks))
+        .map_err(io::Error::other)?;
+    let answer = sender.send_request(request);
+    tokio::pin!(answer);
+    // La respuesta llega al final: lo que se vigila es que el archivo avance.
+    let mut tick = tokio::time::interval(SILENCE);
+    tick.tick().await;
+    let mut seen = 0;
+    let mut stuck = false;
+    let response = loop {
+        tokio::select! {
+            r = &mut answer => break r.map_err(io::Error::other)?,
+            _ = tick.tick() => {
+                let now = moved.load(Ordering::Relaxed);
+                // Con todo enviado, el otro equipo aún está escribiendo: un plazo más.
+                if now == seen && (now < size || std::mem::replace(&mut stuck, true)) {
+                    return Err(silent());
+                }
+                seen = now;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => progress(moved.load(Ordering::Relaxed)),
+        }
+    };
+    progress(moved.load(Ordering::Relaxed));
+    if response.status() != StatusCode::CREATED {
+        return Err(not_sent(response.status()));
+    }
+    let body = timeout(SILENCE, Limited::new(response.into_body(), 4096).collect())
+        .await
+        .map_err(|_| silent())?
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let json: serde_json::Value = serde_json::from_slice(&body.to_bytes())?;
+    Ok(json["name"].as_str().unwrap_or(name).to_owned())
+}
+
+fn not_sent(status: StatusCode) -> io::Error {
+    let message = match status.as_u16() {
+        404 => tr!(
+            "no such device (or the hub is too old to send files: update it)",
+            "no existe ese equipo (o el hub es antiguo y no sabe enviar: actualízalo)"
+        ),
+        403 | 409 => tr!(
+            "that device does not receive files: turn it on there",
+            "ese equipo no recibe archivos: enciéndelo allí"
+        ),
+        507 => tr!(
+            "there is not enough room on that device",
+            "no cabe en ese equipo"
+        ),
+        429 | 503 => tr!(
+            "that device is off or busy",
+            "ese equipo está apagado u ocupado"
+        ),
+        502 | 504 => tr!("the file did not arrive", "el archivo no ha llegado"),
+        _ => return refused(status),
+    };
+    io::Error::other(message)
 }
 
 /// Descarga a `to`, trozo a trozo y pasando por `to.part`: a medias no queda un archivo que
