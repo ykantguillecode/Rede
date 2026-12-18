@@ -58,8 +58,23 @@ fn parse_range(header: Option<&str>, size: u64) -> Range {
     }
 }
 
+/// Etiqueta de esta versión del archivo: cambia si se reescribe o se sustituye por otro.
+fn etag(meta: &std::fs::Metadata) -> String {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(not(unix))]
+    let file = 0u64;
+    format!("\"{:x}-{modified:x}-{file:x}\"", meta.len())
+}
+
 struct Answer {
     status: u16,
+    etag: Option<String>,
     content_range: Option<String>,
     /// El archivo, ya colocado en el primer byte a mandar, y cuántos bytes mandar.
     file: Option<(File, u64)>,
@@ -69,6 +84,7 @@ impl Answer {
     fn refused(status: u16, content_range: Option<String>) -> Self {
         Answer {
             status,
+            etag: None,
             content_range,
             file: None,
         }
@@ -101,9 +117,16 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<Path
         Err(_) => return refuse(404, None),
     };
     let size = meta.len();
-    let answer = match parse_range(fetch.range.as_deref(), size) {
+    let tag = etag(&meta);
+    // Con otra versión a medias, un trozo de esta lo estropearía: va entero.
+    let range = fetch
+        .range
+        .as_deref()
+        .filter(|_| fetch.if_range.as_ref().is_none_or(|t| *t == tag));
+    let mut answer = match parse_range(range, size) {
         Range::Full => Answer {
             status: 200,
+            etag: None,
             content_range: None,
             file: Some((file, size)),
         },
@@ -114,11 +137,13 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<Path
             }
             Answer {
                 status: 206,
+                etag: None,
                 content_range: Some(format!("bytes {first}-{last}/{size}")),
                 file: Some((file, last - first + 1)),
             }
         }
     };
+    answer.etag = Some(tag);
     (answer, Some(root.clone()))
 }
 
@@ -205,6 +230,9 @@ async fn send(
         .header("authorization", format!("Bearer {token}"))
         .header("content-length", length)
         .header(STATUS_HEADER, answer.status);
+    if let Some(tag) = &answer.etag {
+        request = request.header("etag", tag);
+    }
     if let Some(range) = &answer.content_range {
         request = request.header("content-range", range);
     }

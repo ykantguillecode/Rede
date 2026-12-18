@@ -80,13 +80,18 @@ pub(crate) async fn download(
     if validate_name(&device).is_err() || validate_name(&share).is_err() || !rel_ok(&path) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // Sin ETag no podemos cumplir un If-Range, y entonces lo correcto es mandar el archivo entero.
-    let range = headers
-        .get(header::RANGE)
-        .filter(|_| !headers.contains_key(header::IF_RANGE))
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| v.len() <= 100)
-        .map(str::to_owned);
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 100)
+            .map(str::to_owned)
+    };
+    // El If-Range lo comprueba el agente con el archivo abierto. Si viene algo que no se entiende,
+    // no se pide trozo: mandarlo entero siempre es correcto.
+    let if_range = text(header::IF_RANGE);
+    let range = text(header::RANGE)
+        .filter(|_| if_range.is_some() || !headers.contains_key(header::IF_RANGE));
     let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -128,6 +133,7 @@ pub(crate) async fn download(
             share,
             path: path.clone(),
             range,
+            if_range,
         };
         if orders.try_send(HubMsg::Fetch(fetch)).is_err() {
             hub.pending.remove(&req_id);
@@ -218,6 +224,9 @@ pub(crate) async fn upload(
     *res.status_mut() = status;
     res.headers_mut()
         .insert(header::CONTENT_LENGTH, length.clone());
+    if let Some(tag) = headers.get(header::ETAG).filter(|v| v.len() <= 100) {
+        res.headers_mut().insert(header::ETAG, tag.clone());
+    }
     if let Some(range) = headers.get(header::CONTENT_RANGE) {
         res.headers_mut()
             .insert(header::CONTENT_RANGE, range.clone());

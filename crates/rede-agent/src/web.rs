@@ -11,7 +11,7 @@ use rede_core::protocol;
 use rede_core::tr;
 use serde::de::DeserializeOwned;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -73,6 +73,7 @@ async fn request(
     path: &str,
     cookie: &str,
     body: String,
+    extra: &[(header::HeaderName, String)],
 ) -> io::Result<Response<Incoming>> {
     let (stream, _) = tls::connect(&target.addr, Some(target.pin)).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -85,6 +86,9 @@ async fn request(
         .header(header::HOST, &target.addr);
     if !cookie.is_empty() {
         request = request.header(header::COOKIE, cookie);
+    }
+    for (name, value) in extra {
+        request = request.header(name, value);
     }
     if !body.is_empty() {
         request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
@@ -113,7 +117,7 @@ pub fn encode(text: &str) -> String {
 /// Entra con la contraseña del hub y devuelve la cookie de la sesión.
 pub async fn login(target: &Target, password: &str) -> io::Result<String> {
     let body = format!("password={}", encode(password));
-    let response = request(target, Method::POST, "/login", "", body).await?;
+    let response = request(target, Method::POST, "/login", "", body, &[]).await?;
     if response.status() == StatusCode::UNAUTHORIZED {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -130,7 +134,7 @@ pub async fn login(target: &Target, password: &str) -> io::Result<String> {
 }
 
 pub async fn logout(target: &Target, cookie: &str) -> io::Result<()> {
-    request(target, Method::POST, "/logout", cookie, String::new())
+    request(target, Method::POST, "/logout", cookie, String::new(), &[])
         .await
         .map(drop)
 }
@@ -142,7 +146,7 @@ pub async fn get_json<T: DeserializeOwned>(
     path: &str,
     limit: usize,
 ) -> io::Result<T> {
-    let response = request(target, Method::GET, path, cookie, String::new()).await?;
+    let response = request(target, Method::GET, path, cookie, String::new(), &[]).await?;
     if response.status() != StatusCode::OK {
         return Err(refused(response.status()));
     }
@@ -276,8 +280,31 @@ fn not_sent(status: StatusCode) -> io::Error {
     io::Error::other(message)
 }
 
+/// Esperas entre reintentos de una descarga cortada.
+const RETRIES: [u64; 3] = [1, 4, 15];
+
+enum Attempt {
+    /// Un corte: merece la pena volver a intentarlo.
+    Cut(io::Error),
+    /// El hub ha dicho que no, o el problema es de este equipo.
+    No(io::Error),
+}
+
+impl From<io::Error> for Attempt {
+    fn from(e: io::Error) -> Self {
+        Attempt::No(e)
+    }
+}
+
+fn beside(to: &Path, suffix: &str) -> PathBuf {
+    let mut name = to.file_name().unwrap_or_default().to_owned();
+    name.push(suffix);
+    to.with_file_name(name)
+}
+
 /// Descarga a `to`, trozo a trozo y pasando por `to.part`: a medias no queda un archivo que
-/// parezca entero.
+/// parezca entero. Si se corta, sigue por donde iba (ahora o la próxima vez), siempre que el
+/// archivo del otro equipo no haya cambiado.
 pub async fn download(
     target: &Target,
     cookie: &str,
@@ -285,40 +312,129 @@ pub async fn download(
     to: &Path,
     mut progress: impl FnMut(u64),
 ) -> io::Result<u64> {
-    let response = request(target, Method::GET, path, cookie, String::new()).await?;
-    if response.status() != StatusCode::OK {
-        return Err(refused(response.status()));
+    let mut retries = RETRIES.iter();
+    loop {
+        match attempt(target, cookie, path, to, &mut progress).await {
+            Ok(total) => return Ok(total),
+            Err(Attempt::No(e)) => return Err(e),
+            Err(Attempt::Cut(e)) => match retries.next() {
+                Some(wait) => tokio::time::sleep(Duration::from_secs(*wait)).await,
+                None => return Err(e),
+            },
+        }
     }
-    let mut name = to.file_name().unwrap_or_default().to_owned();
-    name.push(".part");
-    let part = to.with_file_name(name);
-    // `create_new` no sigue un enlace que alguien haya dejado con ese nombre.
-    let _ = tokio::fs::remove_file(&part).await;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-        .await?;
+}
+
+async fn attempt(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    to: &Path,
+    progress: &mut impl FnMut(u64),
+) -> Result<u64, Attempt> {
+    let part = beside(to, ".part");
+    let note = beside(to, ".part.etag");
+    let discard = || {
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&note);
+    };
+    let tag = std::fs::read_to_string(&note).unwrap_or_default();
+    // Solo un archivo normal: nunca se continúa escribiendo a través de un enlace.
+    let have = std::fs::symlink_metadata(&part)
+        .ok()
+        .filter(|m| m.is_file() && !tag.is_empty())
+        .map_or(0, |m| m.len());
+    let mut extra = Vec::new();
+    if have > 0 {
+        extra.push((header::RANGE, format!("bytes={have}-")));
+        extra.push((header::IF_RANGE, tag.clone()));
+    }
+    let response = request(target, Method::GET, path, cookie, String::new(), &extra)
+        .await
+        .map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => Attempt::No(e),
+            _ => Attempt::Cut(e),
+        })?;
+    let header_text = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v: &header::HeaderValue| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (etag, range) = (
+        header_text(header::ETAG),
+        header_text(header::CONTENT_RANGE),
+    );
+    let resumed = match response.status() {
+        StatusCode::OK => false,
+        StatusCode::PARTIAL_CONTENT
+            if have > 0 && etag == tag && range.starts_with(&format!("bytes {have}-")) =>
+        {
+            true
+        }
+        // Lo que había no sirve: fuera y desde el principio.
+        StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
+            discard();
+            return Err(Attempt::Cut(refused(response.status())));
+        }
+        status => {
+            // Ya no se comparte: lo que hubiera a medias tampoco se queda.
+            if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+                discard();
+            }
+            let e = refused(status);
+            return Err(match status {
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => Attempt::Cut(e),
+                _ => Attempt::No(e),
+            });
+        }
+    };
+    let mut options = tokio::fs::OpenOptions::new();
+    if resumed {
+        options.append(true);
+    } else {
+        discard();
+        // `create_new` no sigue un enlace que alguien haya dejado con ese nombre.
+        options.write(true).create_new(true);
+        if !etag.is_empty() {
+            tokio::fs::write(&note, &etag).await?;
+        }
+    }
+    let mut file = options.open(&part).await?;
     let mut body = response.into_body();
-    let mut total = 0u64;
-    let written = async {
-        while let Some(frame) = timeout(SILENCE, body.frame()).await.map_err(|_| silent())? {
+    let mut total = if resumed { have } else { 0 };
+    progress(total);
+    let read = async {
+        loop {
+            let next = timeout(SILENCE, body.frame())
+                .await
+                .map_err(|_| Attempt::Cut(silent()))?;
             // Un cuerpo cortado antes de tiempo sale aquí como error.
-            if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
+            let Some(frame) = next else {
+                return Ok::<_, Attempt>(());
+            };
+            let frame = frame.map_err(|e| Attempt::Cut(io::Error::other(e)))?;
+            if let Ok(data) = frame.into_data() {
                 file.write_all(&data).await?;
                 total += data.len() as u64;
                 progress(total);
             }
         }
-        file.flush().await?;
-        tokio::fs::rename(&part, to).await
     }
     .await;
-    match written {
-        Ok(()) => Ok(total),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(e)
+    // Aunque se haya cortado: lo recibido tiene que estar en disco para poder seguir.
+    let flushed = file.flush().await;
+    if let Err(e) = read {
+        // Sin etiqueta no se puede reanudar con seguridad, así que no se guarda nada.
+        if etag.is_empty() {
+            discard();
         }
+        return Err(e);
     }
+    flushed?;
+    tokio::fs::rename(&part, to).await?;
+    let _ = tokio::fs::remove_file(&note).await;
+    Ok(total)
 }

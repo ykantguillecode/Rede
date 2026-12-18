@@ -120,6 +120,9 @@ pub struct Fetch {
     /// La cabecera `Range` del navegador tal cual. La interpreta el agente, que sabe el tamaño.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
+    /// La etiqueta del archivo que ya se tiene a medias: si ha cambiado, se manda entero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_range: Option<String>,
 }
 
 #[cfg(test)]
@@ -177,6 +180,7 @@ mod tests {
             share: "docs".into(),
             path: "sub/canción.mp3".into(),
             range: None,
+            if_range: None,
         });
         let json = r#"{"type":"fetch","req_id":"x7","share":"docs","path":"sub/canción.mp3"}"#;
         assert_eq!(serde_json::to_string(&fetch).unwrap(), json);

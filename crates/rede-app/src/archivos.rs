@@ -350,7 +350,8 @@ pub async fn descargar(
     }
     let mut told = 0;
     web::download(&entrada.target, &entrada.cookie, &url, &to, |total| {
-        if total - told >= STEP {
+        // Puede volver atrás si hay que empezar de cero.
+        if total.abs_diff(told) >= STEP {
             told = total;
             let _ = progreso.send(total);
         }

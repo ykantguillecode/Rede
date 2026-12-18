@@ -524,3 +524,63 @@ async fn un_archivo_enviado_aparece_solo_en_la_carpeta_de_entrada() {
     assert!(send(from).await.is_err());
     assert_eq!(fs::read_dir(&inbox).unwrap().count(), 3);
 }
+
+#[tokio::test]
+async fn una_descarga_a_medias_sigue_por_donde_iba() {
+    use rede_agent::web::{self, Target};
+    let w = world().await;
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(w.docs.join("grande.bin"), &data).unwrap();
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    let path = "/dl/pc/docs/grande.bin";
+    let (status, head, _) = w.http("HEAD", path, "").await;
+    assert_eq!(status, 200, "{head}");
+    let etag = head
+        .split("etag: ")
+        .nth(1)
+        .expect("sin etag")
+        .split('\r')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("copia.bin");
+    let (part, note) = (
+        out.path().join("copia.bin.part"),
+        out.path().join("copia.bin.part.etag"),
+    );
+    let fetch = || async {
+        let mut first = None;
+        let got = web::download(&target, &cookie, path, &to, |n| {
+            first.get_or_insert(n);
+        })
+        .await
+        .unwrap();
+        assert!(!part.exists() && !note.exists());
+        (got, first.unwrap(), fs::read(&to).unwrap())
+    };
+
+    // Lo que hay a medias es de esta versión: se pide solo el resto.
+    fs::write(&part, &data[..1_000_000]).unwrap();
+    fs::write(&note, &etag).unwrap();
+    let (got, started, copy) = fetch().await;
+    assert_eq!((got, started), (3_000_000, 1_000_000));
+    assert_eq!(copy, data);
+
+    // De otra versión: desde cero, sin mezclar.
+    fs::write(&part, "basura").unwrap();
+    fs::write(&note, "\"otra\"").unwrap();
+    let (_, started, copy) = fetch().await;
+    assert_eq!(started, 0);
+    assert_eq!(copy, data);
+
+    // Más largo que el archivo.
+    fs::write(&part, vec![0u8; 4_000_000]).unwrap();
+    fs::write(&note, &etag).unwrap();
+    assert_eq!(fetch().await.2, data);
+}
