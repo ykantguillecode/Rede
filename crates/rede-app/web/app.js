@@ -466,6 +466,33 @@ function fileRow(label, name, size, mtime, args, online) {
   return tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), button]);
 }
 
+// Lo marcado en la carpeta que se está viendo: "d:nombre" o "f:nombre".
+const marked = new Set();
+let markedAt = "";
+let batch = false;
+
+function paintSelection() {
+  $("seleccion").hidden = !marked.size;
+  $("bajar-varios").textContent = t("downloadSelected", { n: marked.size });
+  $("bajar-varios").disabled = batch || !devices || !devices.some((d) => d.nombre === at.equipo && d.conectado);
+}
+
+function mark(key, name, content) {
+  const box = element("input");
+  box.type = "checkbox";
+  box.checked = marked.has(key);
+  box.setAttribute("aria-label", t("select") + " " + clean(name));
+  box.addEventListener("change", () => {
+    if (box.checked) marked.add(key);
+    else marked.delete(key);
+    paintSelection();
+  });
+  const label = element("div", "marcable");
+  label.appendChild(box);
+  label.appendChild(content);
+  return label;
+}
+
 function paintRows(listing) {
   const rows = $("filas");
   rows.textContent = "";
@@ -502,11 +529,11 @@ function paintRows(listing) {
     const device = devices.filter((d) => d.nombre === at.equipo)[0];
     const prefix = at.ruta ? at.ruta + "/" : "";
     for (const [name, count] of listing.carpetas)
-      rows.appendChild(tableRow([folderButton(name, at.equipo, at.carpeta, prefix + name), filesCount(count), "", null]));
+      rows.appendChild(tableRow([mark("d:" + name, name, folderButton(name, at.equipo, at.carpeta, prefix + name)), filesCount(count), "", null]));
     for (const [name, size, mtime] of listing.archivos) {
       const args = { equipo: at.equipo, carpeta: at.carpeta, ruta: prefix + name };
       const online = Boolean(device && device.conectado);
-      rows.appendChild(fileRow(element("span", "nombre", clean(name)), name, size, mtime, args, online));
+      rows.appendChild(fileRow(mark("f:" + name, name, element("span", "nombre", clean(name))), name, size, mtime, args, online));
     }
     if (listing.resto) note = t("andMore", { n: listing.resto });
     else if (!rows.firstChild) note = t("emptyFolder");
@@ -542,11 +569,15 @@ async function explore() {
     const signature = JSON.stringify([lang, at, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
     if (signature !== painted) {
       painted = signature;
+      const here = $("q").value.trim().length >= 2 ? "" : JSON.stringify([at.equipo, at.carpeta, at.ruta]);
+      if (here !== markedAt) marked.clear();
+      markedAt = here;
       paintTree();
       if (found !== null) {
         crumbs();
         paintRows(listing);
       }
+      paintSelection();
     }
   } catch (e) {
     if (mine === visit) say(String(e), true);
@@ -584,6 +615,36 @@ $("enviar").addEventListener("click", async (e) => {
     say(String(err), true);
   }
   button.disabled = false;
+});
+$("desmarcar").addEventListener("click", () => {
+  marked.clear();
+  painted = "";
+  explore();
+});
+$("cancelar").addEventListener("click", () => invoke("cancelar_descarga"));
+$("bajar-varios").addEventListener("click", async () => {
+  const names = (kind) => Array.from(marked).filter((k) => k[0] === kind).map((k) => k.slice(2));
+  const args = { equipo: at.equipo, carpeta: at.carpeta, base: at.ruta, carpetas: names("d"), archivos: names("f") };
+  const progress = new window.__TAURI__.core.Channel();
+  progress.onmessage = (p) => {
+    say(t("downloadingMany", { n: p.n, total: p.total, name: clean(p.nombre) }));
+    $("cancelar").hidden = false;
+  };
+  batch = true;
+  paintSelection();
+  $("mostrar").hidden = true;
+  try {
+    const r = await invoke("descargar_varios", Object.assign({ progreso: progress }, args));
+    if (r) {
+      say(t("downloadedMany", { done: r.hechos, skipped: r.saltados, failed: r.fallidos, path: clean(r.carpeta) })
+        + (r.error ? " " + clean(r.error) : ""), r.fallidos > 0);
+    } else say("");
+  } catch (e) {
+    say(String(e), true);
+  }
+  $("cancelar").hidden = true;
+  batch = false;
+  paintSelection();
 });
 let typing;
 $("q").addEventListener("input", () => {

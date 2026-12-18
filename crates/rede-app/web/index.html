@@ -41,7 +41,7 @@
   </aside>
 
   <div id="contenido">
-  <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="mostrar" class="plano" data-i18n="showInFolder" hidden>Show in folder</button><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
+  <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="mostrar" class="plano" data-i18n="showInFolder" hidden>Show in folder</button><button id="cancelar" class="plano" data-i18n="cancel" hidden>Cancel</button><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
 
   <main id="explorador" hidden>
     <section id="sin-hub" hidden>
@@ -68,6 +68,10 @@
         </div>
       </div>
       <input id="q" type="search" autocomplete="off" spellcheck="false">
+      <div id="seleccion" class="junto" hidden>
+        <button id="bajar-varios" class="primario"></button>
+        <button id="desmarcar" class="plano" data-i18n="clearSelection">Clear selection</button>
+      </div>
       <section>
         <table>
           <thead><tr><th data-i18n="colName">Name</th><th class="num" data-i18n="colSize">Size</th><th class="fecha" data-i18n="colDate">Modified</th><th></th></tr></thead>

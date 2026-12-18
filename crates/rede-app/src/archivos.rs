@@ -5,7 +5,7 @@ use crate::commands::local_addr;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
-use rede_core::incoming::clean_name;
+use rede_core::incoming::{clean_name, place};
 use rede_core::protocol::{self, DeviceView};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
@@ -13,7 +13,7 @@ use rede_core::tr;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -25,6 +25,8 @@ type Answer<T> = Result<T, String>;
 /// Tope de la lista de equipos o de archivos de uno: son solo nombres y tamaños.
 const MAX_JSON: usize = 64 << 20;
 /// Lo que se dibuja de una carpeta; el resto se cuenta.
+/// Archivos que se bajan de una vez.
+const BATCH_MAX: usize = 10_000;
 const SEARCH_MAX: usize = 200;
 const SHOW_MAX: usize = 500;
 /// Lo que dura una lista de archivos antes de volver a pedirla.
@@ -36,6 +38,8 @@ const STEP: u64 = 512 * 1024;
 pub struct Sesion {
     entrada: Mutex<Option<Entrada>>,
     ultima: Mutex<Option<PathBuf>>,
+    /// La descarga de varios que está en marcha, para poder pararla.
+    lote: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 #[derive(Clone)]
@@ -338,16 +342,7 @@ pub async fn descargar(
         return Ok(None);
     };
     let to = to.into_path().map_err(|e| e.to_string())?;
-    let mut url = format!(
-        "{}/{}/{}",
-        protocol::DOWNLOAD_PATH,
-        web::encode(&equipo),
-        web::encode(&carpeta)
-    );
-    for part in ruta.split('/') {
-        url.push('/');
-        url.push_str(&web::encode(part));
-    }
+    let url = download_path(&equipo, &carpeta, &ruta);
     let mut told = 0;
     web::download(&entrada.target, &entrada.cookie, &url, &to, |total| {
         // Puede volver atrás si hay que empezar de cero.
@@ -363,6 +358,194 @@ pub async fn descargar(
         *last = Some(to);
     }
     Ok(Some(shown))
+}
+
+fn download_path(equipo: &str, carpeta: &str, ruta: &str) -> String {
+    let mut url = format!(
+        "{}/{}/{}",
+        protocol::DOWNLOAD_PATH,
+        web::encode(equipo),
+        web::encode(carpeta)
+    );
+    for part in ruta.split('/') {
+        url.push('/');
+        url.push_str(&web::encode(part));
+    }
+    url
+}
+
+/// Lo elegido dentro de `base` ("" es la raíz): (ruta en el equipo, ruta a crear aquí, tamaño).
+fn seleccion<'a>(
+    files: &'a [FileEntry],
+    base: &str,
+    carpetas: &[String],
+    archivos: &[String],
+) -> Vec<(&'a str, &'a str, u64)> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let rest = if base.is_empty() {
+                f.path.as_str()
+            } else {
+                f.path.strip_prefix(base)?.strip_prefix('/')?
+            };
+            let chosen = match rest.split_once('/') {
+                Some((folder, _)) => carpetas.iter().any(|c| c == folder),
+                None => archivos.iter().any(|a| a == rest),
+            };
+            chosen.then_some((f.path.as_str(), rest, f.size))
+        })
+        .collect()
+}
+
+/// Crea dentro de `root` las carpetas de `rel` y devuelve dónde va el archivo y con qué nombre.
+/// Los nombres vienen de otro equipo: se limpian, y no se entra por ningún enlace.
+fn local_dir(root: &Path, rel: &str) -> io::Result<(PathBuf, String)> {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let name = clean_name(parts.pop().unwrap_or_default());
+    let mut dir = root.to_path_buf();
+    for part in parts {
+        dir.push(clean_name(part));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&dir)?.is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("{} is not a folder", dir.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((dir, name))
+}
+
+#[derive(Serialize, Clone)]
+pub struct Lote {
+    n: usize,
+    total: usize,
+    nombre: String,
+}
+
+#[derive(Serialize, Default)]
+pub struct Resumen {
+    hechos: usize,
+    saltados: usize,
+    fallidos: usize,
+    /// El primer fallo.
+    error: String,
+    carpeta: String,
+}
+
+/// Baja un archivo a su sitio sin pisar nada. `false`: ya estaba.
+async fn fetch_into(
+    entrada: &Entrada,
+    url: &str,
+    root: &Path,
+    rel: &str,
+    size: u64,
+) -> io::Result<bool> {
+    let (dir, name) = local_dir(root, rel)?;
+    // shortcut: mismo nombre y tamaño se da por el mismo archivo; comparar contenidos pediría que
+    // el agente diera huellas.
+    if std::fs::symlink_metadata(dir.join(&name)).is_ok_and(|m| m.is_file() && m.len() == size) {
+        return Ok(false);
+    }
+    // Se baja a un nombre propio y fijo (así se reanuda) y se coloca sin pisar.
+    let short: String = name.chars().take(40).collect();
+    let staging = dir.join(format!(".{short}-{size}.rede"));
+    web::download(&entrada.target, &entrada.cookie, url, &staging, |_| {}).await?;
+    place(&staging, &dir, &name)?;
+    Ok(true)
+}
+
+/// Descarga lo marcado (archivos y carpetas enteras) a una carpeta que se elige. `None`: cancelado.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn descargar_varios(
+    app: AppHandle,
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    carpeta: String,
+    base: String,
+    carpetas: Vec<String>,
+    archivos: Vec<String>,
+    progreso: Channel<Lote>,
+) -> Answer<Option<Resumen>> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let shares = shares_of(&sesion, &equipo).await?;
+    let files = shares.get(&carpeta).map_or(&[][..], Vec::as_slice);
+    let chosen: Vec<(String, String, u64)> = seleccion(files, &base, &carpetas, &archivos)
+        .into_iter()
+        .map(|(path, rel, size)| {
+            let url = download_path(&equipo, &carpeta, path);
+            (url, rel.to_owned(), size)
+        })
+        .collect();
+    if chosen.len() > BATCH_MAX {
+        return Err(tr!(
+            "more than {BATCH_MAX} files: choose fewer",
+            "más de {BATCH_MAX} archivos: elige menos"
+        ));
+    }
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some(to) = picked else {
+        return Ok(None);
+    };
+    let root = to.into_path().map_err(|e| e.to_string())?;
+    let done = Arc::new(Mutex::new(Resumen {
+        carpeta: config::display_path(&root),
+        ..Resumen::default()
+    }));
+    let tally = done.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let total = chosen.len();
+        for (n, (url, rel, size)) in chosen.into_iter().enumerate() {
+            let _ = progreso.send(Lote {
+                n: n + 1,
+                total,
+                nombre: rel.clone(),
+            });
+            let result = fetch_into(&entrada, &url, &root, &rel, size).await;
+            let Ok(mut tally) = tally.lock() else {
+                return;
+            };
+            match result {
+                Ok(true) => tally.hechos += 1,
+                Ok(false) => tally.saltados += 1,
+                Err(e) => {
+                    tally.fallidos += 1;
+                    if tally.error.is_empty() {
+                        tally.error = format!("{rel}: {e}");
+                    }
+                    // Sin sesión fallarían todos.
+                    if e.kind() == ErrorKind::PermissionDenied {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    if let Ok(mut slot) = sesion.lote.lock() {
+        *slot = Some(task.inner().abort_handle());
+    }
+    // Parada a medias, lo ya bajado se queda y la que iba a medias se reanudará.
+    let _ = task.await;
+    let summary = done.lock().map(|mut r| std::mem::take(&mut *r));
+    Ok(summary.ok())
+}
+
+#[tauri::command]
+pub async fn cancelar_descarga(sesion: State<'_, Sesion>) -> Answer<()> {
+    if let Some(task) = sesion.lote.lock().ok().and_then(|mut l| l.take()) {
+        task.abort();
+    }
+    Ok(())
 }
 
 /// Cuánto va del envío: qué archivo, y bytes hechos y totales.
@@ -486,5 +669,38 @@ mod tests {
         matches(&mut found, "pc", &pc, "cancion");
         assert_eq!((found.total, found.lista.len()), (301, SEARCH_MAX));
         assert_eq!(found.lista[0].0, "mac");
+    }
+
+    #[test]
+    fn la_seleccion_no_se_sale_de_lo_marcado() {
+        let file = |path: &str| FileEntry {
+            path: path.into(),
+            size: 1,
+            mtime: 2,
+        };
+        let files = [
+            file("x/a/1"),
+            file("x/ab/2"),
+            file("x/b"),
+            file("x/c"),
+            file("y/a/3"),
+        ];
+        let got = seleccion(&files, "x", &["a".into()], &["b".into()]);
+        assert_eq!(got, [("x/a/1", "a/1", 1), ("x/b", "b", 1)]);
+        assert_eq!(seleccion(&files, "", &["y".into()], &[]).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lo_bajado_no_sale_de_la_carpeta_elegida() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::os::unix::fs::symlink(out.path(), root.path().join("enlace")).unwrap();
+        assert!(local_dir(root.path(), "enlace/x").is_err());
+        let (dir, name) = local_dir(root.path(), "../.ssh/.bashrc").unwrap();
+        assert!(dir.starts_with(root.path()) && !name.starts_with('.'));
+        assert_eq!(
+            dir.components().count(),
+            root.path().components().count() + 2
+        );
     }
 }

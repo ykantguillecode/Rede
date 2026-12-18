@@ -110,6 +110,8 @@ fn window() -> io::Result<()> {
             archivos::listar,
             archivos::buscar_archivos,
             archivos::descargar,
+            archivos::descargar_varios,
+            archivos::cancelar_descarga,
             archivos::mostrar_descarga,
             archivos::enviar,
         ])

@@ -148,4 +148,7 @@ dd.ayuda, dd button { font-family: Inter, sans-serif; word-break: normal; }
 #arbol p { margin: .25rem .4rem; unicode-bidi: isolate; }
 
 #q { width: 100%; margin-bottom: 12px; }
-#filas td div .carpeta { display: block; font-size: .85em; }
+#filas td div:not(.marcable) .carpeta { display: block; font-size: .85em; }
+.marcable { display: flex; align-items: flex-start; }
+.marcable input { width: auto; min-height: 0; margin: .25rem .6rem 0 0; }
+#seleccion { margin-bottom: 12px; }
