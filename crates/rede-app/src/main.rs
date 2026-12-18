@@ -49,7 +49,12 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
                 )
             });
     }
-    runtime.block_on(rede_hub::serve(bind, PORT, Vec::new()))
+    let names = args
+        .windows(2)
+        .filter(|w| w[0] == "--name")
+        .map(|w| w[1].clone())
+        .collect();
+    runtime.block_on(rede_hub::serve(bind, PORT, names))
 }
 
 fn show(app: &AppHandle) {
@@ -88,9 +93,10 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
             "salir" => app.exit(0),
             _ => {}
         });
-    if let Some(image) = app.default_window_icon() {
-        icon = icon.icon(image.clone());
-    }
+    // Uno propio, pequeño y con margen: el de la ventana se ve mal en algunos paneles.
+    icon = icon.icon(tauri::image::Image::from_bytes(include_bytes!(
+        "../icons/tray.png"
+    ))?);
     icon.build(app)?;
     Ok(())
 }
@@ -122,6 +128,7 @@ fn window() -> io::Result<()> {
             commands::contrasena,
             commands::invitar,
             commands::olvidar,
+            commands::abrir_archivos,
         ])
         .setup(|app| {
             tauri::async_runtime::spawn_blocking(commands::first_run);

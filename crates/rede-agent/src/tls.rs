@@ -96,7 +96,7 @@ fn config(verifier: Pin) -> io::Result<Arc<rustls::ClientConfig>> {
 }
 
 /// Abre TCP + TLS con el hub (`host:puerto`). Con `want`, solo acepta esa clave; sin él, acepta
-/// cualquiera y devuelve su huella para que alguien la confirme (solo en `rede join`).
+/// cualquiera y devuelve su huella (solo para emparejar, donde se comprueba antes de enviar nada).
 pub async fn connect(
     host_port: &str,
     want: Option<[u8; 32]>,

@@ -6,6 +6,7 @@ use crate::tr;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -280,6 +281,32 @@ pub fn unit_text(role: &str) -> Option<String> {
     fs::read_to_string(files(role).ok()?.0).ok()
 }
 
+/// Los valores que un archivo de servicio (systemd o launchd) da a una opción como `--bind`.
+pub fn option_values(unit: &str, flag: &str) -> Vec<String> {
+    let items: Vec<&str> = if unit.contains("<plist") {
+        unit.split("<string>")
+            .skip(1)
+            .filter_map(|s| s.split("</string>").next())
+            .collect()
+    } else {
+        let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+        line.unwrap_or("").split('"').skip(1).step_by(2).collect()
+    };
+    items
+        .windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| w[1].to_owned())
+        .collect()
+}
+
+/// Dónde escucha el hub instalado (`None` si no hay servicio o no lo dice).
+pub fn hub_bind() -> Option<IpAddr> {
+    option_values(&unit_text("hub")?, "--bind")
+        .first()?
+        .parse()
+        .ok()
+}
+
 /// Primera ejecución: deja el arranque automático puesto sin que nadie lo pida. Respeta un "apagar"
 /// anterior. Con `start`, además lo arranca ya. Devuelve si ha quedado instalado ahora.
 pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io::Result<bool> {
@@ -295,10 +322,10 @@ pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io:
     }
     // Al rehacerlo se conserva lo abierto que estuviera el hub.
     let mut args = args.to_vec();
-    if unit_text(role).is_some_and(|t| t.contains("0.0.0.0")) {
+    if let Some(open) = hub_bind().filter(|ip| role == "hub" && !ip.is_loopback()) {
         for a in &mut args {
             if a == "127.0.0.1" {
-                *a = "0.0.0.0".into();
+                *a = open.to_string();
             }
         }
     }
@@ -488,6 +515,22 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lee_las_opciones_del_servicio_instalado() {
+        let args: Vec<String> = ["hub", "--bind", "192.168.1.7", "--name", "pi.lan"]
+            .map(String::from)
+            .to_vec();
+        let exe = Path::new("/usr/bin/rede");
+        for unit in [
+            systemd_unit("hub", exe, &args).unwrap(),
+            launchd_plist("x", exe, &args, Path::new("/tmp/log")).unwrap(),
+        ] {
+            assert_eq!(option_values(&unit, "--bind"), ["192.168.1.7"]);
+            assert_eq!(option_values(&unit, "--name"), ["pi.lan"]);
+            assert!(option_values(&unit, "--port").is_empty());
+        }
     }
 
     #[test]

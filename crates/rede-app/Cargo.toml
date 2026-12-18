@@ -8,11 +8,11 @@ rede-core = { path = "../rede-core" }
 rede-agent = { path = "../rede-agent" }
 rede-hub = { path = "../rede-hub" }
 # `custom-protocol`: la web va dentro del binario; no hay servidor de desarrollo ni node.
-tauri = { version = "2.13", features = ["tray-icon", "custom-protocol"] }
+tauri = { version = "2.13", features = ["tray-icon", "custom-protocol", "image-png"] }
 tauri-plugin-dialog = "2.9"
 tokio = { version = "1.54.2", features = ["rt"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 [build-dependencies]
-tauri-build = "2.8"
+tauri-build = { version = "2.8", features = [] }

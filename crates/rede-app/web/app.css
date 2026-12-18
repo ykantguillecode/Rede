@@ -94,4 +94,8 @@ dl { background: var(--resalte); border-radius: 10px; padding: .75rem 1rem; }
 dt { font-size: .8125rem; }
 dd { font-family: ui-monospace, Menlo, Consolas, monospace; margin: 0 0 .5rem; word-break: break-all; -webkit-user-select: all; user-select: all; }
 dd span { padding-right: .5ch; }
+.opcion[aria-pressed="true"] { border-color: var(--acento); }
+#nueva-clave input { width: 100%; }
+#avanzado > * { margin-top: .5rem; }
+dd.ayuda, dd button { font-family: Inter, sans-serif; word-break: normal; }
 #codigo { font-size: 1.375rem; font-weight: 700; letter-spacing: .08em; }

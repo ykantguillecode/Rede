@@ -28,6 +28,12 @@
       <span data-i18n="optHubHint">Best on a device that is always on, such as a Raspberry Pi.</span></button>
     <button class="opcion" data-hub="1" data-agente="1"><strong data-i18n="optBoth">Both</strong>
       <span data-i18n="optBothHint">If this is your only device for now, or it also stores files.</span></button>
+    <form id="nueva-clave" hidden>
+      <label for="f-primera" data-i18n="choosePassword">Choose the hub password</label>
+      <input id="f-primera" type="password" required minlength="8" autocomplete="new-password" aria-describedby="h-primera">
+      <p id="h-primera" class="ayuda" data-i18n="choosePasswordHint"></p>
+      <button type="submit" class="primario" data-i18n="startHub">Start the hub</button>
+    </form>
   </main>
 
   <main id="ajustes" hidden>
@@ -67,20 +73,22 @@
       <p id="agente-detalle" class="ayuda"></p>
       <details id="emparejar-caja">
         <summary data-i18n="pairTitle">Pair with a hub</summary>
-        <p class="ayuda" data-i18n="pairHint">On the hub device press “Invite a device” and copy here what it shows. You only do this once.</p>
+        <p class="ayuda" data-i18n="pairHint"></p>
         <form id="emparejar">
           <label for="f-codigo" data-i18n="code">Code</label>
           <input id="f-codigo" name="codigo" required autocomplete="off" spellcheck="false">
-          <label for="f-huella" data-i18n="fingerprint">Hub fingerprint</label>
-          <input id="f-huella" name="huella" required autocomplete="off" spellcheck="false" aria-describedby="h-huella">
-          <p id="h-huella" class="ayuda" data-i18n="fingerprintHint">It identifies your hub, so your files are not handed to an impostor. Copy it from the hub's screen.</p>
-          <label for="f-direccion" data-i18n="address">Hub address (optional)</label>
-          <input id="f-direccion" name="direccion" autocomplete="off" spellcheck="false" placeholder="192.168.1.50:7070…" aria-describedby="h-direccion">
-          <p id="h-direccion" class="ayuda" data-i18n="addressHint">If left empty your home network is searched, and the fingerprint must be complete.</p>
-          <label for="f-nombre" data-i18n="deviceName">Name of this device (optional)</label>
-          <input id="f-nombre" name="nombre" autocomplete="off" spellcheck="false">
+          <label for="f-hubclave" data-i18n="hubPassword">Hub password</label>
+          <input id="f-hubclave" name="clave" type="password" required autocomplete="current-password">
+          <details id="avanzado">
+            <summary data-i18n="advanced">Advanced</summary>
+            <label for="f-direccion" data-i18n="address">Hub address (optional)</label>
+            <input id="f-direccion" name="direccion" autocomplete="off" spellcheck="false" placeholder="192.168.1.50:7070…" aria-describedby="h-direccion">
+            <p id="h-direccion" class="ayuda" data-i18n="addressHint"></p>
+            <label for="f-nombre" data-i18n="deviceName">Name of this device (optional)</label>
+            <input id="f-nombre" name="nombre" autocomplete="off" spellcheck="false">
+            <button type="button" id="buscar" data-i18n="findHubs">Look for hubs</button>
+          </details>
           <button type="submit" class="primario" data-i18n="pair">Pair</button>
-          <button type="button" id="buscar" data-i18n="findHubs">Look for hubs</button>
         </form>
         <ul id="hubs" class="filas"></ul>
       </details>
@@ -106,7 +114,10 @@
       <p class="ayuda" data-i18n="lanHint">Requires a password.</p>
 
       <div id="hub-panel" hidden>
-        <h3 data-i18n="openWeb">Open the web page</h3>
+        <div class="cabecera">
+          <h3 data-i18n="openWeb">Open the web page</h3>
+          <button id="archivos" class="primario" data-i18n="openFiles">Open files</button>
+        </div>
         <ul id="direcciones" class="filas"></ul>
         <div class="cabecera">
           <h3 data-i18n="devices">Paired devices</h3>
@@ -114,7 +125,8 @@
         </div>
         <dl id="invitacion" hidden>
           <dt data-i18n="inviteCode">Code (valid for 10 minutes, one use)</dt><dd id="codigo"></dd>
-          <dt data-i18n="fingerprint">Hub fingerprint</dt><dd id="huella"></dd>
+          <dd><button id="copiar" data-i18n="copyCode">Copy code</button></dd>
+          <dd class="ayuda" data-i18n="inviteHint"></dd>
         </dl>
         <ul id="equipos" class="filas"></ul>
         <button id="aqui" data-i18n="pairHere">Pair this device too</button>

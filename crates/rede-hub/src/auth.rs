@@ -7,6 +7,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::http::StatusCode;
 use rede_core::auth::{from_hex32, random_bytes, random_hex32, same, sha256, sha256_hex};
 use rede_core::config::{self, validate_name, write_atomic};
+use rede_core::pake::normalize;
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -72,13 +73,6 @@ fn update<T>(home: &Path, change: impl FnOnce(&mut AuthFile) -> io::Result<T>) -
         write_atomic(&home.join(FILE), &serde_json::to_vec(&auth)?)?;
     }
     out
-}
-
-fn normalize(code: &str) -> String {
-    code.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
 }
 
 pub fn set_password(home: &Path, password: &str) -> io::Result<()> {
@@ -186,29 +180,84 @@ pub(crate) fn redeem(
         if !same(&given, &from_hex32(&c.sha256).unwrap_or_default()) {
             c.tries += 1;
             if c.tries >= MAX_TRIES {
-                a.code = None; // 5 fallos y el código se quema
+                a.code = None; // demasiados fallos y el código se quema
             }
             return Ok(Err(StatusCode::FORBIDDEN));
         }
-        if a.devices.contains_key(name) {
-            return Ok(Err(StatusCode::CONFLICT));
-        }
-        let token = random_hex32()?;
-        a.code = None;
-        a.devices.insert(
-            name.to_owned(),
-            Paired {
-                token_sha256: sha256_hex(&token),
-                since: now(),
-            },
-        );
-        Ok(Ok(token))
+        grant(a, name)
     })?;
     if result.is_ok() {
-        // Un índice viejo de un equipo con el mismo nombre no debe aparecer como suyo.
-        let _ = fs::remove_file(home.join("devices").join(format!("{name}.json")));
+        forget_index(home, name);
     }
     Ok(result)
+}
+
+/// Con el código ya dado por bueno: lo gasta y crea el pase del equipo.
+fn grant(a: &mut AuthFile, name: &str) -> io::Result<Result<String, StatusCode>> {
+    if a.devices.contains_key(name) {
+        return Ok(Err(StatusCode::CONFLICT));
+    }
+    let token = random_hex32()?;
+    a.code = None;
+    a.devices.insert(
+        name.to_owned(),
+        Paired {
+            token_sha256: sha256_hex(&token),
+            since: now(),
+        },
+    );
+    Ok(Ok(token))
+}
+
+/// Un índice viejo de un equipo con el mismo nombre no debe aparecer como suyo.
+fn forget_index(home: &Path, name: &str) {
+    let _ = fs::remove_file(home.join("devices").join(format!("{name}.json")));
+}
+
+/// Para `/api/pair`: cuenta un intento contra el código vigente y devuelve su huella.
+pub(crate) fn spend_try(home: &Path, name: &str) -> Result<[u8; 32], StatusCode> {
+    if validate_name(name).is_err() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let broken = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let auth = read(home).map_err(broken)?;
+    if auth.password.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if auth.code.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    update(home, |a| {
+        let Some(c) = a.code.as_mut() else {
+            return Ok(None);
+        };
+        if c.expires <= now() || c.tries >= MAX_TRIES {
+            a.code = None;
+            return Ok(None);
+        }
+        c.tries += 1;
+        Ok(from_hex32(&c.sha256))
+    })
+    .map_err(broken)?
+    .ok_or(StatusCode::FORBIDDEN)
+}
+
+/// Para `/api/pair`, cuando el equipo ya ha demostrado código y contraseña.
+pub(crate) fn consume(home: &Path, name: &str, secret: &[u8; 32]) -> Result<String, StatusCode> {
+    let result = update(home, |a| {
+        let valid = a.code.as_ref().is_some_and(|c| {
+            c.expires > now() && same(secret, &from_hex32(&c.sha256).unwrap_or_default())
+        });
+        if !valid {
+            return Ok(Err(StatusCode::FORBIDDEN));
+        }
+        grant(a, name)
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if result.is_ok() {
+        forget_index(home, name);
+    }
+    result
 }
 
 #[cfg(test)]

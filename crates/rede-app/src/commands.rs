@@ -9,6 +9,7 @@ use rede_core::service;
 use rede_core::tr;
 use serde::Serialize;
 use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -73,6 +74,30 @@ fn shares() -> io::Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// Cómo se llega al hub desde este mismo equipo: depende de dónde escuche.
+fn local_host() -> String {
+    match service::hub_bind() {
+        Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
+        _ => "localhost".into(),
+    }
+}
+
+fn url(host: &str) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => format!("https://{}", SocketAddr::new(ip, PORT)),
+        Err(_) => format!("https://{host}:{PORT}"),
+    }
+}
+
+/// Las direcciones en las que la web responde de verdad.
+fn addresses() -> Vec<String> {
+    let mut hosts = vec![local_host()];
+    if service::hub_bind().is_some_and(|ip| ip.is_unspecified()) {
+        hosts.extend(config::local_ipv4s().iter().map(ToString::to_string));
+    }
+    hosts.iter().map(|h| url(h)).collect()
+}
+
 #[tauri::command]
 pub async fn estado() -> Answer<State> {
     blocking(|| {
@@ -94,14 +119,11 @@ pub async fn estado() -> Answer<State> {
             hub_emparejado,
             agente: role("agent"),
             hub: role("hub"),
-            red: service::unit_text("hub").is_some_and(|t| t.contains("0.0.0.0")),
+            red: service::hub_bind().is_some_and(|ip| !ip.is_loopback()),
             mensaje_agente: std::fs::read_to_string(home.join("agent-status.txt"))
                 .unwrap_or_default(),
             carpetas: shares()?,
-            direcciones: std::iter::once("localhost".to_owned())
-                .chain(config::local_ipv4s().iter().map(ToString::to_string))
-                .map(|host| format!("https://{host}:{PORT}"))
-                .collect(),
+            direcciones: addresses(),
             equipos: rede_hub::auth::paired(&home)
                 .unwrap_or_default()
                 .into_iter()
@@ -163,11 +185,34 @@ fn start_agent(name: String) -> String {
     }
 }
 
+/// La IP concreta que alguien puso con `--bind` se recuerda aunque se apague el hub.
+const BIND_FILE: &str = "hub-bind";
+
+fn network_bind() -> String {
+    let specific = |ip: &IpAddr| !ip.is_loopback();
+    service::hub_bind()
+        .filter(specific)
+        .or_else(|| {
+            let saved = std::fs::read_to_string(config::rede_home().ok()?.join(BIND_FILE)).ok()?;
+            saved.trim().parse().ok().filter(specific)
+        })
+        .map_or_else(|| "0.0.0.0".into(), |ip| ip.to_string())
+}
+
 fn arguments(name: &str, network: bool) -> Vec<String> {
     let mut args = vec![name.to_owned()];
     if name == "hub" {
-        let bind = if network { "0.0.0.0" } else { "127.0.0.1" };
-        args.extend(["--bind".into(), bind.into()]);
+        let bind = if network {
+            network_bind()
+        } else {
+            "127.0.0.1".into()
+        };
+        args.extend(["--bind".into(), bind]);
+        if let Some(unit) = service::unit_text("hub") {
+            for extra in service::option_values(&unit, "--name") {
+                args.extend(["--name".into(), extra]);
+            }
+        }
     } else if cfg!(windows) {
         args.push("--background".into());
     }
@@ -194,15 +239,20 @@ pub fn first_run() {
     }
 }
 
-/// La pregunta de la primera vez: qué hace este equipo.
+/// La pregunta de la primera vez: qué hace este equipo. El hub pide ya su contraseña y queda
+/// visible en la red de casa; sin contraseña no se abre.
 #[tauri::command]
-pub async fn elegir(hub: bool, agente: bool) -> Answer<()> {
+pub async fn elegir(hub: bool, agente: bool, clave: Option<String>) -> Answer<()> {
     blocking(move || {
+        if hub && let Some(password) = clave.filter(|c| !c.is_empty()) {
+            rede_hub::auth::set_password(&config::rede_home()?, &password)?;
+        }
         service::remember("agent", agente)?;
         service::remember("hub", hub)?;
-        // El agente se enciende al emparejar; el hub ya, y solo para este equipo hasta tener contraseña.
+        // El agente se enciende al emparejar.
         if hub && !service::installed("hub") {
-            start("hub", false)?;
+            let protected = rede_hub::auth::has_password(&config::rede_home()?);
+            start("hub", protected)?;
         }
         // Las dos cosas: se empareja consigo mismo y el agente queda encendido.
         if hub && agente {
@@ -217,7 +267,7 @@ pub async fn elegir(hub: bool, agente: bool) -> Answer<()> {
 pub async fn emparejar(
     direccion: String,
     codigo: String,
-    huella: String,
+    clave: String,
     nombre: String,
 ) -> Answer<String> {
     blocking(move || {
@@ -229,24 +279,17 @@ pub async fn emparejar(
             .map_or_else(config::hostname, Ok)
             .and_then(|n| discover::advertise(Kind::Agent, &n, 9, [0, 0, 0, 0].into()));
         let result = match filled(direccion) {
-            // Sin dirección solo vale la huella entera: ver `join_found`.
             None => {
                 let hubs = discover::browse(Kind::Hub, Duration::from_secs(3))?;
-                tauri::async_runtime::block_on(rede_agent::join_found(
-                    &home, &hubs, name, &code, &huella,
+                tauri::async_runtime::block_on(rede_agent::pair_found(
+                    &home, &hubs, name, &code, &clave,
                 ))
             }
             Some(mut addr) => {
                 if !addr.contains(':') {
                     addr = format!("{addr}:{PORT}");
                 }
-                tauri::async_runtime::block_on(rede_agent::join(
-                    &home,
-                    &addr,
-                    name,
-                    &code,
-                    |seen| rede_agent::pin_matches(&huella, seen, false),
-                ))
+                tauri::async_runtime::block_on(rede_agent::pair(&home, &addr, name, &code, &clave))
             }
         };
         if let Ok(daemon) = advert {
@@ -261,7 +304,11 @@ pub async fn emparejar(
 /// Reintenta unos segundos porque el hub puede estar acabando de arrancar.
 fn pair_here() -> io::Result<String> {
     let home = config::rede_home()?;
-    let addr = format!("127.0.0.1:{PORT}");
+    let addr = url(match local_host().as_str() {
+        "localhost" => "127.0.0.1",
+        other => other,
+    });
+    let addr = addr.trim_start_matches("https://").to_owned();
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         let attempt = rede_hub::tls::pin(&home).and_then(|pin| {
@@ -294,10 +341,36 @@ pub async fn anadir_carpeta(app: AppHandle) -> Answer<()> {
         };
         let dir: PathBuf = picked.into_path().map_err(io::Error::other)?;
         let (home, user) = (config::rede_home()?, config::user_home()?);
-        let _lock = config::lock(&home)?;
-        let mut cfg = Config::load(&home, &user)?;
-        cfg.add_share(&home, &user, &dir, None)?;
-        cfg.save(&home)
+        {
+            let _lock = config::lock(&home)?;
+            let mut cfg = Config::load(&home, &user)?;
+            cfg.add_share(&home, &user, &dir, None)?;
+            cfg.save(&home)?;
+        }
+        // En el equipo del hub, compartir una carpeta basta para verla: se empareja consigo mismo.
+        if service::installed("hub") && !home.join("agent.json").exists() {
+            service::remember("agent", true)?;
+            start_agent(pair_here()?);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Abre la web del hub en el navegador. La dirección la decide Rust, nunca la ventana.
+#[tauri::command]
+pub async fn abrir_archivos() -> Answer<()> {
+    blocking(|| {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut child = std::process::Command::new(opener)
+            .arg(url(&local_host()))
+            .spawn()?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
     })
     .await
 }
@@ -314,7 +387,20 @@ pub async fn quitar_carpeta(nombre: String) -> Answer<()> {
     .await
 }
 
+/// Antes de reinstalar o quitar el hub: la IP concreta de `--bind` no se pierde.
+fn remember_bind() -> io::Result<()> {
+    let bind = network_bind();
+    if bind != "0.0.0.0" {
+        let home = config::rede_home()?;
+        config::write_atomic(&home.join(BIND_FILE), bind.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn start(name: &str, network: bool) -> io::Result<()> {
+    if name == "hub" {
+        remember_bind()?;
+    }
     service::install(name, &current()?, &arguments(name, network), false, true)
 }
 
@@ -339,6 +425,9 @@ pub async fn activar(rol: String, encender: bool, red: bool) -> Answer<()> {
             }
             start(&rol, red)
         } else {
+            if rol == "hub" {
+                remember_bind()?;
+            }
             service::uninstall(&rol)
         }
     })
@@ -350,29 +439,25 @@ pub async fn contrasena(texto: String) -> Answer<()> {
     blocking(move || rede_hub::auth::set_password(&config::rede_home()?, &texto)).await
 }
 
-#[derive(Serialize)]
-pub struct Invite {
-    codigo: String,
-    huella: String,
-}
-
+/// El código para que un equipo se una; con la contraseña del hub es todo lo que hace falta.
 #[tauri::command]
-pub async fn invitar() -> Answer<Invite> {
+pub async fn invitar() -> Answer<String> {
     blocking(|| {
         let home = config::rede_home()?;
-        let huella = rede_core::auth::hex(&rede_hub::tls::pin(&home).map_err(|_| {
-            io::Error::new(
-                ErrorKind::NotFound,
-                tr!(
-                    "turn on the hub on this device first",
-                    "primero enciende el hub en este equipo"
-                ),
-            )
-        })?);
-        Ok(Invite {
-            codigo: rede_hub::auth::issue_code(&home)?,
-            huella,
-        })
+        let fail = |msg: String| Err(io::Error::new(ErrorKind::NotFound, msg));
+        if rede_hub::tls::pin(&home).is_err() {
+            return fail(tr!(
+                "turn on the hub on this device first",
+                "primero enciende el hub en este equipo"
+            ));
+        }
+        if !rede_hub::auth::has_password(&home) {
+            return fail(tr!(
+                "set the hub password first",
+                "primero ponle contraseña al hub"
+            ));
+        }
+        rede_hub::auth::issue_code(&home)
     })
     .await
 }

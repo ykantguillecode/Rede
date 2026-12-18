@@ -3,6 +3,7 @@
 
 pub mod auth;
 mod download;
+mod pair;
 pub mod tls;
 
 use auth::{AuthFile, now};
@@ -478,13 +479,21 @@ struct JoinRequest {
 }
 
 /// Un equipo nuevo cambia el código de `rede invite` por su pase.
+fn same_machine(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || rede_core::config::local_ipv4s().contains(&v4),
+        ip => ip.is_loopback(),
+    }
+}
+
 async fn join(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<JoinRequest>,
 ) -> Response {
-    if headers.contains_key(header::ORIGIN) {
+    // Sin contraseña solo se une el propio equipo del hub; desde la red, por `/api/pair`.
+    if headers.contains_key(header::ORIGIN) || !same_machine(peer.ip()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let home = {
@@ -846,6 +855,7 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             }),
         )
         .route("/api/agent", get(agent_ws))
+        .route("/api/pair", get(pair::pair))
         .route("/upload/{req_id}", post(download::upload))
         .route(
             "/api/join",
@@ -1867,5 +1877,16 @@ mod tests {
         for no in ["100.63.0.1", "100.128.0.1", "192.168.1.5", "10.0.0.1"] {
             assert!(!is_tailscale(no.parse().unwrap()), "{no}");
         }
+    }
+}
+
+#[cfg(test)]
+mod same_machine_tests {
+    #[test]
+    fn solo_el_propio_equipo_se_une_sin_contrasena() {
+        for own in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(super::same_machine(own.parse().unwrap()), "{own}");
+        }
+        assert!(!super::same_machine("203.0.113.7".parse().unwrap()));
     }
 }

@@ -6,6 +6,7 @@ let last = "";
 let state = null;
 let openedPairing = false;
 let settingsOpen = false;
+let choice = null;
 let lang = "en";
 let theme = "system";
 const darkSystem = window.matchMedia("(prefers-color-scheme: dark)");
@@ -201,9 +202,24 @@ for (const option of document.querySelectorAll(".opcion")) {
   option.addEventListener("click", () => {
     const hub = option.dataset.hub === "1";
     const agente = option.dataset.agente === "1";
-    act(option, t("preparing"), () => invoke("elegir", { hub: hub, agente: agente }));
+    // El hub pide primero su contraseña, aquí mismo.
+    $("nueva-clave").hidden = !hub;
+    choice = { hub: hub, agente: agente };
+    for (const other of document.querySelectorAll(".opcion"))
+      other.setAttribute("aria-pressed", String(hub && other === option));
+    if (hub) $("f-primera").focus();
+    else act(option, t("preparing"), () => invoke("elegir", choice));
   });
 }
+
+$("nueva-clave").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.target;
+  act(form.querySelector("button"), t("preparing"), async () => {
+    await invoke("elegir", { hub: choice.hub, agente: choice.agente, clave: $("f-primera").value });
+    form.reset();
+  });
+});
 
 $("anadir").addEventListener("click", (e) =>
   act(e.target, "", () => invoke("anadir_carpeta")));
@@ -234,7 +250,7 @@ $("emparejar").addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   const data = {};
-  for (const name of ["codigo", "huella", "direccion", "nombre"]) data[name] = form.elements[name].value;
+  for (const name of ["codigo", "clave", "direccion", "nombre"]) data[name] = form.elements[name].value;
   act(form.querySelector("button"), t("pairing"), async () => {
     const name = await invoke("emparejar", data);
     form.reset();
@@ -263,14 +279,21 @@ $("contrasena").addEventListener("submit", (e) => {
 
 $("invitar").addEventListener("click", (e) =>
   act(e.target, "", async () => {
-    const invite = await invoke("invitar");
-    $("codigo").textContent = invite.codigo;
-    // En grupos de 4 para leerla; al copiarla salen seguidos, sin espacios.
-    const print = $("huella");
-    print.textContent = "";
-    for (const group of invite.huella.match(/.{1,4}/g)) print.appendChild(element("span", "", group));
+    $("codigo").textContent = await invoke("invitar");
     $("invitacion").hidden = false;
   }));
+
+// Sin la API del portapapeles (WebKit antiguo), se copia la selección.
+$("copiar").addEventListener("click", () => {
+  const range = document.createRange();
+  range.selectNodeContents($("codigo"));
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(range);
+  say(document.execCommand("copy") ? t("copied") : "");
+});
+
+$("archivos").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("abrir_archivos")));
 
 $("aqui").addEventListener("click", (e) =>
   act(e.target, t("pairing"), async () => {

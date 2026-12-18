@@ -1,9 +1,12 @@
 //! Agente: mantiene un WebSocket abierto con el hub, le dice que sigue aquí
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
+mod pair;
 mod scan;
 pub mod tls;
 mod upload;
+
+pub use pair::{pair, pair_found};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -11,7 +14,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
-use rede_core::discover::Found;
+use rede_core::discover::{self, Found, Kind};
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
@@ -136,64 +139,19 @@ pub async fn join(
         ));
     }
     let token = request_token(&host, seen, &name, code).await?;
-    // El bloqueo va después de la petición: si hub y agente comparten carpeta, el hub necesita el suyo.
-    let _lock = config::lock(home)?;
-    let key = serde_json::to_vec(&Key {
-        hub: host,
-        token,
-        hub_pin: hex(&seen),
-    })?;
-    write_atomic(&home.join("agent.json"), &key)?;
+    save_key(home, host, token, &seen)?;
     Ok(name)
 }
 
-/// ¿La huella que ha dado la persona es la del hub que contesta? Entera, o (solo si la dirección la
-/// puso ella) sus últimos 16 caracteres o más: con menos se puede fabricar una que coincida.
-pub fn pin_matches(typed: &str, seen: &str, full_only: bool) -> bool {
-    let typed = typed.trim().to_ascii_lowercase();
-    if full_only {
-        typed.len() == 64 && typed == seen
-    } else {
-        typed.len() >= 16 && seen.ends_with(&typed)
-    }
-}
-
-/// Sin dirección: prueba los hubs encontrados en la red y solo el de la huella dada recibe el código.
-/// Cualquiera puede anunciarse, así que aquí no vale dejar que alguien elija de una lista.
-pub async fn join_found(
-    home: &Path,
-    hubs: &[Found],
-    name: Option<String>,
-    code: &str,
-    pin: &str,
-) -> io::Result<String> {
-    let mut last = tr!(
-        "none found (firewall?)",
-        "no aparece ninguno (¿cortafuegos?)"
-    );
-    for hub in hubs {
-        let addr = hub.addr.to_string();
-        let mut ours = false;
-        let confirm = |seen: &str| {
-            ours = pin_matches(pin, seen, true);
-            ours
-        };
-        let attempt = join(home, &addr, name.clone(), code, confirm);
-        match timeout(Duration::from_secs(15), attempt).await {
-            Ok(Ok(name)) => return Ok(name),
-            // Era el hub bueno y ha fallado otra cosa (código caducado...): no seguir probando.
-            Ok(Err(e)) if ours => return Err(e),
-            Ok(Err(e)) => last = format!("{addr}: {e}"),
-            Err(_) => last = tr!("{addr}: no answer", "{addr}: no contesta"),
-        }
-    }
-    Err(io::Error::new(
-        ErrorKind::NotFound,
-        tr!(
-            "no hub with that fingerprint; {last}. Try typing its address",
-            "no encuentro el hub con esa huella; {last}. Prueba escribiendo su dirección"
-        ),
-    ))
+fn save_key(home: &Path, hub: String, token: String, pin: &[u8; 32]) -> io::Result<()> {
+    // El bloqueo va después de la petición: si hub y agente comparten carpeta, el hub necesita el suyo.
+    let _lock = config::lock(home)?;
+    let key = serde_json::to_vec(&Key {
+        hub,
+        token,
+        hub_pin: hex(pin),
+    })?;
+    write_atomic(&home.join("agent.json"), &key)
 }
 
 async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io::Result<String> {
@@ -401,8 +359,13 @@ async fn connect_loop(
     };
     // Uno para todas las conexiones: una reconexión no reinicia la cuenta de subidas.
     let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
-    let url = ws_url(&hub);
+    // La dirección guardada no se toca: si el hub cambia de IP se le busca, pero quien emparejó por
+    // Tailscale no debe quedarse con la de casa.
+    let saved = hub;
+    let mut hub = saved.clone();
+    let mut failures = 0u32;
     loop {
+        let url = ws_url(&hub);
         // El hub solo nos manda órdenes cortas: no hay por qué aceptar mensajes grandes.
         let limits = WebSocketConfig::default()
             .max_message_size(Some(1 << 20))
@@ -429,6 +392,7 @@ async fn connect_loop(
         };
         match timeout(Duration::from_secs(10), connected).await {
             Ok(Ok((ws, _))) => {
+                failures = 0;
                 say(tr!("connected to {url}", "conectado a {url}"));
                 let started = Instant::now();
                 let reason = session(
@@ -471,10 +435,39 @@ async fn connect_loop(
                 "el hub no responde en {url}. Sigo intentándolo"
             )),
         }
+        // Tres fallos seguidos: se prueba otra dirección (la de la red, o de vuelta la guardada).
+        failures += 1;
+        if failures >= 3 {
+            failures = 0;
+            hub = match find(pin).await {
+                Some(found) if hub == saved => found,
+                _ => saved.clone(),
+            };
+        }
         // Espera creciente (1, 2, 4, 8, 10 s).
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(10);
     }
+}
+
+async fn find(pin: [u8; 32]) -> Option<String> {
+    let found = tokio::task::spawn_blocking(|| discover::browse(Kind::Hub, Duration::from_secs(3)))
+        .await
+        .ok()?
+        .ok()?;
+    relocate(&found, pin).await
+}
+
+/// De los hubs anunciados, el que tenga la clave fijada al emparejar. Ningún otro vale.
+pub async fn relocate(hubs: &[Found], pin: [u8; 32]) -> Option<String> {
+    for hub in hubs {
+        let addr = hub.addr.to_string();
+        let tried = timeout(Duration::from_secs(5), tls::connect(&addr, Some(pin))).await;
+        if matches!(tried, Ok(Ok(_))) {
+            return Some(addr);
+        }
+    }
+    None
 }
 
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
@@ -619,24 +612,5 @@ mod tests {
         let e = read_key(t.path()).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NotFound);
         assert!(e.to_string().contains("rede join"), "{e}");
-    }
-}
-
-#[cfg(test)]
-mod pin_tests {
-    use super::pin_matches;
-
-    #[test]
-    fn la_huella_se_acepta_entera_o_por_su_final_largo() {
-        let seen = format!("{}{}", "a".repeat(48), "0123456789abcdef");
-        assert!(pin_matches(&seen.to_uppercase(), &seen, true));
-        assert!(!pin_matches("0123456789abcdef", &seen, true));
-        assert!(pin_matches(" 0123456789ABCDEF ", &seen, false));
-        assert!(
-            !pin_matches("123456789abcdef", &seen, false),
-            "15 no bastan"
-        );
-        assert!(!pin_matches("0123456789abcdee", &seen, false));
-        assert!(!pin_matches("", &seen, false));
     }
 }

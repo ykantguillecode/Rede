@@ -180,3 +180,13 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - Paleta #5603AD / #8367C7 / #B3E9C7 / #C2F8CB / #F0FFF1, fuente Inter incluida (OFL), logo en
   `crates/rede-app/web/logo.svg` (los iconos salen de él con `cargo tauri icon`).
 
+
+## Unirse con código y contraseña (hecho)
+
+- `rede join` (o el formulario de la app) pide el código de `rede invite` y la contraseña del hub. Sin huella.
+  Por debajo es PAKE (SPAKE2, `/api/pair`). `spake2` 0.4 no tiene auditoría externa.
+- La vía antigua (`--fingerprint`, `/api/join`), solo código, se acepta únicamente desde el propio equipo del hub.
+- En la app: elegir «hub» pide la contraseña y lo abre a la red de casa; «Ver archivos» abre la web; añadir una
+  carpeta en el equipo del hub lo empareja solo. Se conserva el `--bind` que ya tuviera.
+- El agente, tras tres fallos, busca el hub por mDNS (solo vale la clave fijada) sin reescribir `agent.json`.
+- Sin probar: emparejar entre dos máquinas reales, el icono en la Raspberry, «Ver archivos» en macOS.

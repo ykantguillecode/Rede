@@ -12,6 +12,7 @@ rpassword = "7.5.5"
 tokio = { version = "1.54.2", features = ["rt"] }
 
 [dev-dependencies]
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["rt", "macros", "net", "time", "sync", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

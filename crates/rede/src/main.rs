@@ -88,14 +88,14 @@ enum Cmd {
     Devices,
     /// (On the hub) Forget a device: it is disconnected and hidden
     Forget { name: String },
-    /// Pair this device with a hub, using the code from `rede invite`
+    /// Pair this device with a hub: asks for the code from `rede invite` and the hub password
     Join {
-        /// Hub address, e.g. 192.168.1.50:7070. Without it (needs --fingerprint) the local network is searched
+        /// Hub address, e.g. 192.168.1.50:7070. Without it the local network is searched
         hub: Option<String>,
         /// Name of this device (default: its hostname)
         #[arg(long)]
         name: Option<String>,
-        /// Hub fingerprint (shown by `rede invite`). Asked for if missing
+        /// Only on the hub device itself: pair with code and fingerprint, no password
         #[arg(long)]
         fingerprint: Option<String>,
         /// Do not start the agent afterwards nor add it to startup
@@ -186,8 +186,8 @@ fn discover_all(home: &std::path::Path) -> io::Result<()> {
     println!(
         "{}",
         tr!(
-            "Found is not trusted: pairing still asks for code and fingerprint.",
-            "Encontrar no es confiar: emparejar sigue pidiendo código y huella."
+            "Found is not trusted: pairing checks the code before sending the password.",
+            "Encontrar no es confiar: al emparejar se comprueba el código antes de enviar la contraseña."
         )
     );
     Ok(())
@@ -319,21 +319,30 @@ fn run(cmd: Cmd) -> io::Result<()> {
                     "Código: {code}  (vale 10 minutos y un solo uso)"
                 )
             );
+            println!(
+                "{}",
+                tr!(
+                    "On the other device: rede join   (it asks for this code and the hub password)",
+                    "En el otro equipo: rede join   (pide este código y la contraseña del hub)"
+                )
+            );
+            println!(
+                "{}",
+                tr!(
+                    "If it does not find the hub: rede join <hub-address>:7070",
+                    "Si no encuentra el hub solo: rede join <dirección-del-hub>:7070"
+                )
+            );
+            if !rede_hub::auth::has_password(&home) {
+                println!(
+                    "{}",
+                    tr!(
+                        "First set the hub password: rede password",
+                        "Antes ponle contraseña al hub: rede password"
+                    )
+                );
+            }
             println!("{}", tr!("Hub fingerprint: {pin}", "Huella del hub: {pin}"));
-            println!(
-                "{}",
-                tr!(
-                    "On the other device: rede join --fingerprint {pin}",
-                    "En el otro equipo: rede join --fingerprint {pin}"
-                )
-            );
-            println!(
-                "{}",
-                tr!(
-                    "If it does not find it: rede join <hub-address>:7070 --fingerprint {pin}",
-                    "Si no lo encuentra solo: rede join <dirección-del-hub>:7070 --fingerprint {pin}"
-                )
-            );
             return Ok(());
         }
         Cmd::Devices => {
@@ -392,16 +401,7 @@ fn run(cmd: Cmd) -> io::Result<()> {
                     println!("{}", tr!("Now run: rede agent", "Ahora: rede agent"));
                 }
             };
-            let Some(hub) = hub else {
-                let Some(pin) = fingerprint else {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        tr!(
-                            "without an address you need --fingerprint: use the line `rede invite` shows on the hub",
-                            "sin dirección hace falta --fingerprint: usa la línea que muestra `rede invite` en el hub"
-                        ),
-                    ));
-                };
+            let search = || {
                 eprintln!(
                     "{}",
                     tr!(
@@ -419,32 +419,44 @@ fn run(cmd: Cmd) -> io::Result<()> {
                         ),
                     ));
                 }
-                let code = ask(&tr!(
-                    "Code from `rede invite`: ",
-                    "Código que te dio `rede invite`: "
-                ))?;
-                return run_async(async {
-                    done(rede_agent::join_found(&home, &hubs, name, &code, &pin).await?);
-                    Ok(())
-                });
+                Ok(hubs)
             };
             let code = ask(&tr!(
                 "Code from `rede invite`: ",
                 "Código que te dio `rede invite`: "
             ))?;
-            let confirm = |seen: &str| match &fingerprint {
-                Some(f) => rede_agent::pin_matches(f, seen, true),
-                None if io::stdin().is_terminal() => {
-                    // Teclear la huella evita aceptarla pulsando "s" sin leerla. No se enseña la que ve
-                    // este equipo para que no se copie de ahí, y 16 caracteres no se pueden falsificar.
-                    ask(&tr!("Type the last 16 characters of the fingerprint `rede invite` shows on the hub: ", "Escribe los 16 últimos caracteres de la huella que muestra `rede invite` en el hub: "))
-                        .is_ok_and(|a| rede_agent::pin_matches(&a, seen, false))
-                }
-                None => false,
+            // Con huella, como siempre; sin ella, con la contraseña del hub.
+            let Some(pin) = fingerprint else {
+                let password = secret(&tr!("Hub password: ", "Contraseña del hub: "))?;
+                return match hub {
+                    Some(hub) => run_async(async {
+                        done(rede_agent::pair(&home, &hub, name, &code, &password).await?);
+                        Ok(())
+                    }),
+                    None => {
+                        let hubs = search()?;
+                        run_async(async {
+                            done(
+                                rede_agent::pair_found(&home, &hubs, name, &code, &password)
+                                    .await?,
+                            );
+                            Ok(())
+                        })
+                    }
+                };
+            };
+            let Some(hub) = hub else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    tr!(
+                        "--fingerprint only works on the hub device: rede join localhost:7070 --fingerprint ...",
+                        "--fingerprint solo vale en el equipo del hub: rede join localhost:7070 --fingerprint ..."
+                    ),
+                ));
             };
             return run_async(async {
-                let name = rede_agent::join(&home, &hub, name, &code, confirm).await?;
-                done(name);
+                let confirm = |seen: &str| pin.trim().eq_ignore_ascii_case(seen);
+                done(rede_agent::join(&home, &hub, name, &code, confirm).await?);
                 Ok(())
             });
         }
