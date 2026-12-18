@@ -67,8 +67,10 @@ fn etag(meta: &std::fs::Metadata) -> String {
         .map_or(0, |d| d.as_nanos());
     #[cfg(unix)]
     let file = std::os::unix::fs::MetadataExt::ino(meta);
-    #[cfg(not(unix))]
-    let file = 0u64;
+    // En Windows std no da un identificador del archivo: la fecha de creación distingue dos copias
+    // que conservan tamaño y fecha de modificación.
+    #[cfg(windows)]
+    let file = std::os::windows::fs::MetadataExt::creation_time(meta);
     format!("\"{:x}-{modified:x}-{file:x}\"", meta.len())
 }
 

@@ -133,7 +133,7 @@ pub(crate) async fn download(
             share,
             path: path.clone(),
             range,
-            if_range,
+            if_range: if_range.clone(),
         };
         if orders.try_send(HubMsg::Fetch(fetch)).is_err() {
             hub.pending.remove(&req_id);
@@ -148,6 +148,17 @@ pub(crate) async fn download(
         )
             .into_response();
     };
+    // Un agente anterior ignora el If-Range pero cumple el Range: ese trozo puede ser de otra
+    // versión del archivo, y pegarlo lo estropearía.
+    if res.status() == StatusCode::PARTIAL_CONTENT
+        && if_range.is_some_and(|tag| {
+            res.headers()
+                .get(header::ETAG)
+                .is_none_or(|got| got.as_bytes() != tag.as_bytes())
+        })
+    {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let h = res.headers_mut();
     for (name, value) in [
         (

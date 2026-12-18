@@ -6,13 +6,14 @@ use crate::llavero;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
-use rede_core::incoming::{clean_name, place};
+use rede_core::incoming::{clean_name, mark_downloaded, place};
 use rede_core::protocol::{self, DeviceView};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
 use rede_core::tr;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -171,9 +172,10 @@ pub async fn entrar_guardada(sesion: State<'_, Sesion>) -> Answer<bool> {
 #[tauri::command]
 pub async fn salir(sesion: State<'_, Sesion>) -> Answer<()> {
     if let Some(entrada) = sesion.current() {
-        sesion.set(None);
+        // Primero se olvida: si no, el repintado podría volver a entrar mientras tanto.
         let pin = entrada.target.pin;
         keychain(move || llavero::forget(&pin)).await?;
+        sesion.set(None);
         // Si el hub no contesta, aquí la sesión ya está olvidada.
         let _ = web::logout(&entrada.target, &entrada.cookie).await;
     }
@@ -410,6 +412,7 @@ pub async fn descargar(
     })
     .await
     .map_err(|e| sesion.failed(e))?;
+    mark_downloaded(&to);
     let shown = config::display_path(&to);
     if let Ok(mut last) = sesion.ultima.lock() {
         *last = Some(to);
@@ -512,8 +515,12 @@ async fn fetch_into(
     }
     // Se baja a un nombre propio y fijo (así se reanuda) y se coloca sin pisar.
     let short: String = name.chars().take(40).collect();
-    let staging = dir.join(format!(".{short}-{size}.rede"));
+    // Con la dirección entera resumida: dos archivos parecidos no comparten temporal.
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    let staging = dir.join(format!(".{short}-{:x}.rede", hasher.finish()));
     web::download(&entrada.target, &entrada.cookie, url, &staging, |_| {}).await?;
+    mark_downloaded(&staging);
     place(&staging, &dir, &name)?;
     Ok(true)
 }

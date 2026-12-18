@@ -398,12 +398,18 @@ async fn attempt(
     let mut options = tokio::fs::OpenOptions::new();
     if resumed {
         options.append(true);
+        // Tampoco si lo han cambiado por un enlace después de mirarlo.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
     } else {
         discard();
         // `create_new` no sigue un enlace que alguien haya dejado con ese nombre.
         options.write(true).create_new(true);
         if !etag.is_empty() {
-            tokio::fs::write(&note, &etag).await?;
+            let mut new = tokio::fs::OpenOptions::new();
+            let mut saved = new.write(true).create_new(true).open(&note).await?;
+            saved.write_all(etag.as_bytes()).await?;
+            saved.flush().await?;
         }
     }
     let mut file = options.open(&part).await?;
