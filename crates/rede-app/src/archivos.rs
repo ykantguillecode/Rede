@@ -2,6 +2,7 @@
 //! descarga por las mismas rutas. La cookie vive solo en memoria y nunca llega a la ventana.
 
 use crate::commands::local_addr;
+use crate::llavero;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
@@ -94,17 +95,17 @@ impl Sesion {
     }
 }
 
-#[tauri::command]
-pub async fn entrar(sesion: State<'_, Sesion>, clave: String) -> Answer<()> {
-    let target = destino().map_err(|e| e.to_string())?.ok_or_else(|| {
+fn current_target() -> Answer<Target> {
+    destino().map_err(|e| e.to_string())?.ok_or_else(|| {
         tr!(
             "pair this device with a hub first",
             "primero empareja este equipo con un hub"
         )
-    })?;
-    let cookie = web::login(&target, &clave)
-        .await
-        .map_err(|e| e.to_string())?;
+    })
+}
+
+async fn open_session(sesion: &Sesion, target: Target, clave: &str) -> io::Result<()> {
+    let cookie = web::login(&target, clave).await?;
     sesion.set(Some(Entrada {
         target,
         cookie,
@@ -113,10 +114,66 @@ pub async fn entrar(sesion: State<'_, Sesion>, clave: String) -> Answer<()> {
     Ok(())
 }
 
+/// El llavero espera (puede pedir desbloquearse): en otro hilo.
+async fn keychain<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Answer<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Devuelve un aviso si se ha entrado pero no se ha podido recordar la contraseña.
+#[tauri::command]
+pub async fn entrar(sesion: State<'_, Sesion>, clave: String, recordar: bool) -> Answer<String> {
+    let target = current_target()?;
+    let pin = target.pin;
+    open_session(&sesion, target, &clave)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !recordar {
+        keychain(move || llavero::forget(&pin)).await?;
+        return Ok(String::new());
+    }
+    let saved = keychain(move || llavero::save(&pin, &clave)).await?;
+    Ok(saved.map_or_else(
+        |e| {
+            tr!(
+                "Signed in, but the password could not be saved: {e}",
+                "Has entrado, pero no he podido guardar la contraseña: {e}"
+            )
+        },
+        |()| String::new(),
+    ))
+}
+
+/// Entra con la contraseña recordada, si la hay. `false`: hay que pedirla.
+#[tauri::command]
+pub async fn entrar_guardada(sesion: State<'_, Sesion>) -> Answer<bool> {
+    let Ok(target) = current_target() else {
+        return Ok(false);
+    };
+    let pin = target.pin;
+    let Some(clave) = keychain(move || llavero::read(&pin)).await? else {
+        return Ok(false);
+    };
+    match open_session(&sesion, target, &clave).await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // La han cambiado en el hub: la guardada ya no vale.
+            if e.kind() == ErrorKind::PermissionDenied {
+                keychain(move || llavero::forget(&pin)).await?;
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Salir también olvida la contraseña recordada: si no, se volvería a entrar solo.
 #[tauri::command]
 pub async fn salir(sesion: State<'_, Sesion>) -> Answer<()> {
     if let Some(entrada) = sesion.current() {
         sesion.set(None);
+        let pin = entrada.target.pin;
+        keychain(move || llavero::forget(&pin)).await?;
         // Si el hub no contesta, aquí la sesión ya está olvidada.
         let _ = web::logout(&entrada.target, &entrada.cookie).await;
     }

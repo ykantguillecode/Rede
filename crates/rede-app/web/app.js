@@ -542,12 +542,21 @@ function paintRows(listing) {
   $("nota").textContent = note;
 }
 
+let tried = false;
+
 // Pide lo que se está mirando y redibuja solo si cambió, para no perder el foco ni un clic.
 async function explore() {
   if (!state || vista !== "archivos" || document.hidden) return;
   const mine = ++visit;
   try {
-    const found = await invoke("equipos_hub");
+    let found = await invoke("equipos_hub");
+    // Con la contraseña recordada se entra solo. Un intento hasta que vuelva a haber sesión, para
+    // no insistir contra un hub que la rechaza.
+    if (found === null && !tried) {
+      tried = true;
+      if (await invoke("entrar_guardada")) found = await invoke("equipos_hub");
+    }
+    if (found !== null) tried = false;
     if (mine !== visit) return;
     devices = found;
     const hubless = found === null && !state.hub_emparejado && !state.hub.instalado;
@@ -660,9 +669,10 @@ $("entrar").addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   act(form.querySelector("button"), t("signingIn"), async () => {
-    await invoke("entrar", { clave: $("f-entrar").value });
+    const warning = await invoke("entrar", { clave: $("f-entrar").value, recordar: $("recordar").checked });
     form.reset();
     await explore();
+    if (warning) say(warning, true);
   });
 });
 setInterval(explore, 10000);

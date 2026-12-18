@@ -5,6 +5,7 @@
 
 mod archivos;
 mod commands;
+mod llavero;
 
 use rede_core::config;
 use rede_core::service::{HubArgs, Role};
@@ -105,6 +106,7 @@ fn window() -> io::Result<()> {
             commands::bandeja,
             commands::abrir_bandeja,
             archivos::entrar,
+            archivos::entrar_guardada,
             archivos::salir,
             archivos::equipos_hub,
             archivos::listar,
