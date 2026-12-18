@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "rede"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "rede-agent",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "rede-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "rede-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "keyring",
  "rede-agent",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "rede-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "rede-hub"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",

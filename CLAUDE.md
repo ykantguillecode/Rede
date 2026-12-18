@@ -64,7 +64,8 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
   contraseña (`/api/join`, `--fingerprint`) solo se acepta desde el propio equipo del hub.
 - **Todo texto que vea el usuario va en inglés (por defecto) y español de España**: `tr!(en, es)` en Rust,
   `web/i18n.js` en la app. La ayuda de `--help` es solo en inglés.
-- **v1 es de solo lectura.**
+- **Solo lectura, salvo la bandeja de entrada** (enviar archivos entre equipos): apagada por defecto, la carpeta la
+  elige quien recibe, quien envía nunca elige ruta, y no se sobrescribe, borra ni ejecuta nada.
 - **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.
 
 ## Plataformas

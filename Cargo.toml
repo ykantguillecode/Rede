@@ -4,6 +4,9 @@ members = ["crates/*"]
 # La app gráfica (rede-app) queda fuera de `cargo build`/`test` a secas: tarda bastante más en compilar.
 default-members = ["crates/rede", "crates/rede-agent", "crates/rede-core", "crates/rede-hub"]
 
+[workspace.package]
+version = "0.2.0"
+
 # Sin esto, los tests que comprueban contraseñas tardarían segundos cada uno.
 [profile.dev.package.argon2]
 opt-level = 3

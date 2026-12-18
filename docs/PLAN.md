@@ -101,6 +101,20 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
       Aceptado: la dirección de un hub listado, escrita a mano, admite 16 caracteres de huella (64 bits no se falsifican).
       El servicio apunta al binario de la app: si se borra `target/` (`cargo clean`), deja de arrancar.
 
+## Versión 0.2.0 (hecho)
+
+- [x] **Enviar archivos a otro equipo**: en el que recibe, `rede inbox <carpeta>` (o «Recibir archivos» en la app); desde
+      otro, `rede send <equipo> <archivos>`, el botón «Enviar archivos…» de la app o el de la web. Pasa en directo por
+      el hub, sin guardarse en él: los dos tienen que estar encendidos, y no hay envío de carpetas ni reanudación.
+- [x] **Buscador** en la app, en todos los equipos.
+- [x] **Reanudar descargas** cortadas (ETag + If-Range): deja `archivo.part` y `archivo.part.etag` hasta terminar.
+- [x] **Descargar varios archivos y carpetas** desde la app, de uno en uno. Los que ya están (mismo nombre y tamaño) se saltan.
+- [x] **Recordar la contraseña del hub** en el llavero del sistema (solo la app). «Salir» la olvida.
+- Para recibir, el equipo necesita Rede 0.2.0; `~/Library` de macOS ya no se puede compartir (ni iCloud Drive, que vive dentro).
+- Sin probar: entre dos máquinas reales; el llavero (`cargo test -p rede-app -- --ignored`) en los tres sistemas; los
+  diálogos de elegir archivos y carpetas en WebKitGTK y Big Sur; la marca de cuarentena en macOS y Windows; carpetas
+  enormes; convivencia con binarios 0.1.0.
+
 ## Notas para fases futuras (de las revisiones de seguridad)
 
 - `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
@@ -133,7 +147,6 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - **QUIC (`quinn`)**: demasiados conceptos a la vez para empezar.
 - **iroh**: muy interesante para agente↔hub, pero el navegador del móvil no lo habla. Candidato a v2.
 - **Go**: encajaría bien, pero desde Go 1.25 no funciona en Big Sur. Rust sí.
-- **Enviar archivos de un equipo a otro**: exige que los agentes escriban en disco. La v1 es solo lectura.
 
 ## Sin comprobar
 
