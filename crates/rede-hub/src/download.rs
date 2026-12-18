@@ -8,7 +8,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use rede_core::auth::{hex, random_bytes};
 use rede_core::protocol::{Fetch, HubMsg};
+use rede_core::protocol::{STATUS_HEADER, UPLOAD_STATUSES};
 use rede_core::tr;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
@@ -27,13 +29,6 @@ pub(crate) struct Pending {
     tx: oneshot::Sender<Response>,
     /// Plaza de descarga. Viaja con la respuesta y se libera cuando esta termina.
     slot: OwnedSemaphorePermit,
-}
-
-/// Aleatorio de 128 bits: quien lo adivinase podría colar otro archivo en la descarga.
-fn request_id() -> Option<String> {
-    let mut buf = [0u8; 16];
-    getrandom::fill(&mut buf).ok()?;
-    Some(format!("{:032x}", u128::from_ne_bytes(buf)))
 }
 
 fn disposition(path: &str) -> HeaderValue {
@@ -91,7 +86,7 @@ pub(crate) async fn download(
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() <= 100)
         .map(str::to_owned);
-    let Some(req_id) = request_id() else {
+    let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let (tx, rx) = oneshot::channel();
@@ -201,9 +196,9 @@ pub(crate) async fn upload(
     // la suelta cuando esto se rinde (STALL), no cuando muere su conexión TCP.
     let _slot = slot;
     let status = headers
-        .get("x-rede-status")
+        .get(STATUS_HEADER)
         .and_then(|v| v.to_str().ok()?.parse::<u16>().ok())
-        .filter(|s| [200, 206, 403, 404, 416, 503].contains(s))
+        .filter(|s| UPLOAD_STATUSES.contains(s))
         .and_then(|s| StatusCode::from_u16(s).ok());
     let length = headers
         .get(header::CONTENT_LENGTH)

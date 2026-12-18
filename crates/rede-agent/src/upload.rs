@@ -9,6 +9,7 @@ use hyper_util::rt::TokioIo;
 use rede_core::config::Config;
 use rede_core::path::safe_open;
 use rede_core::protocol::Fetch;
+use rede_core::protocol::{STATUS_HEADER, UPLOAD_PATH};
 use rede_core::tr;
 use std::error::Error;
 use std::fs::File;
@@ -64,12 +65,19 @@ struct Answer {
     file: Option<(File, u64)>,
 }
 
-fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> Answer {
-    let refuse = |status, content_range| Answer {
-        status,
-        content_range,
-        file: None,
-    };
+impl Answer {
+    fn refused(status: u16, content_range: Option<String>) -> Self {
+        Answer {
+            status,
+            content_range,
+            file: None,
+        }
+    }
+}
+
+/// La respuesta al pedido y la carpeta de la que sale, para vigilar que siga compartida.
+fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<PathBuf>) {
+    let refuse = |status, content_range| (Answer::refused(status, content_range), None);
     // Se lee la config de ahora, no el índice: así `unshare` corta al momento.
     let config = match Config::load(home, user_home) {
         Ok(c) => c,
@@ -93,13 +101,13 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> Answer {
         Err(_) => return refuse(404, None),
     };
     let size = meta.len();
-    match parse_range(fetch.range.as_deref(), size) {
+    let answer = match parse_range(fetch.range.as_deref(), size) {
         Range::Full => Answer {
             status: 200,
             content_range: None,
             file: Some((file, size)),
         },
-        Range::Unsatisfiable => refuse(416, Some(format!("bytes */{size}"))),
+        Range::Unsatisfiable => Answer::refused(416, Some(format!("bytes */{size}"))),
         Range::Part(first, last) => {
             if file.seek(SeekFrom::Start(first)).is_err() {
                 return refuse(404, None);
@@ -110,7 +118,8 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> Answer {
                 file: Some((file, last - first + 1)),
             }
         }
-    }
+    };
+    (answer, Some(root.clone()))
 }
 
 fn body_of(
@@ -174,24 +183,16 @@ async fn send(
     if fetch.req_id.is_empty() || !fetch.req_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(tr!("invalid request number", "número de pedido no válido").into());
     }
-    let uri = format!("/upload/{}", fetch.req_id);
+    let uri = format!("{UPLOAD_PATH}/{}", fetch.req_id);
     let share = fetch.share.clone();
     let (h, u) = (home.clone(), user_home.clone());
     let (answer, root) = tokio::task::spawn_blocking(move || {
-        let root = Config::load(&h, &u)
-            .ok()
-            .and_then(|c| c.shares.get(&fetch.share).cloned());
         // Si ya hay demasiadas subidas, ni se abre el archivo: el hub recibe un 503.
-        let answer = if has_room {
+        if has_room {
             prepare(&h, &u, &fetch)
         } else {
-            Answer {
-                status: 503,
-                content_range: None,
-                file: None,
-            }
-        };
-        (answer, root)
+            (Answer::refused(503, None), None)
+        }
     })
     .await?;
     // La misma carpeta con el mismo nombre: reutilizar el nombre para otra también corta.
@@ -203,7 +204,7 @@ async fn send(
         .header("host", host)
         .header("authorization", format!("Bearer {token}"))
         .header("content-length", length)
-        .header("x-rede-status", answer.status);
+        .header(STATUS_HEADER, answer.status);
     if let Some(range) = &answer.content_range {
         request = request.header("content-range", range);
     }

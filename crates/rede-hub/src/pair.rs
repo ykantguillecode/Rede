@@ -8,6 +8,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rede_core::pake::{self, Msg};
+use rede_core::protocol::MAX_PAIR;
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::timeout;
 
@@ -25,8 +26,8 @@ pub(crate) async fn pair(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     upgrade
-        .max_message_size(4096)
-        .max_frame_size(4096)
+        .max_message_size(MAX_PAIR)
+        .max_frame_size(MAX_PAIR)
         .on_upgrade(move |mut ws| async move {
             let _slot = slot;
             let _ = timeout(FORM_WAIT, async {

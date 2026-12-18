@@ -5,15 +5,15 @@
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::http::StatusCode;
-use rede_core::auth::{from_hex32, random_bytes, random_hex32, same, sha256, sha256_hex};
+use rede_core::auth::{from_hex32, hex, random_bytes, random_hex32, same, sha256_hex};
 use rede_core::config::{self, validate_name, write_atomic};
-use rede_core::pake::normalize;
+use rede_core::pake;
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const FILE: &str = "hub-auth.json";
 // Sin 0, O, 1, I ni L: no se confunden al teclearlos. 31 letras, 8 posiciones: unos 40 bits.
@@ -117,7 +117,7 @@ pub fn issue_code(home: &Path) -> io::Result<String> {
     chars.truncate(8);
     update(home, |a| {
         a.code = Some(Code {
-            sha256: sha256_hex(&chars),
+            sha256: hex(&pake::secret(&chars)),
             expires: now() + CODE_LIFE,
             tries: 0,
         });
@@ -168,7 +168,7 @@ pub(crate) fn redeem(
     if read(home)?.code.is_none() {
         return Ok(Err(StatusCode::FORBIDDEN));
     }
-    let given = sha256(&normalize(code));
+    let given = pake::secret(code);
     let result = update(home, |a| {
         let Some(c) = a.code.as_mut() else {
             return Ok(Err(StatusCode::FORBIDDEN));
@@ -209,9 +209,18 @@ fn grant(a: &mut AuthFile, name: &str) -> io::Result<Result<String, StatusCode>>
     Ok(Ok(token))
 }
 
+/// Dónde guarda el hub lo que sabe de cada equipo.
+pub(crate) fn devices_dir(home: &Path) -> PathBuf {
+    home.join("devices")
+}
+
+pub(crate) fn index_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
 /// Un índice viejo de un equipo con el mismo nombre no debe aparecer como suyo.
 fn forget_index(home: &Path, name: &str) {
-    let _ = fs::remove_file(home.join("devices").join(format!("{name}.json")));
+    let _ = fs::remove_file(index_file(&devices_dir(home), name));
 }
 
 /// Para `/api/pair`: cuenta un intento contra el código vigente y devuelve su huella.

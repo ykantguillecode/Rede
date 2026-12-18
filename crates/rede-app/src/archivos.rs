@@ -5,10 +5,11 @@ use crate::commands::local_addr;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
+use rede_core::protocol::{self, DeviceView};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
 use rede_core::tr;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -116,14 +117,6 @@ pub async fn salir(sesion: State<'_, Sesion>) -> Answer<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct Device {
-    name: String,
-    online: bool,
-    last_seen: u64,
-    shares: BTreeMap<String, usize>,
-}
-
 #[derive(Serialize)]
 pub struct EquipoVista {
     nombre: String,
@@ -144,15 +137,21 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoV
         sesion.set(None);
         return Ok(None);
     }
-    let devices: Vec<Device> =
-        match web::get_json(&entrada.target, &entrada.cookie, "/api/devices", MAX_JSON).await {
-            Ok(d) => d,
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                sesion.set(None);
-                return Ok(None);
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+    let devices: Vec<DeviceView> = match web::get_json(
+        &entrada.target,
+        &entrada.cookie,
+        protocol::DEVICES_PATH,
+        MAX_JSON,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            sesion.set(None);
+            return Ok(None);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(Some(
         devices
             .into_iter()
@@ -225,7 +224,7 @@ pub async fn listar(
     let shares = match cached {
         Some(shares) => shares,
         None => {
-            let path = format!("/api/files/{}", web::encode(&equipo));
+            let path = format!("{}/{}", protocol::FILES_PATH, web::encode(&equipo));
             let shares: Shares = web::get_json(&entrada.target, &entrada.cookie, &path, MAX_JSON)
                 .await
                 .map_err(|e| sesion.failed(e))?;

@@ -17,7 +17,7 @@ use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
 use rede_core::device::{self, Key};
 use rede_core::discover::{self, Found, Kind};
-use rede_core::protocol::{AgentMsg, HubMsg, Shares};
+use rede_core::protocol::{self, AgentMsg, DEAD_AFTER, HubMsg, Shares};
 use rede_core::tr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,6 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 const EVERY: Duration = Duration::from_secs(10);
-const DEAD_AFTER: Duration = Duration::from_secs(35);
 /// Silencio que se espera tras un aviso de cambio antes de reescanear.
 const SETTLE: Duration = Duration::from_millis(400);
 /// Subidas a la vez. El hub ya limita el total; esto protege a este equipo.
@@ -65,8 +64,18 @@ fn host_port(addr: &str) -> &str {
         .unwrap_or(addr)
 }
 
+/// El nombre con el que presentarse (por defecto, el del equipo) y el `host:puerto` del hub.
+fn target(hub: &str, name: Option<String>) -> io::Result<(String, String)> {
+    let name = match name {
+        Some(n) => n,
+        None => config::hostname()?,
+    };
+    validate_name(&name)?;
+    Ok((name, host_port(hub).to_owned()))
+}
+
 fn ws_url(addr: &str) -> String {
-    format!("wss://{}/api/agent", host_port(addr))
+    format!("wss://{}{}", host_port(addr), protocol::AGENT_PATH)
 }
 
 /// Empareja este equipo con un hub: cambia el código de `rede invite` por un pase y lo guarda.
@@ -78,12 +87,7 @@ pub async fn join(
     code: &str,
     confirm: impl FnOnce(&str) -> bool,
 ) -> io::Result<String> {
-    let name = match name {
-        Some(n) => n,
-        None => config::hostname()?,
-    };
-    validate_name(&name)?;
-    let host = host_port(hub).to_owned();
+    let (name, host) = target(hub, name)?;
     // Primero se mira QUIÉN contesta, y solo si es el hub esperado se le manda el código.
     let (probe, seen) = tls::connect(&host, None).await?;
     drop(probe);
@@ -120,7 +124,7 @@ async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io:
             .await
             .map_err(|e| other(&e))?;
     tokio::spawn(connection);
-    let request = hyper::Request::post("/api/join")
+    let request = hyper::Request::post(protocol::JOIN_PATH)
         .header("host", host)
         .header("content-type", "application/json")
         .header("content-length", body.len())

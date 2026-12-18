@@ -1,10 +1,10 @@
 //! Unirse a un hub con el código y la contraseña, sin copiar su huella: se comprueba sola.
 
-use crate::{host_port, save_key, tls};
+use crate::{save_key, target, tls};
 use futures_util::{SinkExt, StreamExt};
-use rede_core::config::{self, validate_name};
 use rede_core::discover::Found;
 use rede_core::pake::{self, Msg};
+use rede_core::protocol::{MAX_PAIR, PAIR_PATH};
 use rede_core::tr;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -137,18 +137,13 @@ async fn attempt(
     password: &str,
     proven: &mut bool,
 ) -> io::Result<String> {
-    let name = match name {
-        Some(n) => n,
-        None => config::hostname()?,
-    };
-    validate_name(&name)?;
-    let host = host_port(hub).to_owned();
+    let (name, host) = target(hub, name)?;
     // Una sola conexión: la huella que se ve aquí es la que entra en la comprobación y la que se fija.
     let (stream, seen) = tls::connect(&host, None).await?;
     let limits = WebSocketConfig::default()
-        .max_message_size(Some(4096))
-        .max_frame_size(Some(4096));
-    let url = format!("wss://{host}/api/pair");
+        .max_message_size(Some(MAX_PAIR))
+        .max_frame_size(Some(MAX_PAIR));
+    let url = format!("wss://{host}{PAIR_PATH}");
     let (mut ws, _) = timeout(
         Duration::from_secs(10),
         client_async_with_config(url, stream, Some(limits)),

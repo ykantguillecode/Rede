@@ -1,7 +1,46 @@
-//! Lo que se dicen el agente y el hub por el WebSocket.
+//! Todo lo que viaja entre el hub y quien habla con él: mensajes, rutas, cabeceras y límites.
+//! Lo que tiene que coincidir en los dos lados vive aquí y en ningún otro sitio.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// El WebSocket del agente.
+pub const AGENT_PATH: &str = "/api/agent";
+/// El WebSocket del emparejamiento con código y contraseña.
+pub const PAIR_PATH: &str = "/api/pair";
+/// Emparejamiento solo con código: desde el propio equipo del hub.
+pub const JOIN_PATH: &str = "/api/join";
+/// La lista de equipos, y la de archivos de uno en `{FILES_PATH}/{equipo}`.
+pub const DEVICES_PATH: &str = "/api/devices";
+pub const FILES_PATH: &str = "/api/files";
+/// El agente entrega un archivo en `{UPLOAD_PATH}/{req_id}`.
+pub const UPLOAD_PATH: &str = "/upload";
+
+/// En qué quedó el pedido; el hub solo acepta estos.
+pub const STATUS_HEADER: &str = "x-rede-status";
+pub const UPLOAD_STATUSES: [u16; 6] = [200, 206, 403, 404, 416, 503];
+
+/// Sin noticias durante este tiempo, la conexión se da por muerta.
+pub const DEAD_AFTER: Duration = Duration::from_secs(35);
+/// El mensaje más grande del WebSocket del agente, y lo que deja para el índice.
+pub const MAX_MESSAGE: usize = 32 << 20;
+pub const MAX_INDEX: usize = MAX_MESSAGE - (2 << 20);
+/// El mensaje más grande de un emparejamiento.
+pub const MAX_PAIR: usize = 4096;
+
+/// Un equipo tal como lo cuenta `DEVICES_PATH`.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DeviceView {
+    pub name: String,
+    pub online: bool,
+    pub last_seen: u64,
+    /// Cambia solo cuando cambia la lista de archivos.
+    #[serde(default)]
+    pub hash: String,
+    /// Carpeta -> cuántos archivos tiene. La lista entera va aparte.
+    pub shares: BTreeMap<String, usize>,
+}
 
 pub type Shares = BTreeMap<String, Vec<FileEntry>>;
 

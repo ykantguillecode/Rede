@@ -7,6 +7,7 @@ mod pair;
 pub mod tls;
 
 use auth::{AuthFile, now};
+use auth::{devices_dir, index_file};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as UrlPath, Request, State,
@@ -25,7 +26,7 @@ use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, write_atomic};
 use rede_core::discover::{self, Kind};
 use rede_core::path::rel_ok;
-use rede_core::protocol::{AgentMsg, HubMsg, Shares};
+use rede_core::protocol::{self, AgentMsg, DEAD_AFTER, DeviceView, HubMsg, MAX_MESSAGE, Shares};
 use rede_core::service::HubArgs;
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
@@ -41,8 +42,6 @@ use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::time::{Instant, timeout};
 use tower_service::Service;
 
-const DEAD_AFTER: Duration = Duration::from_secs(35);
-const MAX_MESSAGE: usize = 32 << 20;
 const SESSION_LIFE: u64 = 7 * 24 * 3600;
 const COOKIE: &str = "rede_session";
 /// Conexiones abiertas a la vez (los WebSockets de los agentes no cuentan: se sueltan al conectar).
@@ -166,7 +165,7 @@ fn tokens_of(auth: &AuthFile) -> Vec<(String, [u8; 32])> {
 }
 
 fn load(home: PathBuf) -> io::Result<Shared> {
-    let dir = home.join("devices");
+    let dir = devices_dir(&home);
     config::create_home(&dir)?;
     let auth = auth::read(&home)?;
     let mut devices = BTreeMap::new();
@@ -230,7 +229,7 @@ fn apply(hub: &mut Hub, new: AuthFile) {
         hub.conns.remove(name); // soltar `orders` cierra su WebSocket
         hub.pending.retain(|_, p| p.device != *name);
         hub.devices.remove(name);
-        let _ = std::fs::remove_file(hub.dir.join(format!("{name}.json")));
+        let _ = std::fs::remove_file(index_file(&hub.dir, name));
     }
     if hub.auth.password != new.password {
         hub.sessions.clear();
@@ -276,10 +275,7 @@ fn valid(shares: &Shares) -> bool {
 }
 
 fn save(dir: &Path, name: &str, device: &Device) -> io::Result<()> {
-    write_atomic(
-        &dir.join(format!("{name}.json")),
-        &serde_json::to_vec(device)?,
-    )
+    write_atomic(&index_file(dir, name), &serde_json::to_vec(device)?)
 }
 
 async fn send(ws: &mut WebSocket, msg: Message) -> bool {
@@ -693,17 +689,6 @@ async fn logout(State(state): State<Shared>, headers: HeaderMap) -> Response {
     res
 }
 
-#[derive(Serialize)]
-struct DeviceView {
-    name: String,
-    online: bool,
-    last_seen: u64,
-    /// Cambia solo cuando cambia la lista de archivos.
-    hash: String,
-    /// Carpeta -> cuántos archivos tiene. La lista entera va aparte, en `/api/files/{device}`.
-    shares: BTreeMap<String, usize>,
-}
-
 fn no_store<T: IntoResponse>(body: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
@@ -808,8 +793,8 @@ async fn form_timeout(req: Request, next: Next) -> Response {
 fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
     // Lo que ve el usuario va detrás de la contraseña.
     let web = Router::new()
-        .route("/api/devices", get(devices))
-        .route("/api/files/{device}", get(files))
+        .route(protocol::DEVICES_PATH, get(devices))
+        .route(&format!("{}/{{device}}", protocol::FILES_PATH), get(files))
         .route("/dl/{device}/{share}/{*path}", get(download::download))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
@@ -873,11 +858,14 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
                 )
             }),
         )
-        .route("/api/agent", get(agent_ws))
-        .route("/api/pair", get(pair::pair))
-        .route("/upload/{req_id}", post(download::upload))
+        .route(protocol::AGENT_PATH, get(agent_ws))
+        .route(protocol::PAIR_PATH, get(pair::pair))
         .route(
-            "/api/join",
+            &format!("{}/{{req_id}}", protocol::UPLOAD_PATH),
+            post(download::upload),
+        )
+        .route(
+            protocol::JOIN_PATH,
             post(join)
                 .layer(DefaultBodyLimit::max(4096))
                 .layer(middleware::from_fn(form_timeout)),
@@ -948,7 +936,7 @@ pub async fn run(hub: HubArgs) -> io::Result<()> {
 
 async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()> {
     let home = config::rede_home()?;
-    drop(config::lock(&home)?); // crea la carpeta con sus permisos
+    config::create_home(&home)?;
     let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
     let names = host_names(names);
     tls::ensure(&home, &names)?;

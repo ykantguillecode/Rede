@@ -1,6 +1,7 @@
 //! Recorre las carpetas compartidas y hace la lista de archivos.
 
 use rede_core::path::{hidden_or_link, rel_ok};
+use rede_core::protocol::MAX_INDEX;
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::tr;
 use sha2::{Digest, Sha256};
@@ -12,7 +13,6 @@ use walkdir::WalkDir;
 // shortcut: tope fijo de archivos por equipo, paginar el índice si alguien lo alcanza.
 const MAX_FILES: usize = 100_000;
 // Por debajo de los 32 MiB que acepta el hub por latido, o contestaría 413 para siempre.
-const MAX_BYTES: usize = 30 << 20;
 
 /// Lo que ocupa una ruta ya en el JSON: comillas y caracteres de control se escapan y crecen.
 fn json_len(path: &str) -> usize {
@@ -90,7 +90,7 @@ pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
             };
             // 80: lo que ocupan en el JSON las claves, el tamaño y la fecha de una entrada.
             bytes += json_len(rel) + 80;
-            if total == MAX_FILES || bytes > MAX_BYTES {
+            if total == MAX_FILES || bytes > MAX_INDEX {
                 eprintln!(
                     "{}",
                     tr!(
