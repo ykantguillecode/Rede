@@ -1,5 +1,8 @@
 mod service;
 
+use rede_core::device;
+use rede_core::service::{HubArgs, Role};
+
 use clap::{Parser, Subcommand};
 use rede_core::config::{self, Config};
 use rede_core::discover::{self, Kind};
@@ -31,17 +34,8 @@ enum Cmd {
     List,
     /// Run the hub: it knows which devices exist and what they share
     Hub {
-        #[arg(long, default_value_t = 7070)]
-        port: u16,
-        /// Address to listen on. 127.0.0.1: this device only. 0.0.0.0: your whole home network
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: std::net::IpAddr,
-        /// Extra name the hub will be reached by (repeatable)
-        #[arg(long = "name")]
-        names: Vec<String>,
-        /// Do not announce the hub on the local network
-        #[arg(long)]
-        no_mdns: bool,
+        #[command(flatten)]
+        options: service::HubOptions,
         /// Do not add it to startup on the first run
         #[arg(long)]
         no_autostart: bool,
@@ -64,22 +58,15 @@ enum Cmd {
     },
     /// Make the agent or the hub start at login
     InstallService {
-        role: service::Role,
-        #[arg(long, default_value_t = 7070)]
-        port: u16,
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: std::net::IpAddr,
-        #[arg(long = "name")]
-        names: Vec<String>,
-        /// (Hub) Do not announce it on the local network
-        #[arg(long)]
-        no_mdns: bool,
+        role: service::CliRole,
+        #[command(flatten)]
+        options: service::HubOptions,
         /// Only print the file that would be created
         #[arg(long)]
         print: bool,
     },
     /// Undo `install-service`
-    UninstallService { role: service::Role },
+    UninstallService { role: service::CliRole },
     /// (On the hub) Set or change the web password
     Password,
     /// (On the hub) Get a single-use code to pair a new device
@@ -193,20 +180,6 @@ fn discover_all(home: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-fn paired(home: &std::path::Path) -> bool {
-    home.join("agent.json").exists()
-}
-
-/// El agente no lleva opciones de hub.
-fn no_hub() -> service::HubArgs {
-    service::HubArgs {
-        port: 7070,
-        bind: [127, 0, 0, 1].into(),
-        names: Vec::new(),
-        no_mdns: false,
-    }
-}
-
 fn run(cmd: Cmd) -> io::Result<()> {
     // El hub está pensado para la Raspberry o un Linux/Mac siempre encendido.
     if cfg!(windows)
@@ -228,16 +201,14 @@ fn run(cmd: Cmd) -> io::Result<()> {
     // y los demás toman el bloqueo por su cuenta (pedirlo dos veces seguidas lo atasca).
     let cmd = match cmd {
         Cmd::Hub {
-            port,
-            bind,
-            names,
-            no_mdns,
+            options,
             no_autostart,
         } => {
+            let hub = HubArgs::from(options);
             // Solo a mano (con terminal): el propio servicio y los scripts no se registran.
             if !no_autostart && io::stdin().is_terminal() && !cfg!(windows) {
                 // Abierto a la red y sin contraseña no se deja puesto para siempre sin pedirlo.
-                if !bind.is_loopback() && !rede_hub::auth::has_password(&home) {
+                if !hub.bind.is_loopback() && !rede_hub::auth::has_password(&home) {
                     println!(
                         "{}",
                         tr!(
@@ -246,31 +217,11 @@ fn run(cmd: Cmd) -> io::Result<()> {
                         )
                     );
                 } else {
-                    let hub = service::HubArgs {
-                        port,
-                        bind,
-                        names: names.clone(),
-                        no_mdns,
-                    };
                     // Este proceso ya es el hub: el servicio empieza en el próximo inicio de sesión.
-                    service::auto(service::Role::Hub, hub, false);
+                    service::auto(Role::Hub, &hub, false);
                 }
             }
-            // Solo si se abre a la red.
-            if !bind.is_loopback() && !no_mdns {
-                let _ = config::hostname()
-                    .and_then(|name| discover::advertise_forever(Kind::Hub, name, port, bind))
-                    .inspect_err(|e| {
-                        eprintln!(
-                            "{}",
-                            tr!(
-                                "warning: cannot announce the hub on the network ({e})",
-                                "aviso: no puedo anunciar el hub en la red ({e})"
-                            )
-                        )
-                    });
-            }
-            return run_async(rede_hub::serve(bind, port, names));
+            return run_async(rede_hub::run(hub));
         }
         Cmd::Discover => return discover_all(&home),
         Cmd::Language { lang } => {
@@ -282,32 +233,20 @@ fn run(cmd: Cmd) -> io::Result<()> {
             background,
             no_autostart,
         } => {
-            if !no_autostart && !background && io::stdin().is_terminal() && paired(&home) {
-                service::auto(service::Role::Agent, no_hub(), false);
+            if !no_autostart && !background && io::stdin().is_terminal() && device::paired(&home) {
+                service::auto(Role::Agent, &HubArgs::default(), false);
             }
             if background {
-                config::create_home(&home)?;
-                rede_core::service::detach_console(&home.join("agent.log"))?;
+                rede_core::service::background_log()?;
             }
             return run_async(rede_agent::run());
         }
         Cmd::InstallService {
             role,
-            port,
-            bind,
-            names,
-            no_mdns,
+            options,
             print,
-        } => {
-            let hub = service::HubArgs {
-                port,
-                bind,
-                names,
-                no_mdns,
-            };
-            return service::install(role, hub, print);
-        }
-        Cmd::UninstallService { role } => return service::uninstall(role),
+        } => return service::install(role.into(), &options.into(), print),
+        Cmd::UninstallService { role } => return service::uninstall(role.into()),
         Cmd::Password => return password(&home),
         Cmd::Invite => {
             let pin = rede_core::auth::hex(&rede_hub::tls::pin(&home)?);
@@ -383,9 +322,9 @@ fn run(cmd: Cmd) -> io::Result<()> {
                     "{}",
                     tr!("Paired as «{name}».", "Emparejado como «{name}».")
                 );
-                if !no_autostart && rede_core::service::installed("agent") {
+                if !no_autostart && rede_core::service::installed(Role::Agent) {
                     // Ya estaba: se reinstala para que arranque con el pase nuevo.
-                    if let Err(e) = service::install(service::Role::Agent, no_hub(), false) {
+                    if let Err(e) = service::install(Role::Agent, &HubArgs::default(), false) {
                         eprintln!(
                             "{}",
                             tr!(
@@ -395,9 +334,9 @@ fn run(cmd: Cmd) -> io::Result<()> {
                         );
                     }
                 } else if !no_autostart {
-                    service::auto(service::Role::Agent, no_hub(), true);
+                    service::auto(Role::Agent, &HubArgs::default(), true);
                 }
-                if no_autostart || !rede_core::service::installed("agent") {
+                if no_autostart || !rede_core::service::installed(Role::Agent) {
                     println!("{}", tr!("Now run: rede agent", "Ahora: rede agent"));
                 }
             };
@@ -501,7 +440,9 @@ fn run(cmd: Cmd) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    i18n::reload();
+    if let Ok(home) = config::rede_home() {
+        i18n::reload(&home);
+    }
     match run(Cli::parse().cmd) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

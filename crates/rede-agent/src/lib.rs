@@ -15,10 +15,10 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
+use rede_core::device::{self, Key};
 use rede_core::discover::{self, Found, Kind};
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
 use rede_core::tr;
-use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,38 +40,6 @@ const DEAD_AFTER: Duration = Duration::from_secs(35);
 const SETTLE: Duration = Duration::from_millis(400);
 /// Subidas a la vez. El hub ya limita el total; esto protege a este equipo.
 const MAX_UPLOADS: usize = 4;
-
-/// Lo que este equipo recibió al emparejarse. Vive en `agent.json` (permisos 0600).
-#[derive(Serialize, Deserialize)]
-struct Key {
-    /// A este hub, y solo a este, se le manda el pase.
-    hub: String,
-    token: String,
-    /// Huella (hex) de la clave pública del hub, fijada al emparejar.
-    hub_pin: String,
-}
-
-fn read_key(home: &Path) -> io::Result<Key> {
-    let missing = || {
-        io::Error::new(
-            ErrorKind::NotFound,
-            tr!(
-                "this device is not paired: run `rede invite` on the hub and `rede join <hub-address>` here",
-                "este equipo no está emparejado: en el hub `rede invite` y aquí `rede join <dirección-del-hub>`"
-            ),
-        )
-    };
-    let bytes = std::fs::read(home.join("agent.json")).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => missing(),
-        _ => e,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|e| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            tr!("agent.json is invalid or predates HTTPS ({e}): pair again with `rede join`", "agent.json no es válido o es de antes de HTTPS ({e}): vuelve a emparejar con `rede join`"),
-        )
-    })
-}
 
 /// Lo último que se sabe de este equipo: qué comparte.
 #[derive(Clone)]
@@ -99,18 +67,6 @@ fn host_port(addr: &str) -> &str {
 
 fn ws_url(addr: &str) -> String {
     format!("wss://{}/api/agent", host_port(addr))
-}
-
-fn parse_pin(hex: &str) -> io::Result<[u8; 32]> {
-    rede_core::auth::from_hex32(hex.trim()).ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            tr!(
-                "invalid fingerprint: it is 64 hexadecimal characters",
-                "huella no válida: son 64 caracteres hexadecimales"
-            ),
-        )
-    })
 }
 
 /// Empareja este equipo con un hub: cambia el código de `rede invite` por un pase y lo guarda.
@@ -147,13 +103,12 @@ pub async fn join(
 
 fn save_key(home: &Path, hub: String, token: String, pin: &[u8; 32]) -> io::Result<()> {
     // El bloqueo va después de la petición: si hub y agente comparten carpeta, el hub necesita el suyo.
-    let _lock = config::lock(home)?;
-    let key = serde_json::to_vec(&Key {
+    Key {
         hub,
         token,
         hub_pin: hex(pin),
-    })?;
-    write_atomic(&home.join("agent.json"), &key)
+    }
+    .save(home)
 }
 
 async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io::Result<String> {
@@ -273,7 +228,7 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
             }
         }
         pause = EVERY;
-        rede_core::i18n::reload();
+        rede_core::i18n::reload(&home);
         let (h, u) = (home.clone(), user_home.clone());
         match tokio::task::spawn_blocking(move || {
             let cfg = Config::load(&h, &u)?;
@@ -314,8 +269,8 @@ pub async fn run() -> io::Result<()> {
 
 /// Como `run`, con las carpetas dadas (así se puede probar sin tocar el entorno).
 pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
-    let key = read_key(&home)?;
-    let pin = parse_pin(&key.hub_pin)?;
+    let key = Key::load(&home)?;
+    let pin = key.pin()?;
     println!(
         "{}",
         tr!(
@@ -353,7 +308,7 @@ async fn connect_loop(
     let mut wait = 1;
     let mut last_status = String::new();
     // Para que la app enseñe en qué está el agente, que corre en otro proceso.
-    let status_file = home.join("agent-status.txt");
+    let status_file = device::status_file(&home);
     let mut say = |status: String| {
         if status != last_status {
             println!("{status}");
@@ -616,7 +571,7 @@ mod tests {
     #[test]
     fn sin_emparejar_dice_que_hacer() {
         let t = tempfile::tempdir().unwrap();
-        let e = read_key(t.path()).err().unwrap();
+        let e = Key::load(t.path()).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NotFound);
         assert!(e.to_string().contains("rede join"), "{e}");
     }

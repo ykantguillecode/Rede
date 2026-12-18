@@ -1,11 +1,11 @@
 //! Lo que la web puede pedir. Todo corre fuera del hilo de la ventana (buscar tarda, Argon2 tarda,
 //! y el selector de carpetas se atasca si se llama desde él en macOS).
 
-use crate::PORT;
 use rede_core::config::{self, Config};
+use rede_core::device::{self, Key};
 use rede_core::discover::{self, Kind};
 use rede_core::i18n::{self, Settings};
-use rede_core::service;
+use rede_core::service::{self, HubArgs, PORT, Role};
 use rede_core::tr;
 use serde::Serialize;
 use std::io::{self, ErrorKind};
@@ -27,15 +27,15 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[derive(Serialize)]
-pub struct Role {
+pub struct RoleState {
     instalado: bool,
     /// `None`: no se puede saber (Windows).
     en_marcha: Option<bool>,
 }
 
-fn role(name: &str) -> Role {
+fn role(name: service::Role) -> RoleState {
     let instalado = service::installed(name);
-    Role {
+    RoleState {
         instalado,
         en_marcha: if instalado {
             service::running(name)
@@ -54,8 +54,8 @@ pub struct State {
     primera_vez: bool,
     /// Dirección del hub con el que está emparejado. Del `agent.json` no sale nada más.
     hub_emparejado: Option<String>,
-    agente: Role,
-    hub: Role,
+    agente: RoleState,
+    hub: RoleState,
     /// El hub instalado está abierto a la red de casa.
     red: bool,
     mensaje_agente: String,
@@ -75,8 +75,8 @@ fn shares() -> io::Result<Vec<(String, String)>> {
 }
 
 /// Cómo se llega al hub desde este mismo equipo: depende de dónde escuche.
-pub(crate) fn local_host() -> String {
-    match service::hub_bind() {
+fn local_host() -> String {
+    match service::installed_hub().map(|h| h.bind) {
         Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
         _ => "localhost".into(),
     }
@@ -89,10 +89,23 @@ fn url(host: &str) -> String {
     }
 }
 
+/// `ip:puerto` para que este mismo equipo se conecte a su hub.
+pub(crate) fn local_addr() -> String {
+    // Con nombre no vale: el hub puede no estar escuchando en la IPv6 de `localhost`.
+    let host = match local_host().as_str() {
+        "localhost" => "127.0.0.1".to_owned(),
+        other => other.to_owned(),
+    };
+    url(&host).trim_start_matches("https://").to_owned()
+}
+
 /// Las direcciones en las que la web responde de verdad.
 fn addresses() -> Vec<String> {
     let mut hosts = vec![local_host()];
-    if service::hub_bind().is_some_and(|ip| ip.is_unspecified()) {
+    if service::installed_hub()
+        .map(|h| h.bind)
+        .is_some_and(|ip| ip.is_unspecified())
+    {
         hosts.extend(config::local_ipv4s().iter().map(ToString::to_string));
     }
     hosts.iter().map(|h| url(h)).collect()
@@ -103,25 +116,23 @@ pub async fn estado() -> Answer<State> {
     blocking(|| {
         let home = config::rede_home()?;
         // Puede haberlo cambiado `rede language`.
-        i18n::reload();
+        i18n::reload(&home);
         let settings = i18n::load(&home);
-        let hub_emparejado = std::fs::read(home.join("agent.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v["hub"].as_str().map(str::to_owned));
+        let hub_emparejado = Key::load(&home).ok().map(|k| k.hub);
         Ok(State {
             idioma: settings.lang,
             tema: settings.theme,
             windows: cfg!(windows),
             primera_vez: hub_emparejado.is_none()
-                && service::chosen("agent").is_none()
-                && service::chosen("hub").is_none(),
+                && service::chosen(Role::Agent).is_none()
+                && service::chosen(Role::Hub).is_none(),
             hub_emparejado,
-            agente: role("agent"),
-            hub: role("hub"),
-            red: service::hub_bind().is_some_and(|ip| !ip.is_loopback()),
-            mensaje_agente: std::fs::read_to_string(home.join("agent-status.txt"))
-                .unwrap_or_default(),
+            agente: role(Role::Agent),
+            hub: role(Role::Hub),
+            red: service::installed_hub()
+                .map(|h| h.bind)
+                .is_some_and(|ip| !ip.is_loopback()),
+            mensaje_agente: std::fs::read_to_string(device::status_file(&home)).unwrap_or_default(),
             carpetas: shares()?,
             direcciones: addresses(),
             equipos: rede_hub::auth::paired(&home)
@@ -165,13 +176,13 @@ fn filled(text: String) -> Option<String> {
 /// Tras emparejar, el agente se enciende solo (y si ya lo estaba, se reinicia con el pase nuevo).
 /// Si falla, el emparejamiento ya está hecho: se avisa sin darlo por fallido.
 fn start_agent(name: String) -> String {
-    let done = if service::installed("agent") {
-        start("agent", false)
+    let done = if service::installed(Role::Agent) {
+        start(Role::Agent, false)
     } else {
-        auto("agent")
+        auto(Role::Agent)
     };
     match done {
-        Ok(()) if !service::installed("agent") => {
+        Ok(()) if !service::installed(Role::Agent) => {
             tr!(
                 "{name} (the agent is off: press “Turn on”)",
                 "{name} (el agente está apagado: pulsa «Encender»)"
@@ -190,7 +201,8 @@ const BIND_FILE: &str = "hub-bind";
 
 fn network_bind() -> String {
     let specific = |ip: &IpAddr| !ip.is_loopback();
-    service::hub_bind()
+    service::installed_hub()
+        .map(|h| h.bind)
         .filter(specific)
         .or_else(|| {
             let saved = std::fs::read_to_string(config::rede_home().ok()?.join(BIND_FILE)).ok()?;
@@ -199,43 +211,25 @@ fn network_bind() -> String {
         .map_or_else(|| "0.0.0.0".into(), |ip| ip.to_string())
 }
 
-/// Lo que alguien puso al instalar el hub y la app no puede perder al reinstalarlo.
-fn kept_options(unit: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    for flag in ["--name", "--port"] {
-        for value in service::option_values(unit, flag) {
-            args.extend([flag.to_owned(), value]);
-        }
-    }
-    if unit.contains("--no-mdns") {
-        args.push("--no-mdns".into());
-    }
-    args
-}
-
 /// El puerto del hub de este equipo.
-pub(crate) fn hub_port() -> u16 {
-    service::unit_text("hub")
-        .and_then(|u| service::option_values(&u, "--port").first()?.parse().ok())
-        .unwrap_or(PORT)
+fn hub_port() -> u16 {
+    service::installed_hub().map_or(PORT, |h| h.port)
 }
 
-fn arguments(name: &str, network: bool) -> Vec<String> {
-    let mut args = vec![name.to_owned()];
-    if name == "hub" {
-        let bind = if network {
-            network_bind()
-        } else {
-            "127.0.0.1".into()
-        };
-        args.extend(["--bind".into(), bind]);
-        if let Some(unit) = service::unit_text("hub") {
-            args.extend(kept_options(&unit));
+fn arguments(role: Role, network: bool) -> Vec<String> {
+    match role {
+        Role::Agent => service::agent_args(),
+        // Lo que alguien puso al instalar el hub (puerto, nombres...) no se pierde.
+        Role::Hub => {
+            let mut hub = service::installed_hub().unwrap_or_default();
+            hub.bind = if network {
+                network_bind().parse().unwrap_or(hub.bind)
+            } else {
+                HubArgs::default().bind
+            };
+            hub.to_args()
         }
-    } else if cfg!(windows) {
-        args.push("--background".into());
     }
-    args
 }
 
 fn current() -> io::Result<PathBuf> {
@@ -243,14 +237,14 @@ fn current() -> io::Result<PathBuf> {
 }
 
 /// Arranque automático sin que nadie lo pida (ver `service::auto_install`).
-fn auto(name: &str) -> io::Result<()> {
-    service::auto_install(name, &current()?, &arguments(name, false), true).map(drop)
+fn auto(role: Role) -> io::Result<()> {
+    service::auto_install(role, &current()?, &arguments(role, false), true).map(drop)
 }
 
 /// En cada arranque de la app: si ya está emparejado y nunca se ha apagado, el agente queda puesto.
 pub fn first_run() {
-    let paired = config::rede_home().is_ok_and(|h| h.join("agent.json").exists());
-    if paired && let Err(e) = auto("agent") {
+    let paired = config::rede_home().is_ok_and(|h| device::paired(&h));
+    if paired && let Err(e) = auto(Role::Agent) {
         eprintln!(
             "{}",
             tr!("warning: autostart: {e}", "aviso: arranque automático: {e}")
@@ -266,12 +260,12 @@ pub async fn elegir(hub: bool, agente: bool, clave: Option<String>) -> Answer<()
         if hub && let Some(password) = clave.filter(|c| !c.is_empty()) {
             rede_hub::auth::set_password(&config::rede_home()?, &password)?;
         }
-        service::remember("agent", agente)?;
-        service::remember("hub", hub)?;
+        service::remember(Role::Agent, agente)?;
+        service::remember(Role::Hub, hub)?;
         // El agente se enciende al emparejar.
-        if hub && !service::installed("hub") {
+        if hub && !service::installed(Role::Hub) {
             let protected = rede_hub::auth::has_password(&config::rede_home()?);
-            start("hub", protected)?;
+            start(Role::Hub, protected)?;
         }
         // Las dos cosas: se empareja consigo mismo y el agente queda encendido.
         if hub && agente {
@@ -323,11 +317,7 @@ pub async fn emparejar(
 /// Reintenta unos segundos porque el hub puede estar acabando de arrancar.
 fn pair_here() -> io::Result<String> {
     let home = config::rede_home()?;
-    let addr = url(match local_host().as_str() {
-        "localhost" => "127.0.0.1",
-        other => other,
-    });
-    let addr = addr.trim_start_matches("https://").to_owned();
+    let addr = local_addr();
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         let attempt = rede_hub::tls::pin(&home).and_then(|pin| {
@@ -367,8 +357,8 @@ pub async fn anadir_carpeta(app: AppHandle) -> Answer<()> {
             cfg.save(&home)?;
         }
         // En el equipo del hub, compartir una carpeta basta para verla: se empareja consigo mismo.
-        if service::installed("hub") && !home.join("agent.json").exists() {
-            service::remember("agent", true)?;
+        if service::installed(Role::Hub) && !device::paired(&home) {
+            service::remember(Role::Agent, true)?;
             start_agent(pair_here()?);
         }
         Ok(())
@@ -409,24 +399,28 @@ fn remember_bind() -> io::Result<()> {
     Ok(())
 }
 
-fn start(name: &str, network: bool) -> io::Result<()> {
-    if name == "hub" {
+fn start(role: Role, network: bool) -> io::Result<()> {
+    if role == Role::Hub {
         remember_bind()?;
     }
-    service::install(name, &current()?, &arguments(name, network), false, true)
+    service::install(role, &current()?, &arguments(role, network), false, true)
 }
 
 #[tauri::command]
 pub async fn activar(rol: String, encender: bool, red: bool) -> Answer<()> {
     blocking(move || {
-        if rol != "agent" && rol != "hub" {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                tr!("unknown role", "rol desconocido"),
-            ));
-        }
+        let role = match rol.as_str() {
+            "agent" => Role::Agent,
+            "hub" => Role::Hub,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    tr!("unknown role", "rol desconocido"),
+                ));
+            }
+        };
         if encender {
-            if rol == "hub" && red && !rede_hub::auth::has_password(&config::rede_home()?) {
+            if role == Role::Hub && red && !rede_hub::auth::has_password(&config::rede_home()?) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
                     tr!(
@@ -435,12 +429,12 @@ pub async fn activar(rol: String, encender: bool, red: bool) -> Answer<()> {
                     ),
                 ));
             }
-            start(&rol, red)
+            start(role, red)
         } else {
-            if rol == "hub" {
+            if role == Role::Hub {
                 remember_bind()?;
             }
-            service::uninstall(&rol)
+            service::uninstall(role)
         }
     })
     .await
@@ -477,20 +471,4 @@ pub async fn invitar() -> Answer<String> {
 #[tauri::command]
 pub async fn olvidar(nombre: String) -> Answer<()> {
     blocking(move || rede_hub::auth::forget(&config::rede_home()?, &nombre)).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reinstalar_el_hub_conserva_sus_opciones() {
-        let args = ["hub", "--port", "8443", "--no-mdns", "--name", "pi.lan"].map(String::from);
-        let exe = std::path::Path::new("/usr/bin/rede");
-        let unit = service::systemd_unit("hub", exe, &args).unwrap();
-        assert_eq!(
-            kept_options(&unit),
-            ["--name", "pi.lan", "--port", "8443", "--no-mdns"]
-        );
-    }
 }

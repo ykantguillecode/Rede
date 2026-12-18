@@ -7,54 +7,26 @@ mod archivos;
 mod commands;
 
 use rede_core::config;
-use rede_core::discover::{self, Kind};
+use rede_core::service::HubArgs;
 use rede_core::tr;
 use std::io;
-use std::net::IpAddr;
 use std::process::ExitCode;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
-
-const PORT: u16 = 7070;
 
 /// Sin ventana: lo que ejecuta el arranque automático.
 fn service(role: &str, args: &[String]) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let home = config::rede_home()?;
     if role == "agent" {
         if args.iter().any(|a| a == "--background") {
-            config::create_home(&home)?;
-            rede_core::service::detach_console(&home.join("agent.log"))?;
+            rede_core::service::background_log()?;
         }
         return runtime.block_on(rede_agent::run());
     }
-    let value = |flag: &str| args.iter().skip_while(|a| *a != flag).nth(1);
-    let bind: IpAddr = value("--bind")
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    let port: u16 = value("--port").and_then(|a| a.parse().ok()).unwrap_or(PORT);
-    if !bind.is_loopback() && !args.iter().any(|a| a == "--no-mdns") {
-        let _ = config::hostname()
-            .and_then(|name| discover::advertise_forever(Kind::Hub, name, port, bind))
-            .inspect_err(|e| {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        "warning: cannot announce the hub on the network ({e})",
-                        "aviso: no puedo anunciar el hub en la red ({e})"
-                    )
-                )
-            });
-    }
-    let names = args
-        .windows(2)
-        .filter(|w| w[0] == "--name")
-        .map(|w| w[1].clone())
-        .collect();
-    runtime.block_on(rede_hub::serve(bind, port, names))
+    runtime.block_on(rede_hub::run(HubArgs::from_args(args)))
 }
 
 fn show(app: &AppHandle) {
@@ -167,7 +139,9 @@ fn window() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    rede_core::i18n::reload();
+    if let Ok(home) = config::rede_home() {
+        rede_core::i18n::reload(&home);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some(role @ ("agent" | "hub")) => service(role, &args),

@@ -1,11 +1,12 @@
 //! El explorador de archivos de la app: entra en el hub con su contraseña, como la web, y navega y
 //! descarga por las mismas rutas. La cookie vive solo en memoria y nunca llega a la ventana.
 
-use crate::commands::{hub_port, local_host};
+use crate::commands::local_addr;
 use rede_agent::web::{self, Target};
 use rede_core::config;
+use rede_core::device::{self, Key};
 use rede_core::protocol::{FileEntry, Shares};
-use rede_core::service;
+use rede_core::service::{self, Role};
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -44,32 +45,22 @@ struct Entrada {
 /// El hub de este equipo si hace de hub; si no, aquel con el que está emparejado.
 pub fn destino() -> io::Result<Option<Target>> {
     let home = config::rede_home()?;
-    if service::installed("hub")
+    if service::installed(Role::Hub)
         && let Ok(pin) = rede_hub::tls::pin(&home)
     {
-        let host = local_host();
-        let host = if host == "localhost" {
-            "127.0.0.1"
-        } else {
-            &host
-        };
-        let addr = format!("{host}:{}", hub_port());
-        return Ok(Some(Target { addr, pin }));
-    }
-    let Ok(bytes) = std::fs::read(home.join("agent.json")) else {
-        return Ok(None);
-    };
-    let key: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let pin = key["hub_pin"]
-        .as_str()
-        .and_then(rede_core::auth::from_hex32);
-    Ok(match (key["hub"].as_str(), pin) {
-        (Some(addr), Some(pin)) => Some(Target {
-            addr: addr.to_owned(),
+        return Ok(Some(Target {
+            addr: local_addr(),
             pin,
-        }),
-        _ => None,
-    })
+        }));
+    }
+    if !device::paired(&home) {
+        return Ok(None);
+    }
+    let key = Key::load(&home)?;
+    Ok(Some(Target {
+        pin: key.pin()?,
+        addr: key.hub,
+    }))
 }
 
 fn not_signed_in() -> String {

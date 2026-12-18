@@ -23,8 +23,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, write_atomic};
+use rede_core::discover::{self, Kind};
 use rede_core::path::rel_ok;
 use rede_core::protocol::{AgentMsg, HubMsg, Shares};
+use rede_core::service::HubArgs;
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -919,7 +921,32 @@ fn host_names(extra: Vec<String>) -> Vec<String> {
     names
 }
 
-pub async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()> {
+/// El hub tal como lo arrancan la CLI, la app y el servicio: se anuncia en la red y atiende.
+pub async fn run(hub: HubArgs) -> io::Result<()> {
+    let HubArgs {
+        port,
+        bind,
+        names,
+        no_mdns,
+    } = hub;
+    // Solo si se abre a la red.
+    if !bind.is_loopback() && !no_mdns {
+        let _ = config::hostname()
+            .and_then(|name| discover::advertise_forever(Kind::Hub, name, port, bind))
+            .inspect_err(|e| {
+                eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: cannot announce the hub on the network ({e})",
+                        "aviso: no puedo anunciar el hub en la red ({e})"
+                    )
+                )
+            });
+    }
+    serve(bind, port, names).await
+}
+
+async fn serve(bind: IpAddr, port: u16, names: Vec<String>) -> io::Result<()> {
     let home = config::rede_home()?;
     drop(config::lock(&home)?); // crea la carpeta con sus permisos
     let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
@@ -1109,7 +1136,7 @@ async fn run_hub(
     } else {
         None
     };
-    let state = load(home)?;
+    let state = load(home.clone())?;
     if state.lock().await.auth.password.is_none() {
         eprintln!(
             "{}",
@@ -1125,7 +1152,7 @@ async fn run_hub(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                rede_core::i18n::reload();
+                rede_core::i18n::reload(&home);
                 refresh(&state).await;
             }
         })
@@ -1261,7 +1288,8 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::*;
+    // `run` explícito: el de los tests gana al `run` público del hub.
+    use super::testutil::{run, *};
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use rede_core::protocol::FileEntry;

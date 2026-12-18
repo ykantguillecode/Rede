@@ -73,10 +73,8 @@ pub fn save(home: &Path, settings: &Settings) -> io::Result<()> {
 }
 
 /// Aplica el idioma guardado. Los procesos largos la repiten para enterarse de los cambios.
-pub fn reload() {
-    if let Ok(home) = config::rede_home() {
-        SPANISH.store(load(&home).lang == "es", Ordering::Relaxed);
-    }
+pub fn reload(home: &Path) {
+    SPANISH.store(load(home).lang == "es", Ordering::Relaxed);
 }
 
 #[cfg(test)]

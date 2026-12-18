@@ -1,67 +1,71 @@
 //! `rede install-service` / `uninstall-service`: que el agente o el hub arranquen solos.
 //! Siempre por usuario: el agente necesita tus carpetas y tu `~/.rede`.
 
-use rede_core::service;
+use rede_core::service::{self, HubArgs, PORT, Role};
 use rede_core::tr;
 use std::io;
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
-pub enum Role {
+pub enum CliRole {
     Agent,
     Hub,
 }
 
-impl Role {
-    fn name(self) -> &'static str {
-        match self {
-            Role::Agent => "agent",
-            Role::Hub => "hub",
+impl From<CliRole> for Role {
+    fn from(role: CliRole) -> Role {
+        match role {
+            CliRole::Agent => Role::Agent,
+            CliRole::Hub => Role::Hub,
         }
     }
 }
 
-pub struct HubArgs {
-    pub port: u16,
-    pub bind: IpAddr,
-    pub names: Vec<String>,
-    pub no_mdns: bool,
+#[derive(clap::Args)]
+pub struct HubOptions {
+    #[arg(long, default_value_t = PORT)]
+    port: u16,
+    /// Address to listen on. 127.0.0.1: this device only. 0.0.0.0: your whole home network
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: IpAddr,
+    /// Extra name the hub will be reached by (repeatable)
+    #[arg(long = "name")]
+    names: Vec<String>,
+    /// Do not announce the hub on the local network
+    #[arg(long)]
+    no_mdns: bool,
 }
 
-fn arguments(role: Role, hub: &HubArgs) -> Vec<String> {
-    let mut args = vec![role.name().to_owned()];
+impl From<HubOptions> for HubArgs {
+    fn from(o: HubOptions) -> HubArgs {
+        HubArgs {
+            port: o.port,
+            bind: o.bind,
+            names: o.names,
+            no_mdns: o.no_mdns,
+        }
+    }
+}
+
+fn exe() -> io::Result<PathBuf> {
+    std::env::current_exe()?.canonicalize()
+}
+
+fn options(role: Role, hub: &HubArgs) -> Vec<String> {
     match role {
-        // En Windows, sin ventana de consola.
-        Role::Agent if cfg!(windows) => args.push("--background".into()),
-        Role::Agent => {}
-        Role::Hub => {
-            args.extend([
-                "--port".into(),
-                hub.port.to_string(),
-                "--bind".into(),
-                hub.bind.to_string(),
-            ]);
-            if hub.no_mdns {
-                args.push("--no-mdns".into());
-            }
-            for name in &hub.names {
-                args.extend(["--name".into(), name.clone()]);
-            }
-        }
+        Role::Agent => service::agent_args(),
+        Role::Hub => hub.to_args(),
     }
-    args
 }
 
-pub fn install(role: Role, hub: HubArgs, print: bool) -> io::Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    service::install(role.name(), &exe, &arguments(role, &hub), print, true)
+pub fn install(role: Role, hub: &HubArgs, print: bool) -> io::Result<()> {
+    service::install(role, &exe()?, &options(role, hub), print, true)
 }
 
 /// Tras la primera ejecución a mano (o al emparejar), que arranque solo. No es fatal si falla.
-pub fn auto(role: Role, hub: HubArgs, start: bool) {
-    let done = std::env::current_exe()
-        .and_then(|e| e.canonicalize())
-        .and_then(|exe| service::auto_install(role.name(), &exe, &arguments(role, &hub), start));
+pub fn auto(role: Role, hub: &HubArgs, start: bool) {
+    let done = exe().and_then(|exe| service::auto_install(role, &exe, &options(role, hub), start));
     match done {
         Ok(true) => println!(
             "{}",
@@ -83,7 +87,7 @@ pub fn auto(role: Role, hub: HubArgs, start: bool) {
 }
 
 pub fn uninstall(role: Role) -> io::Result<()> {
-    service::uninstall(role.name())?;
+    service::uninstall(role)?;
     println!(
         "{}",
         tr!(

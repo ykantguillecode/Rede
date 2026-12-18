@@ -2,6 +2,7 @@
 //! y lo poco que hace falta en Windows. Solo llevan rutas y opciones fijas, nunca secretos.
 
 use crate::config;
+use crate::device;
 use crate::tr;
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,6 +10,91 @@ use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// El puerto del hub si nadie dice otro.
+pub const PORT: u16 = 7070;
+
+/// Los dos servicios que Rede puede dejar en marcha.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Role {
+    Agent,
+    Hub,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Agent => "agent",
+            Role::Hub => "hub",
+        }
+    }
+}
+
+/// Cómo se arranca el hub. La CLI, la app y el archivo del servicio dicen lo mismo con esto.
+#[derive(Clone, PartialEq, Debug)]
+pub struct HubArgs {
+    pub port: u16,
+    pub bind: IpAddr,
+    pub names: Vec<String>,
+    pub no_mdns: bool,
+}
+
+impl Default for HubArgs {
+    fn default() -> Self {
+        HubArgs {
+            port: PORT,
+            bind: IpAddr::from([127, 0, 0, 1]),
+            names: Vec::new(),
+            no_mdns: false,
+        }
+    }
+}
+
+impl HubArgs {
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "hub",
+            "--port",
+            &self.port.to_string(),
+            "--bind",
+            &self.bind.to_string(),
+        ]
+        .map(String::from)
+        .to_vec();
+        if self.no_mdns {
+            args.push("--no-mdns".into());
+        }
+        for name in &self.names {
+            args.extend(["--name".into(), name.clone()]);
+        }
+        args
+    }
+
+    /// Lee las opciones en cualquier orden; lo que falte o no se entienda queda por defecto.
+    pub fn from_args(args: &[String]) -> Self {
+        let mut hub = HubArgs::default();
+        for (i, flag) in args.iter().enumerate() {
+            let value = args.get(i + 1);
+            match flag.as_str() {
+                "--port" => hub.port = value.and_then(|v| v.parse().ok()).unwrap_or(hub.port),
+                "--bind" => hub.bind = value.and_then(|v| v.parse().ok()).unwrap_or(hub.bind),
+                "--name" => hub.names.extend(value.cloned()),
+                "--no-mdns" => hub.no_mdns = true,
+                _ => {}
+            }
+        }
+        hub
+    }
+}
+
+pub fn agent_args() -> Vec<String> {
+    let mut args = vec![Role::Agent.name().to_owned()];
+    // En Windows, sin ventana de consola.
+    if cfg!(windows) {
+        args.push("--background".into());
+    }
+    args
+}
 
 fn clean(text: &str) -> io::Result<&str> {
     if text.chars().any(char::is_control) {
@@ -111,7 +197,8 @@ pub fn task_xml(user: &str, exe: &Path, args: &[String]) -> io::Result<String> {
 }
 
 /// Nombre con el que cada sistema conoce al servicio (`role` es "agent" o "hub").
-fn label(role: &str) -> String {
+fn label(role: Role) -> String {
+    let role = role.name();
     if cfg!(target_os = "macos") {
         format!("local.rede.{role}")
     } else if cfg!(windows) {
@@ -122,18 +209,19 @@ fn label(role: &str) -> String {
 }
 
 /// El archivo que describe el servicio, y su registro (vacío en Linux: lo lleva journald).
-fn files(role: &str) -> io::Result<(PathBuf, PathBuf)> {
+fn files(role: Role) -> io::Result<(PathBuf, PathBuf)> {
     let home = config::user_home()?;
     Ok(if cfg!(target_os = "macos") {
         (
             home.join("Library/LaunchAgents")
                 .join(format!("{}.plist", label(role))),
-            home.join("Library/Logs").join(format!("rede-{role}.log")),
+            home.join("Library/Logs")
+                .join(format!("rede-{}.log", role.name())),
         )
     } else if cfg!(windows) {
         (
-            config::rede_home()?.join(format!("task-{role}.xml")),
-            config::rede_home()?.join(format!("{role}.log")),
+            config::rede_home()?.join(format!("task-{}.xml", role.name())),
+            config::rede_home()?.join(format!("{}.log", role.name())),
         )
     } else {
         let base =
@@ -198,7 +286,7 @@ fn succeeds(program: &str, args: &[&str]) -> bool {
 }
 
 /// ¿Arranca solo al iniciar sesión?
-pub fn installed(role: &str) -> bool {
+pub fn installed(role: Role) -> bool {
     if cfg!(windows) {
         succeeds("schtasks", &["/Query", "/TN", &label(role)])
     } else {
@@ -207,7 +295,7 @@ pub fn installed(role: &str) -> bool {
 }
 
 /// ¿Está en marcha ahora? `None` si no hay forma fiable de saberlo (Windows).
-pub fn running(role: &str) -> Option<bool> {
+pub fn running(role: Role) -> Option<bool> {
     if cfg!(windows) {
         None
     } else if cfg!(target_os = "macos") {
@@ -222,7 +310,7 @@ pub fn running(role: &str) -> Option<bool> {
     }
 }
 
-fn contents(role: &str, exe: &Path, args: &[String], log: &Path) -> io::Result<String> {
+fn contents(role: Role, exe: &Path, args: &[String], log: &Path) -> io::Result<String> {
     if cfg!(target_os = "macos") {
         launchd_plist(&label(role), exe, args, log)
     } else if cfg!(windows) {
@@ -233,7 +321,7 @@ fn contents(role: &str, exe: &Path, args: &[String], log: &Path) -> io::Result<S
         );
         task_xml(&user, &PathBuf::from(config::display_path(exe)), args)
     } else {
-        systemd_unit(role, exe, args)
+        systemd_unit(role.name(), exe, args)
     }
 }
 
@@ -250,15 +338,17 @@ fn read_choices(file: &Path) -> BTreeMap<String, bool> {
 }
 
 /// ¿Ya se ha decidido qué hace este equipo?
-pub fn chosen(role: &str) -> Option<bool> {
-    read_choices(&choices_file().ok()?).get(role).copied()
+pub fn chosen(role: Role) -> Option<bool> {
+    read_choices(&choices_file().ok()?)
+        .get(role.name())
+        .copied()
 }
 
-pub fn remember(role: &str, on: bool) -> io::Result<()> {
+pub fn remember(role: Role, on: bool) -> io::Result<()> {
     let file = choices_file()?;
     config::create_home(&config::rede_home()?)?;
     let mut choices = read_choices(&file);
-    choices.insert(role.to_owned(), on);
+    choices.insert(role.name().to_owned(), on);
     config::write_atomic(&file, &serde_json::to_vec(&choices)?)
 }
 
@@ -274,17 +364,23 @@ fn developing(exe: &Path) -> bool {
 }
 
 /// El archivo del servicio instalado (`None` si no hay, o en Windows, que no lo guardamos).
-pub fn unit_text(role: &str) -> Option<String> {
+fn unit_text(role: Role) -> Option<String> {
     if cfg!(windows) {
         return None;
     }
     fs::read_to_string(files(role).ok()?.0).ok()
 }
 
-/// Los valores que un archivo de servicio (systemd o launchd) da a una opción como `--bind`.
-pub fn option_values(unit: &str, flag: &str) -> Vec<String> {
+/// El programa y las opciones que arranca un archivo de servicio (systemd o launchd).
+fn unit_args(unit: &str) -> Vec<String> {
     let items: Vec<&str> = if unit.contains("<plist") {
-        unit.split("<string>")
+        // Solo la lista de argumentos: el plist lleva más textos (etiqueta, registro).
+        let list = unit
+            .split("<key>ProgramArguments</key>")
+            .nth(1)
+            .unwrap_or("");
+        let list = list.split("</array>").next().unwrap_or("");
+        list.split("<string>")
             .skip(1)
             .filter_map(|s| s.split("</string>").next())
             .collect()
@@ -292,26 +388,21 @@ pub fn option_values(unit: &str, flag: &str) -> Vec<String> {
         let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
         line.unwrap_or("").split('"').skip(1).step_by(2).collect()
     };
-    items
-        .windows(2)
-        .filter(|w| w[0] == flag)
-        .map(|w| w[1].to_owned())
-        .collect()
+    items.into_iter().map(str::to_owned).collect()
 }
 
-/// Dónde escucha el hub instalado (`None` si no hay servicio o no lo dice).
-pub fn hub_bind() -> Option<IpAddr> {
-    option_values(&unit_text("hub")?, "--bind")
-        .first()?
-        .parse()
-        .ok()
+/// Lo que dice el hub instalado (`None` si no hay servicio, o en Windows).
+pub fn installed_hub() -> Option<HubArgs> {
+    Some(HubArgs::from_args(&unit_args(&unit_text(Role::Hub)?)))
 }
 
 /// Primera ejecución: deja el arranque automático puesto sin que nadie lo pida. Respeta un "apagar"
 /// anterior. Con `start`, además lo arranca ya. Devuelve si ha quedado instalado ahora.
-pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io::Result<bool> {
+pub fn auto_install(role: Role, exe: &Path, args: &[String], start: bool) -> io::Result<bool> {
     // Un servicio que quedó apuntando a `target/` (pruebas) se rehace con el programa instalado.
-    let stale = unit_text(role).is_some_and(|t| t.contains("/target/"));
+    let stale = unit_text(role)
+        .and_then(|t| unit_args(&t).into_iter().next())
+        .is_some_and(|program| developing(Path::new(&program)));
     if developing(exe)
         || temporary(exe)
         || chosen(role) == Some(false)
@@ -322,11 +413,13 @@ pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io:
     }
     // Al rehacerlo se conserva lo abierto que estuviera el hub.
     let mut args = args.to_vec();
-    if let Some(open) = hub_bind().filter(|ip| role == "hub" && !ip.is_loopback()) {
-        for a in &mut args {
-            if a == "127.0.0.1" {
-                *a = open.to_string();
-            }
+    if role == Role::Hub
+        && let Some(old) = installed_hub().filter(|h| !h.bind.is_loopback())
+    {
+        let mut hub = HubArgs::from_args(&args);
+        if hub.bind.is_loopback() {
+            hub.bind = old.bind;
+            args = hub.to_args();
         }
     }
     install(role, exe, &args, false, start)?;
@@ -336,13 +429,13 @@ pub fn auto_install(role: &str, exe: &Path, args: &[String], start: bool) -> io:
 /// Hace que `exe args` arranque solo, por usuario. Con `print` solo enseña el archivo; sin `start`,
 /// empieza en el próximo inicio de sesión.
 pub fn install(
-    role: &str,
+    role: Role,
     exe: &Path,
     args: &[String],
     print: bool,
     start: bool,
 ) -> io::Result<()> {
-    if cfg!(windows) && role == "hub" {
+    if cfg!(windows) && role == Role::Hub {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
             tr!(
@@ -367,7 +460,7 @@ pub fn install(
             ),
         ));
     }
-    if role == "agent" && !config::rede_home()?.join("agent.json").exists() {
+    if role == Role::Agent && !device::paired(&config::rede_home()?) {
         return Err(io::Error::new(
             ErrorKind::NotFound,
             tr!(
@@ -458,7 +551,7 @@ pub fn install(
     remember(role, true)
 }
 
-pub fn uninstall(role: &str) -> io::Result<()> {
+pub fn uninstall(role: Role) -> io::Result<()> {
     let (file, _) = files(role)?;
     let label = label(role);
     // Primero se apunta: si algo falla después, que no vuelva a instalarse solo.
@@ -481,8 +574,15 @@ pub fn uninstall(role: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// El agente sin ventana (Windows): la salida va a `agent.log`.
+pub fn background_log() -> io::Result<()> {
+    let home = config::rede_home()?;
+    config::create_home(&home)?;
+    detach_console(&home.join("agent.log"))
+}
+
 /// Windows: suelta la ventana de consola y manda la salida a un archivo. En otros sistemas no hace nada.
-pub fn detach_console(log: &Path) -> io::Result<()> {
+fn detach_console(log: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::io::IntoRawHandle;
@@ -518,18 +618,47 @@ mod tests {
     }
 
     #[test]
-    fn lee_las_opciones_del_servicio_instalado() {
-        let args: Vec<String> = ["hub", "--bind", "192.168.1.7", "--name", "pi.lan"]
-            .map(String::from)
-            .to_vec();
+    fn las_opciones_del_hub_sobreviven_al_archivo_del_servicio() {
+        let hub = HubArgs {
+            port: 8443,
+            bind: "192.168.1.7".parse().unwrap(),
+            names: vec!["pi.lan".into()],
+            no_mdns: true,
+        };
         let exe = Path::new("/usr/bin/rede");
-        for unit in [
-            systemd_unit("hub", exe, &args).unwrap(),
-            launchd_plist("x", exe, &args, Path::new("/tmp/log")).unwrap(),
-        ] {
-            assert_eq!(option_values(&unit, "--bind"), ["192.168.1.7"]);
-            assert_eq!(option_values(&unit, "--name"), ["pi.lan"]);
-            assert!(option_values(&unit, "--port").is_empty());
+        // Las opciones se escriben como las escribía la CLI: un servicio ya instalado no cambia.
+        assert_eq!(
+            hub.to_args(),
+            args(&[
+                "hub",
+                "--port",
+                "8443",
+                "--bind",
+                "192.168.1.7",
+                "--no-mdns",
+                "--name",
+                "pi.lan"
+            ])
+        );
+        // La app las escribía en otro orden: esos archivos se tienen que seguir leyendo.
+        let old_app = args(&[
+            "hub",
+            "--bind",
+            "192.168.1.7",
+            "--name",
+            "pi.lan",
+            "--port",
+            "8443",
+            "--no-mdns",
+        ]);
+        for options in [hub.to_args(), old_app] {
+            for unit in [
+                systemd_unit("hub", exe, &options).unwrap(),
+                launchd_plist("x", exe, &options, Path::new("/tmp/log")).unwrap(),
+            ] {
+                assert_eq!(HubArgs::from_args(&unit_args(&unit)), hub, "{unit}");
+                assert_eq!(unit_args(&unit)[0], "/usr/bin/rede");
+            }
         }
     }
 
