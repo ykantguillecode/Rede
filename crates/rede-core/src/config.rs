@@ -104,6 +104,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// `~/Library` no empieza por punto, pero guarda llaveros, cookies y `LaunchAgents`: ni se
+/// comparte ni puede ser la bandeja. El disco de macOS no distingue mayúsculas.
+fn mac_library(user_home: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(user_home).is_ok_and(|rest| {
+        rest.components()
+            .next()
+            .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("library"))
+    })
+}
+
 /// `dir` debe ser canónica y `home` también.
 fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
     // En Windows solo discos locales (`C:`): nada de rutas de red (UNC).
@@ -134,6 +144,13 @@ fn check_dir(home: &Path, user_home: &Path, dir: &Path) -> io::Result<()> {
         return Err(invalid(tr!(
             "{} is a hidden folder",
             "{} es una carpeta oculta",
+            dir.display()
+        )));
+    }
+    if cfg!(target_os = "macos") && mac_library(user_home, dir) {
+        return Err(invalid(tr!(
+            "{} is inside Library, where macOS keeps passwords and startup programs",
+            "{} está dentro de Library, donde macOS guarda contraseñas y programas de arranque",
             dir.display()
         )));
     }
@@ -546,5 +563,16 @@ mod tests {
     fn nombre_corto_del_equipo() {
         assert_eq!(short_hostname("hackintosh.local"), "hackintosh");
         assert_eq!(short_hostname("portatil"), "portatil");
+    }
+
+    #[test]
+    fn library_de_macos_no_se_toca() {
+        let home = Path::new("/Users/ana");
+        for dir in ["Library", "library/LaunchAgents", "Library/Keychains"] {
+            assert!(mac_library(home, &home.join(dir)), "{dir}");
+        }
+        for dir in ["Documents/Library", "Libros"] {
+            assert!(!mac_library(home, &home.join(dir)), "{dir}");
+        }
     }
 }

@@ -21,6 +21,8 @@ use tokio::time::timeout;
 /// Envíos a la vez.
 pub(crate) const MAX_SENDS: usize = 2;
 /// Silencio de quien envía que se aguanta a mitad de un archivo.
+/// Con todo entregado, el otro equipo aún guarda y revisa el archivo (un antivirus, un disco USB).
+const PLACING: Duration = Duration::from_secs(300);
 const STALL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Sending {
@@ -123,6 +125,7 @@ pub(crate) async fn send(
         slot
     };
     let mut seen = None;
+    let mut all_sent: Option<tokio::time::Instant> = None;
     let outcome = loop {
         if let Ok(outcome) = timeout(AGENT_WAIT, &mut result).await {
             break outcome.ok();
@@ -130,8 +133,14 @@ pub(crate) async fn send(
         let mut hub = state.lock().await;
         let picked = hub.sending.get(&req_id).is_some_and(|s| s.body.is_none());
         let now = moved.load(Ordering::Relaxed);
-        // Sin recoger en el primer plazo, o sin avanzar en todo un plazo: se abandona.
-        if !picked || seen == Some(now) {
+        // Sin recoger en el primer plazo, o sin avanzar en todo un plazo: se abandona. Con todo
+        // entregado ya no hay avance que mirar, así que se le da más tiempo.
+        let placing = now == size
+            && all_sent
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                < PLACING;
+        if !picked || (seen == Some(now) && !placing) {
             hub.sending.remove(&req_id);
             return fail(
                 StatusCode::GATEWAY_TIMEOUT,

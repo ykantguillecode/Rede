@@ -6,11 +6,12 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use rede_core::config::Config;
-use rede_core::incoming::{clean_name, free_space, place};
+use rede_core::incoming::{clean_name, free_space, mark_downloaded, place};
 use rede_core::protocol::{AgentMsg, INBOX_PATH, Push, STATUS_HEADER};
 use rede_core::tr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::OwnedSemaphorePermit;
@@ -22,6 +23,37 @@ pub(crate) const MAX_RECEIVING: usize = 2;
 const MARGIN: u64 = 256 << 20;
 /// Silencio que se aguanta a mitad de un archivo.
 const IDLE: Duration = Duration::from_secs(60);
+
+/// Bytes prometidos a las recepciones en curso: dos a la vez no pueden contar con el mismo hueco.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+struct Reserved(u64);
+
+impl Reserved {
+    /// Apunta `size` y devuelve también cuánto hay prometido en total, contándolo.
+    fn new(size: u64) -> (Reserved, u64) {
+        // El tope evita que un tamaño disparatado dé la vuelta al contador.
+        let size = size.min(1 << 50);
+        let before = RESERVED.fetch_add(size, Ordering::Relaxed);
+        (Reserved(size), before + size)
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        RESERVED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Borra el temporal pase lo que pase, también si se cae la conexión y la tarea se abandona.
+/// Si ya se ha colocado, no queda nada que borrar.
+struct Leftover(PathBuf);
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Lo que hace falta para hablar con el hub.
 pub(crate) struct Link {
@@ -119,7 +151,8 @@ async fn take(
     {
         return Err(io::Error::from(ErrorKind::InvalidData));
     }
-    let (h, u, size) = (home.clone(), user_home.clone(), push.size);
+    let (_reserved, size) = Reserved::new(push.size);
+    let (h, u) = (home.clone(), user_home.clone());
     let decided = tokio::task::spawn_blocking(move || decide(&h, &u, size, has_room))
         .await
         .map_err(io::Error::other)?;
@@ -133,6 +166,7 @@ async fn take(
     };
     let body = pick_up(&link, &push.req_id, 200).await?;
     let part = dir.join(format!(".rede-{}.part", push.req_id));
+    let _leftover = Leftover(part.clone());
     let still_wanted = {
         let dir = dir.clone();
         move || inbox(&home, &user_home).as_ref() == Some(&dir)
@@ -141,24 +175,20 @@ async fn take(
     let placed = match written {
         Ok(()) => {
             let (part, name) = (part.clone(), clean_name(&push.name));
-            tokio::task::spawn_blocking(move || place(&part, &dir, &name))
-                .await
-                .map_err(io::Error::other)
-                .and_then(|r| r)
+            tokio::task::spawn_blocking(move || {
+                mark_downloaded(&part);
+                place(&part, &dir, &name)
+            })
+            .await
+            .map_err(io::Error::other)
+            .and_then(|r| r)
         }
         Err(e) => Err(e),
     };
-    match placed {
-        Ok(path) => {
-            println!("{}", tr!("received {}", "recibido {}", path.display()));
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            Ok((201, name.into_owned()))
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(e)
-        }
-    }
+    let path = placed?;
+    println!("{}", tr!("received {}", "recibido {}", path.display()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok((201, name.into_owned()))
 }
 
 /// Escribe exactamente `size` bytes en un archivo nuevo, que solo su dueño puede leer.

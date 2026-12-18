@@ -229,14 +229,18 @@ pub async fn send_file(
     let mut tick = tokio::time::interval(SILENCE);
     tick.tick().await;
     let mut seen = 0;
-    let mut stuck = false;
+    let mut waited = 0;
     let response = loop {
         tokio::select! {
             r = &mut answer => break r.map_err(io::Error::other)?,
             _ = tick.tick() => {
                 let now = moved.load(Ordering::Relaxed);
-                // Con todo enviado, el otro equipo aún está escribiendo: un plazo más.
-                if now == seen && (now < size || std::mem::replace(&mut stuck, true)) {
+                // Con todo enviado, el otro equipo aún está guardando: unos plazos más, para
+                // no rendirse antes que el hub (5 minutos).
+                if now == size {
+                    waited += 1;
+                }
+                if now == seen && (now < size || waited > 5) {
                     return Err(silent());
                 }
                 seen = now;

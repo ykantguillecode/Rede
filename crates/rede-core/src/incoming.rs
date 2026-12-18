@@ -49,6 +49,24 @@ fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// Marca el archivo como "venido de fuera", como hace un navegador: Windows y macOS avisan antes
+/// de abrir un programa que la lleve. Si el disco no admite marcas, se queda sin ella.
+pub fn mark_downloaded(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    } else if cfg!(target_os = "macos") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", &format!("0083;{now:x};Rede;")])
+            .arg(path)
+            .status();
+    }
+}
+
 /// Mueve `part` a `dir/name` sin pisar nada: si ya existe prueba «name (2)», «name (3)»...
 /// El nombre se reserva creándolo (`create_new` falla si hay algo, aunque sea un symlink o el
 /// mismo nombre escrito con otra forma Unicode) y el `rename` solo sustituye esa reserva.
