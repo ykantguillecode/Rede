@@ -25,6 +25,10 @@ function paintTheme() {
 function translate() {
   document.documentElement.lang = lang === "es" ? "es-ES" : "en";
   for (const node of document.querySelectorAll("[data-i18n]")) node.textContent = t(node.dataset.i18n);
+  for (const node of document.querySelectorAll("[data-i18n-label]")) {
+    node.setAttribute("aria-label", t(node.dataset.i18nLabel));
+    node.setAttribute("title", t(node.dataset.i18nLabel));
+  }
 }
 
 function say(text, isError) {
@@ -372,6 +376,7 @@ function paintTree() {
   const items = signed ? devices : (state ? state.equipos.map((name) => ({ nombre: name })) : []);
   for (const device of items) {
     const li = element("li");
+    li.dataset.equipo = device.nombre;
     const row = element(signed ? "button" : "p", "");
     // Sin sesión no se sabe quién está encendido: sin punto.
     if (signed) row.appendChild(element("span", "punto" + (device.conectado ? " activo" : "")));
@@ -440,10 +445,27 @@ async function download(button, name, size, args) {
   button.disabled = false;
 }
 
-function tableRow(cells) {
+// Qué icono lleva un archivo, por su extensión.
+function iconFor(name) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (/^(jpe?g|png|gif|webp|svg|heic|bmp|tiff?)$/.test(ext)) return "imagen";
+  if (/^(mp3|m4a|flac|wav|ogg|opus|aac|mp4|m4v|mkv|mov|webm|avi)$/.test(ext)) return "medio";
+  if (/^(zip|rar|7z|tar|gz|bz2|xz|tgz)$/.test(ext)) return "comprimido";
+  return "";
+}
+
+// El nombre con su icono delante.
+function named(kind, node) {
+  const box = element("div", "nom");
+  box.appendChild(element("span", "ico " + kind));
+  box.appendChild(node);
+  return box;
+}
+
+function tableRow(cells, box) {
   const tr = element("tr");
   const [name, size, date, action] = cells;
-  for (const [className, content] of [["", name], ["num", size], ["fecha", date], ["", action]]) {
+  for (const [className, content] of [["sel", box], ["", name], ["num", size], ["fecha", date], ["", action]]) {
     const td = element("td", className);
     if (typeof content === "string") td.textContent = content;
     else if (content) td.appendChild(content);
@@ -453,31 +475,41 @@ function tableRow(cells) {
 }
 
 function folderButton(name, equipo, carpeta, ruta) {
-  const button = element("button", "carpeta", "▸ " + clean(name));
+  const button = element("button", "carpeta", clean(name));
   button.addEventListener("click", () => move(equipo, carpeta, ruta));
   return button;
 }
 
-function fileRow(label, name, size, mtime, args, online) {
+function fileRow(label, name, size, mtime, args, online, box) {
   const button = element("button", "bajar", t("download"));
   button.setAttribute("aria-label", t("download") + " " + clean(name));
   button.disabled = !online;
   button.addEventListener("click", () => download(button, name, size, args));
-  return tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), button]);
+  return tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), button], box);
 }
+
+// Orden de la lista: columna y sentido. Las carpetas siempre van delante.
+let sort = { col: "nombre", dir: 1 };
+const collate = (a, b) => a.localeCompare(b, lang, { numeric: true, sensitivity: "base" });
 
 // Lo marcado en la carpeta que se está viendo: "d:nombre" o "f:nombre".
 const marked = new Set();
+let anchor = null;
 let markedAt = "";
 let batch = false;
 
 function paintSelection() {
+  $("subir").hidden = !at.equipo;
   $("seleccion").hidden = !marked.size;
-  $("bajar-varios").textContent = t("downloadSelected", { n: marked.size });
+  $("sel-n").textContent = t("selectedN", { n: marked.size });
+  const boxes = document.querySelectorAll("#filas input[type=checkbox]");
+  $("todos").hidden = !boxes.length;
+  $("todos").checked = boxes.length > 0 && marked.size >= boxes.length;
+  $("bajar-varios").textContent = t("downloadSelected");
   $("bajar-varios").disabled = batch || !devices || !devices.some((d) => d.nombre === at.equipo && d.conectado);
 }
 
-function mark(key, name, content) {
+function mark(key, name) {
   const box = element("input");
   box.type = "checkbox";
   box.checked = marked.has(key);
@@ -485,12 +517,126 @@ function mark(key, name, content) {
   box.addEventListener("change", () => {
     if (box.checked) marked.add(key);
     else marked.delete(key);
-    paintSelection();
+    anchor = key;
+    syncMarks();
   });
-  const label = element("div", "marcable");
-  label.appendChild(box);
-  label.appendChild(content);
-  return label;
+  return box;
+}
+
+const rowList = () => Array.from($("filas").querySelectorAll("tr[data-key]"));
+
+// Una fila de la carpeta: se puede marcar con el ratón, recorrer con el teclado y abrir con doble clic.
+function selectable(tr, key, open) {
+  tr.dataset.key = key;
+  tr.tabIndex = -1;
+  tr._abrir = open;
+}
+
+// Pone las casillas y el color de las filas como dice `marked`.
+function syncMarks() {
+  for (const tr of rowList()) {
+    const on = marked.has(tr.dataset.key);
+    tr.classList.toggle("elegida", on);
+    const box = tr.querySelector("input[type=checkbox]");
+    if (box) box.checked = on;
+  }
+  const first = rowList()[0];
+  if (first && !$("filas").querySelector("tr[tabindex='0']")) first.tabIndex = 0;
+  paintSelection();
+}
+
+function selectRange(rows, from, to, keep) {
+  if (!keep) marked.clear();
+  const [a, b] = [Math.min(from, to), Math.max(from, to)];
+  for (let i = a; i <= b; i++) marked.add(rows[i].dataset.key);
+}
+
+function focusRow(tr) {
+  for (const r of rowList()) r.tabIndex = r === tr ? 0 : -1;
+  tr.focus();
+}
+
+// Un nivel hacia arriba: de la carpeta de dentro a su padre, de ahí a las carpetas del equipo, y a la lista de equipos.
+function up() {
+  if (at.ruta) move(at.equipo, at.carpeta, at.ruta.split("/").slice(0, -1).join("/"));
+  else if (at.carpeta) move(at.equipo);
+  else if (at.equipo) move(null);
+}
+
+$("subir").addEventListener("click", up);
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.closest && e.target.closest("input, textarea");
+  if (vista === "archivos" && !typing && (e.key === "Backspace" || (e.altKey && e.key === "ArrowUp"))) {
+    e.preventDefault();
+    up();
+  }
+});
+
+$("filas").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-key]");
+  if (!tr || e.target.closest("button, input, a")) return;
+  const rows = rowList();
+  const at_ = rows.indexOf(tr);
+  if (e.shiftKey && anchor && rows.some((r) => r.dataset.key === anchor)) {
+    selectRange(rows, rows.findIndex((r) => r.dataset.key === anchor), at_, e.ctrlKey || e.metaKey);
+  } else {
+    if (e.ctrlKey || e.metaKey) {
+      if (marked.has(tr.dataset.key)) marked.delete(tr.dataset.key);
+      else marked.add(tr.dataset.key);
+    } else {
+      marked.clear();
+      marked.add(tr.dataset.key);
+    }
+    anchor = tr.dataset.key;
+  }
+  focusRow(tr);
+  syncMarks();
+});
+
+$("filas").addEventListener("dblclick", (e) => {
+  const tr = e.target.closest("tr[data-key]");
+  if (tr && tr._abrir && !e.target.closest("button, input")) tr._abrir();
+});
+
+$("filas").addEventListener("keydown", (e) => {
+  const rows = rowList();
+  const tr = e.target.closest("tr[data-key]");
+  const onControl = e.target.closest("input, button");
+  if (!rows.length) return;
+  const i = tr ? rows.indexOf(tr) : -1;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const j = Math.max(0, Math.min(rows.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+    if (e.shiftKey && anchor) {
+      selectRange(rows, Math.max(0, rows.findIndex((r) => r.dataset.key === anchor)), j, false);
+    } else if (!e.ctrlKey && !e.metaKey) {
+      marked.clear();
+      marked.add(rows[j].dataset.key);
+      anchor = rows[j].dataset.key;
+    }
+    focusRow(rows[j]);
+    syncMarks();
+  } else if (e.key === "Enter" && tr && tr._abrir && !onControl) {
+    tr._abrir();
+  } else if (e.key === " " && tr && !onControl) {
+    e.preventDefault();
+    if (marked.has(tr.dataset.key)) marked.delete(tr.dataset.key);
+    else marked.add(tr.dataset.key);
+    anchor = tr.dataset.key;
+    syncMarks();
+  } else if ((e.key === "a" || e.key === "A") && (e.ctrlKey || e.metaKey) && !onControl) {
+    e.preventDefault();
+    selectRange(rows, 0, rows.length - 1, false);
+    syncMarks();
+  }
+});
+
+for (const th of document.querySelectorAll("th[data-col]")) {
+  th.querySelector("button").addEventListener("click", () => {
+    sort = sort.col === th.dataset.col ? { col: sort.col, dir: -sort.dir } : { col: th.dataset.col, dir: 1 };
+    painted = "";
+    explore();
+  });
 }
 
 function paintRows(listing) {
@@ -498,17 +644,19 @@ function paintRows(listing) {
   rows.textContent = "";
   let note = "";
   if (listing && listing.lista) {
-    for (const [equipo, carpeta, ruta, size, mtime] of listing.lista) {
+    const base = (r) => r.slice(r.lastIndexOf("/") + 1);
+    const hits = listing.lista.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[3] - b[3] : sort.col === "fecha" ? a[4] - b[4] : collate(base(a[2]), base(b[2]))));
+    for (const [equipo, carpeta, ruta, size, mtime] of hits) {
       const slash = ruta.lastIndexOf("/");
       const name = ruta.slice(slash + 1);
-      const where = element("button", "carpeta", [equipo, carpeta, ruta.slice(0, Math.max(slash, 0))].filter(Boolean).map(clean).join(" / "));
+      const where = element("button", "carpeta donde", [equipo, carpeta, ruta.slice(0, Math.max(slash, 0))].filter(Boolean).map(clean).join(" / "));
       where.addEventListener("click", () => {
         $("q").value = "";
         move(equipo, carpeta, ruta.slice(0, Math.max(slash, 0)));
       });
-      const label = element("div");
-      label.appendChild(element("span", "nombre", clean(name)));
-      label.appendChild(where);
+      const label = named(iconFor(name), element("div"));
+      label.lastChild.appendChild(element("span", "nombre", clean(name)));
+      label.lastChild.appendChild(where);
       const online = devices.some((d) => d.nombre === equipo && d.conectado);
       rows.appendChild(fileRow(label, name, size, mtime, { equipo, carpeta, ruta }, online));
     }
@@ -516,30 +664,45 @@ function paintRows(listing) {
     else if (!listing.total) note = t("noHits");
   } else if (!at.equipo) {
     for (const d of devices)
-      rows.appendChild(tableRow([folderButton(d.nombre, d.nombre), t(d.conectado ? "online" : "offline"),
-        d.visto && !d.conectado ? new Date(d.visto * 1000).toLocaleDateString(lang) : "", null]));
+    {
+      const tr = tableRow([named("carpeta", folderButton(d.nombre, d.nombre)), t(d.conectado ? "online" : "offline"),
+        d.visto && !d.conectado ? new Date(d.visto * 1000).toLocaleDateString(lang) : "", null]);
+      tr.dataset.equipo = d.nombre;
+      rows.appendChild(tr);
+    }
     if (!devices.length) note = t("noDevices");
   } else if (!at.carpeta) {
     const device = devices.filter((d) => d.nombre === at.equipo)[0];
     const shares = device ? Object.keys(device.carpetas) : [];
     for (const share of shares)
-      rows.appendChild(tableRow([folderButton(share, at.equipo, share), filesCount(device.carpetas[share]), "", null]));
+      rows.appendChild(tableRow([named("carpeta", folderButton(share, at.equipo, share)), filesCount(device.carpetas[share]), "", null]));
     if (!shares.length) note = t("noShares");
   } else {
     const device = devices.filter((d) => d.nombre === at.equipo)[0];
     const prefix = at.ruta ? at.ruta + "/" : "";
-    for (const [name, count] of listing.carpetas)
-      rows.appendChild(tableRow([mark("d:" + name, name, folderButton(name, at.equipo, at.carpeta, prefix + name)), filesCount(count), "", null]));
-    for (const [name, size, mtime] of listing.archivos) {
+    const folders = listing.carpetas.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[1] - b[1] : collate(a[0], b[0])) || collate(a[0], b[0]));
+    for (const [name, count] of folders) {
+      const tr = tableRow([named("carpeta", folderButton(name, at.equipo, at.carpeta, prefix + name)), filesCount(count), "", null], mark("d:" + name, name));
+      selectable(tr, "d:" + name, () => move(at.equipo, at.carpeta, prefix + name));
+      rows.appendChild(tr);
+    }
+    const files = listing.archivos.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[1] - b[1] : sort.col === "fecha" ? a[2] - b[2] : collate(a[0], b[0])) || collate(a[0], b[0]));
+    for (const [name, size, mtime] of files) {
       const args = { equipo: at.equipo, carpeta: at.carpeta, ruta: prefix + name };
       const online = Boolean(device && device.conectado);
-      rows.appendChild(fileRow(mark("f:" + name, name, element("span", "nombre", clean(name))), name, size, mtime, args, online));
+      const label = named(iconFor(name), element("span", "nombre", clean(name)));
+      const tr = fileRow(label, name, size, mtime, args, online, mark("f:" + name, name));
+      selectable(tr, "f:" + name, () => { const b = tr.querySelector("button.bajar"); if (b && !b.disabled) b.click(); });
+      rows.appendChild(tr);
     }
+    syncMarks();
     if (listing.resto) note = t("andMore", { n: listing.resto });
     else if (!rows.firstChild) note = t("emptyFolder");
     if (device && !device.conectado) note = t("deviceOff") + " " + note;
   }
   $("nota").textContent = note;
+  for (const th of document.querySelectorAll("th[data-col]"))
+    th.setAttribute("aria-sort", th.dataset.col === sort.col ? (sort.dir > 0 ? "ascending" : "descending") : "none");
 }
 
 let tried = false;
@@ -575,7 +738,7 @@ async function explore() {
     $("enviar").hidden = !(target && target.recibe);
     $("q").setAttribute("placeholder", t("searchFiles"));
     $("q").setAttribute("aria-label", t("searchFiles"));
-    const signature = JSON.stringify([lang, at, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
+    const signature = JSON.stringify([lang, at, sort, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
     if (signature !== painted) {
       painted = signature;
       const here = $("q").value.trim().length >= 2 ? "" : JSON.stringify([at.equipo, at.carpeta, at.ruta]);
@@ -609,21 +772,66 @@ $("mostrar").addEventListener("click", (e) => act(e.target, "", () => invoke("mo
 $("bandeja-boton").addEventListener("click", (e) =>
   act(e.target, "", () => invoke("bandeja", { encender: !state.bandeja })));
 $("bandeja-abrir").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_bandeja")));
-$("enviar").addEventListener("click", async (e) => {
-  const button = e.target;
-  const equipo = at.equipo;
-  button.disabled = true;
+let sendingNow = false;
+
+// Manda archivos a un equipo con la orden `command` ("enviar" pregunta cuáles; "enviar_soltado" usa lo soltado).
+async function sendTo(equipo, command) {
+  if (sendingNow) return;
+  sendingNow = true;
+  $("enviar").disabled = true;
   $("mostrar").hidden = true;
   const progress = new window.__TAURI__.core.Channel();
   progress.onmessage = (p) =>
     say(t("sending", { name: clean(p.nombre), done: bytes(p.hecho), total: bytes(p.total) }));
   try {
-    const sent = await invoke("enviar", { equipo, progreso: progress });
-    say(sent ? t("sent", { n: sent, device: clean(equipo) }) : "");
+    const [sent, skipped] = await invoke(command, { equipo, progreso: progress });
+    const note = skipped ? " " + t("skippedFolders", { n: skipped }) : "";
+    say(sent ? t("sent", { n: sent, device: clean(equipo) }) + note : skipped ? t("onlyFiles") : "", !sent && skipped > 0);
   } catch (err) {
     say(String(err), true);
   }
-  button.disabled = false;
+  $("enviar").disabled = false;
+  sendingNow = false;
+}
+$("enviar").addEventListener("click", () => sendTo(at.equipo, "enviar"));
+
+// Arrastrar desde el sistema: el sistema avisa por dónde va (Rust, en píxeles de la página) y las rutas
+// se quedan en Rust; la ventana solo decide a qué equipo van.
+function dropTarget(x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el) return null;
+  const device = el.closest("[data-equipo]");
+  const name = device ? device.dataset.equipo : vista === "archivos" && at.equipo && el.closest("#explorador") ? at.equipo : null;
+  if (name) {
+    const target = devices && devices.filter((d) => d.nombre === name)[0];
+    return { kind: "equipo", name, node: device || document.querySelector(".tabla"), ok: Boolean(target && target.recibe) };
+  }
+  if (vista === "equipo" && el.closest("#zona-carpetas")) return { kind: "carpetas", node: $("zona-carpetas"), ok: true };
+  return null;
+}
+
+function markDrop(target) {
+  for (const node of document.querySelectorAll(".suelta-si, .suelta-no")) node.classList.remove("suelta-si", "suelta-no");
+  if (target) target.node.classList.add(target.ok ? "suelta-si" : "suelta-no");
+}
+
+window.__TAURI__.event.listen("arrastre", (event) => {
+  const p = event.payload;
+  if (p.fase === "sale") return markDrop(null);
+  const target = dropTarget(p.x, p.y);
+  if (p.fase !== "suelta") return markDrop(target);
+  markDrop(null);
+  if (!target) say(t("dropNowhere"), true);
+  else if (target.kind === "carpetas") act($("anadir"), "", () => invoke("anadir_soltado"));
+  else if (!target.ok) say(t("notReceiving", { device: clean(target.name) }), true);
+  else sendTo(target.name, "enviar_soltado");
+});
+
+$("todos").addEventListener("change", (e) => {
+  for (const box of document.querySelectorAll("#filas input[type=checkbox]")) {
+    box.checked = e.target.checked;
+    box.dispatchEvent(new Event("change"));
+  }
 });
 $("desmarcar").addEventListener("click", () => {
   marked.clear();
@@ -684,6 +892,13 @@ for (const input of document.querySelectorAll("#ajustes input")) {
     input.focus();
   });
 }
+
+// Barra de la ventana propia. En macOS los círculos van a la izquierda.
+if (/Mac/.test(navigator.platform)) document.documentElement.classList.add("mac");
+const appWindow = window.__TAURI__.window.getCurrentWindow();
+$("v-min").addEventListener("click", () => appWindow.minimize());
+$("v-max").addEventListener("click", () => appWindow.toggleMaximize());
+$("v-cerrar").addEventListener("click", () => appWindow.close());
 
 darkSystem.addListener(paintTheme);
 say("");

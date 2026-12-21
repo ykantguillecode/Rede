@@ -42,6 +42,57 @@ pub struct Sesion {
     ultima: Mutex<Option<PathBuf>>,
     /// La descarga de varios que está en marcha, para poder pararla.
     lote: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Lo último que se ha soltado sobre la ventana. Las rutas las da el sistema, nunca la ventana web.
+    soltado: Mutex<Vec<PathBuf>>,
+}
+
+/// Cuántos elementos se aceptan en un solo arrastre.
+const DROP_MAX: usize = 1000;
+
+impl Sesion {
+    fn retener(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut slot) = self.soltado.lock() {
+            *slot = paths;
+        }
+    }
+
+    /// Lo soltado, una sola vez.
+    pub fn soltado(&self) -> Vec<PathBuf> {
+        self.soltado
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct Arrastre {
+    fase: &'static str,
+    x: f64,
+    y: f64,
+    n: usize,
+}
+
+/// Cuenta a la ventana por dónde va un arrastre de archivos (en píxeles de la página).
+pub fn arrastre(app: &AppHandle, event: &tauri::DragDropEvent) {
+    use tauri::{Emitter, Manager};
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let (fase, position, n) = match event {
+        tauri::DragDropEvent::Enter { paths, position } => ("entra", Some(position), paths.len()),
+        tauri::DragDropEvent::Over { position } => ("sobre", Some(position), 0),
+        tauri::DragDropEvent::Drop { paths, position } => {
+            app.state::<Sesion>()
+                .retener(paths.iter().take(DROP_MAX).cloned().collect());
+            ("suelta", Some(position), paths.len())
+        }
+        tauri::DragDropEvent::Leave => ("sale", None, 0),
+        _ => return,
+    };
+    let (x, y) = position.map_or((0.0, 0.0), |p| (p.x / scale, p.y / scale));
+    let _ = app.emit("arrastre", Arrastre { fase, x, y, n });
 }
 
 #[derive(Clone)]
@@ -620,23 +671,20 @@ pub struct Envio {
     total: u64,
 }
 
-/// Pregunta qué archivos y los manda a `equipo`. Devuelve cuántos han llegado.
-#[tauri::command]
-pub async fn enviar(
-    app: AppHandle,
-    sesion: State<'_, Sesion>,
-    equipo: String,
+/// Manda cada archivo de `files` (las carpetas se saltan) a `equipo`. Devuelve (enviados, saltados).
+async fn send_paths(
+    sesion: &Sesion,
+    equipo: &str,
+    files: Vec<PathBuf>,
     progreso: Channel<Envio>,
-) -> Answer<usize> {
+) -> Answer<(usize, usize)> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let picked =
-        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_files())
-            .await
-            .map_err(|e| e.to_string())?;
-    let files = picked.unwrap_or_default();
-    let count = files.len();
-    for file in files {
-        let from = file.into_path().map_err(|e| e.to_string())?;
+    let (mut sent, mut skipped) = (0, 0);
+    for from in files {
+        if !std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
+            skipped += 1;
+            continue;
+        }
         let nombre = from
             .file_name()
             .unwrap_or_default()
@@ -654,11 +702,44 @@ pub async fn enviar(
                 });
             }
         };
-        web::send_file(&entrada.target, &entrada.cookie, &equipo, &from, report)
+        web::send_file(&entrada.target, &entrada.cookie, equipo, &from, report)
             .await
             .map_err(|e| format!("{nombre}: {}", sesion.failed(e)))?;
+        sent += 1;
     }
-    Ok(count)
+    Ok((sent, skipped))
+}
+
+/// Pregunta qué archivos y los manda a `equipo`. Devuelve cuántos han llegado.
+#[tauri::command]
+pub async fn enviar(
+    app: AppHandle,
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    progreso: Channel<Envio>,
+) -> Answer<(usize, usize)> {
+    sesion.current().ok_or_else(not_signed_in)?;
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_files())
+            .await
+            .map_err(|e| e.to_string())?;
+    let files = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| f.into_path().ok())
+        .collect();
+    send_paths(&sesion, &equipo, files, progreso).await
+}
+
+/// Manda lo que se acaba de soltar sobre la ventana.
+#[tauri::command]
+pub async fn enviar_soltado(
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    progreso: Channel<Envio>,
+) -> Answer<(usize, usize)> {
+    let files = sesion.soltado();
+    send_paths(&sesion, &equipo, files, progreso).await
 }
 
 /// Abre una carpeta o una dirección con lo que use el sistema.

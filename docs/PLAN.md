@@ -110,8 +110,15 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - [x] **Reanudar descargas** cortadas (ETag + If-Range): deja `archivo.part` y `archivo.part.etag` hasta terminar.
 - [x] **Descargar varios archivos y carpetas** desde la app, de uno en uno. Los que ya están (mismo nombre y tamaño) se saltan.
 - [x] **Recordar la contraseña del hub** en el llavero del sistema (solo la app). «Salir» la olvida.
+- [x] **Interfaz renovada**: barra de ventana propia (sin la del sistema), paleta nueva (acento principal lima en el oscuro y
+      púrpura en el claro, y el otro como acento pequeño), Bricolage Grotesque y JetBrains Mono junto a Inter, casillas
+      alineadas, ordenar por columna, selección con Mayús/Ctrl y teclado, subir de nivel.
+- [x] **Añadir varias carpetas a la vez** (selector, `rede share a b c` o soltándolas en «Este equipo»); los nombres de
+      carpeta admiten espacios y tildes (`validate_share_name`). Soltar archivos sobre un equipo los envía a su bandeja
+      (nunca dentro de una carpeta compartida: siguen siendo de solo lectura). Las rutas soltadas se quedan en Rust.
 - Para recibir, el equipo necesita Rede 0.2.0; `~/Library` de macOS ya no se puede compartir (ni iCloud Drive, que vive dentro).
-- Sin probar: entre dos máquinas reales; el llavero (`cargo test -p rede-app -- --ignored`) en los tres sistemas; los
+- Sin probar: la ventana sin barra del sistema (mover, redimensionar, maximizar) y el arrastrar y soltar en las ventanas reales de
+  Linux, macOS y Windows; entre dos máquinas reales; el llavero (`cargo test -p rede-app -- --ignored`) en los tres sistemas; los
   diálogos de elegir archivos y carpetas en WebKitGTK y Big Sur; la marca de cuarentena en macOS y Windows; carpetas
   enormes; convivencia con binarios 0.1.0.
 

@@ -351,28 +351,74 @@ pub async fn emparejar_aqui() -> Answer<String> {
     blocking(|| Ok(start_agent(pair_here()?))).await
 }
 
+/// Empieza a compartir varias carpetas; una que falle no impide las demás. Devuelve el aviso.
+fn share_dirs(dirs: Vec<PathBuf>) -> io::Result<String> {
+    let (home, user) = (config::rede_home()?, config::user_home()?);
+    let results = {
+        let _lock = config::lock(&home)?;
+        let mut cfg = Config::load(&home, &user)?;
+        let results = cfg.add_shares(&home, &user, &dirs);
+        cfg.save(&home)?;
+        results
+    };
+    let added = results.iter().filter(|(_, r)| r.is_ok()).count();
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(dir, r)| r.as_ref().err().map(|e| format!("{}: {e}", dir.display())))
+        .collect();
+    if added == 0 && !failed.is_empty() {
+        return Err(io::Error::other(failed.join("\n")));
+    }
+    // En el equipo del hub, compartir una carpeta basta para verla: se empareja consigo mismo.
+    if added > 0 && service::installed(Role::Hub) && !device::paired(&home) {
+        service::remember(Role::Agent, true)?;
+        start_agent(pair_here()?);
+    }
+    let mut note = match added {
+        0 => String::new(),
+        n => tr!(
+            "Now sharing {n} folder(s).",
+            "Ahora se comparten {n} carpeta(s)."
+        ),
+    };
+    if !failed.is_empty() {
+        let list = failed.join("; ");
+        note += &tr!(" Could not add: {list}", " No se han podido añadir: {list}");
+    }
+    Ok(note)
+}
+
+/// Elige una o varias carpetas y las empieza a compartir.
 #[tauri::command]
-pub async fn anadir_carpeta(app: AppHandle) -> Answer<()> {
+pub async fn anadir_carpeta(app: AppHandle) -> Answer<String> {
     blocking(move || {
-        let Some(picked) = app.dialog().file().blocking_pick_folder() else {
-            return Ok(());
+        let Some(picked) = app.dialog().file().blocking_pick_folders() else {
+            return Ok(String::new());
         };
-        let dir: PathBuf = picked.into_path().map_err(io::Error::other)?;
-        let (home, user) = (config::rede_home()?, config::user_home()?);
-        {
-            let _lock = config::lock(&home)?;
-            let mut cfg = Config::load(&home, &user)?;
-            cfg.add_share(&home, &user, &dir, None)?;
-            cfg.save(&home)?;
-        }
-        // En el equipo del hub, compartir una carpeta basta para verla: se empareja consigo mismo.
-        if service::installed(Role::Hub) && !device::paired(&home) {
-            service::remember(Role::Agent, true)?;
-            start_agent(pair_here()?);
-        }
-        Ok(())
+        let dirs = picked
+            .into_iter()
+            .map(|p| p.into_path().map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()?;
+        share_dirs(dirs)
     })
     .await
+}
+
+/// Comparte las carpetas que se acaban de soltar sobre la ventana (los archivos sueltos se ignoran).
+#[tauri::command]
+pub async fn anadir_soltado(sesion: tauri::State<'_, crate::archivos::Sesion>) -> Answer<String> {
+    let dirs: Vec<PathBuf> = sesion
+        .soltado()
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
+    if dirs.is_empty() {
+        return Err(tr!(
+            "Drop folders here; single files can be sent to another device instead",
+            "Suelta aquí carpetas; los archivos sueltos se pueden enviar a otro equipo"
+        ));
+    }
+    blocking(move || share_dirs(dirs)).await
 }
 
 /// Enciende (eligiendo la carpeta) o apaga la recepción de archivos.

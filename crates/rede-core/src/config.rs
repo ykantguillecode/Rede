@@ -58,6 +58,26 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     }
 }
 
+/// El nombre de una carpeta compartida es solo un rótulo (va codificado en las URL y como clave de
+/// JSON, nunca como ruta): vale casi todo, con espacios, tildes y paréntesis. Fuera, lo que
+/// confunde o engaña: separadores de ruta, caracteres de control y las letras que dan la vuelta al texto.
+pub fn validate_share_name(name: &str) -> io::Result<()> {
+    let bidi = |c: char| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let ok = (1..=128).contains(&name.len())
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\' || bidi(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(tr!(
+            "invalid folder name: {name:?}. It cannot contain / or \\, start or end with a space, or exceed 128 bytes",
+            "nombre de carpeta no válido: {name:?}. No puede llevar / ni \\, empezar o acabar en espacio, ni pasar de 128 bytes"
+        )))
+    }
+}
+
 /// Bloqueo exclusivo, hasta que se suelte el `File`. Hay que tenerlo durante todo el
 /// cargar-modificar-guardar, o un `share` simultáneo puede deshacer un `unshare`.
 pub fn lock(home: &Path) -> io::Result<File> {
@@ -178,7 +198,8 @@ impl Config {
         cfg.shares.retain(|name, dir| {
             // Si la carpeta ya no existe se comprueba tal cual; safe_open no la abrirá.
             let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            let checked = validate_name(name).and_then(|_| check_dir(&home, user_home, &real));
+            let checked =
+                validate_share_name(name).and_then(|_| check_dir(&home, user_home, &real));
             if let Err(e) = &checked
                 && first_time(format!("{name}: {e}"))
             {
@@ -246,11 +267,10 @@ impl Config {
             )));
         }
         let name = match name {
-            Some(n) => n,
-            None => dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-        }
-        .to_owned();
-        validate_name(&name)?;
+            Some(n) => n.to_owned(),
+            None => self.derive_name(&dir),
+        };
+        validate_share_name(&name)?;
         if self.shares.contains_key(&name) {
             return Err(invalid(tr!(
                 "a shared folder named {name} already exists; pick another with --name",
@@ -259,6 +279,56 @@ impl Config {
         }
         self.shares.insert(name.clone(), dir.clone());
         Ok((name, dir))
+    }
+
+    /// El nombre con el que se enseña `dir`: el de la carpeta, limpiado, y con " (2)"… si ya existe.
+    fn derive_name(&self, dir: &Path) -> String {
+        let raw = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mut base: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '/' | '\\') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .filter(|c| validate_share_name(&c.to_string()).is_ok() || *c == ' ')
+            .collect();
+        base = base.trim().to_owned();
+        while base.len() > 120 {
+            base.pop();
+        }
+        let base = if base.is_empty() {
+            "folder".to_owned()
+        } else {
+            base.trim().to_owned()
+        };
+        let mut name = base.clone();
+        for n in 2..1000 {
+            if !self.shares.contains_key(&name) {
+                break;
+            }
+            name = format!("{base} ({n})");
+        }
+        name
+    }
+
+    /// Comparte varias carpetas a la vez. Una que falle no impide las demás: cada una trae su resultado.
+    pub fn add_shares(
+        &mut self,
+        home: &Path,
+        user_home: &Path,
+        dirs: &[PathBuf],
+    ) -> Vec<(PathBuf, io::Result<String>)> {
+        dirs.iter()
+            .map(|dir| {
+                let added = self
+                    .add_share(home, user_home, dir, None)
+                    .map(|(name, _)| name);
+                (dir.clone(), added)
+            })
+            .collect()
     }
 
     /// Enciende la recepción de archivos en `dir`, o la apaga con `None`.
@@ -574,5 +644,57 @@ mod tests {
         for dir in ["Documents/Library", "Libros"] {
             assert!(!mac_library(home, &home.join(dir)), "{dir}");
         }
+    }
+
+    #[test]
+    fn los_nombres_de_carpeta_admiten_espacios_y_no_engañan() {
+        for good in ["4º Biotec (2026)", "Música & más", "a b", "Fotos.2026", "x"] {
+            validate_share_name(good).unwrap();
+        }
+        for bad in [
+            "",
+            " a",
+            "a ",
+            "a/b",
+            "a\\b",
+            "a\tb",
+            "a\u{202E}b",
+            &"a".repeat(129),
+        ] {
+            assert!(validate_share_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn varias_carpetas_a_la_vez_aunque_alguna_falle_o_se_llamen_igual() {
+        let e = env();
+        for d in ["a/Mis documentos", "b/Mis documentos", "c/Música (2026)"] {
+            fs::create_dir_all(e.user.join(d)).unwrap();
+        }
+        let mut c = Config::default();
+        let dirs: Vec<PathBuf> = [
+            "a/Mis documentos",
+            "b/Mis documentos",
+            "no-existe",
+            "c/Música (2026)",
+        ]
+        .iter()
+        .map(|d| e.user.join(d))
+        .collect();
+        let got = c.add_shares(&e.home, &e.user, &dirs);
+        let names: Vec<_> = got
+            .iter()
+            .map(|(_, r)| r.as_deref().ok().map(String::from))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Some("Mis documentos".into()),
+                Some("Mis documentos (2)".into()),
+                None,
+                Some("Música (2026)".into())
+            ]
+        );
+        assert_eq!(c.shares.len(), 3);
     }
 }

@@ -4,7 +4,7 @@
   "build": { "frontendDist": "web" },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{ "title": "Rede", "width": 1100, "height": 720, "minWidth": 820, "minHeight": 520 }],
+    "windows": [{ "title": "Rede", "width": 1100, "height": 720, "minWidth": 820, "minHeight": 520, "decorations": false, "center": true }],
     "security": {
       "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self'",
       "freezePrototype": true

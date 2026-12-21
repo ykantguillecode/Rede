@@ -1,7 +1,7 @@
 //! Puente de descargas: el navegador pide por `/dl`, el agente entrega por `/upload`
 //! y el hub conecta un cuerpo con el otro sin guardar nada.
 
-use super::{AgentName, Shared, rel_ok, validate_name};
+use super::{AgentName, Shared, rel_ok, validate_name, validate_share_name};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -77,7 +77,7 @@ pub(crate) async fn download(
     headers: HeaderMap,
 ) -> Response {
     // axum ya ha decodificado los %2F y %2e: aquí se ve la ruta de verdad.
-    if validate_name(&device).is_err() || validate_name(&share).is_err() || !rel_ok(&path) {
+    if validate_name(&device).is_err() || validate_share_name(&share).is_err() || !rel_ok(&path) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let text = |name| {

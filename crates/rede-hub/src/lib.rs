@@ -24,7 +24,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
-use rede_core::config::{self, validate_name, write_atomic};
+use rede_core::config::{self, validate_name, validate_share_name, write_atomic};
 use rede_core::discover::{self, Kind};
 use rede_core::path::rel_ok;
 use rede_core::protocol::{self, AgentMsg, DEAD_AFTER, DeviceView, HubMsg, MAX_MESSAGE, Shares};
@@ -278,9 +278,9 @@ async fn refresh(state: &Shared) {
 }
 
 fn valid(shares: &Shares) -> bool {
-    shares
-        .iter()
-        .all(|(name, files)| validate_name(name).is_ok() && files.iter().all(|f| rel_ok(&f.path)))
+    shares.iter().all(|(name, files)| {
+        validate_share_name(name).is_ok() && files.iter().all(|f| rel_ok(&f.path))
+    })
 }
 
 fn save(dir: &Path, name: &str, device: &Device) -> io::Result<()> {

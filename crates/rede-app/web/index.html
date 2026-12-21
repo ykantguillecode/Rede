@@ -8,11 +8,16 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <header>
-    <img src="logo.svg" alt="" width="36" height="36">
-    <div class="titulo">
+  <header data-tauri-drag-region>
+    <div class="marca" data-tauri-drag-region>
+      <img src="logo.svg" alt="" width="24" height="24">
       <h1 translate="no">Rede</h1>
-      <p id="resumen" data-i18n="loading">Loading…</p>
+    </div>
+    <p id="resumen" data-tauri-drag-region data-i18n="loading">Loading…</p>
+    <div class="ventana">
+      <button id="v-min" class="minimizar" data-i18n-label="minimize"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6h9"/></svg></button>
+      <button id="v-max" class="maximizar" data-i18n-label="maximize"><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg></button>
+      <button id="v-cerrar" class="cerrar" data-i18n-label="close"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2l-8 8"/></svg></button>
     </div>
   </header>
 
@@ -60,26 +65,30 @@
       </form>
     </section>
     <div id="navegacion" hidden>
-      <div class="cabecera">
-        <ol id="migas"></ol>
-        <div>
+      <div class="herramientas">
+        <div class="buscador"><input id="q" type="search" autocomplete="off" spellcheck="false"></div>
+        <div class="acciones">
           <button id="enviar" class="primario" data-i18n="sendFiles" hidden>Send files…</button>
           <button id="navegador" data-i18n="openBrowser">Open in browser</button>
           <button id="salir" class="plano" data-i18n="signOut">Sign out</button>
         </div>
       </div>
-      <input id="q" type="search" autocomplete="off" spellcheck="false">
-      <div id="seleccion" class="junto" hidden>
-        <button id="bajar-varios" class="primario"></button>
-        <button id="desmarcar" class="plano" data-i18n="clearSelection">Clear selection</button>
+      <div class="ruta">
+        <button id="subir" class="icono" data-i18n-label="up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        <ol id="migas"></ol>
       </div>
-      <section>
+      <section class="tabla">
         <table>
-          <thead><tr><th data-i18n="colName">Name</th><th class="num" data-i18n="colSize">Size</th><th class="fecha" data-i18n="colDate">Modified</th><th></th></tr></thead>
+          <thead><tr><th class="sel"><input type="checkbox" id="todos" hidden></th><th data-col="nombre" aria-sort="ascending"><button class="orden" data-i18n="colName">Name</button></th><th class="num" data-col="tamano" aria-sort="none"><button class="orden" data-i18n="colSize">Size</button></th><th class="fecha" data-col="fecha" aria-sort="none"><button class="orden" data-i18n="colDate">Modified</button></th><th class="accion"></th></tr></thead>
           <tbody id="filas"></tbody>
         </table>
         <p id="nota" class="ayuda"></p>
       </section>
+      <div id="seleccion" hidden>
+        <span id="sel-n" class="cuenta"></span>
+        <button id="bajar-varios" class="primario"></button>
+        <button id="desmarcar" class="plano" data-i18n="clearSelection">Clear selection</button>
+      </div>
     </div>
   </main>
 
@@ -120,11 +129,12 @@
   </main>
 
   <main id="principal" class="columnas" hidden>
-    <section>
+    <section id="zona-carpetas">
       <div class="cabecera">
         <h2 data-i18n="folders">Shared folders</h2>
         <button id="anadir" class="primario" data-i18n="addFolder">Add folder…</button>
       </div>
+      <p class="ayuda" data-i18n="dropFoldersHint">You can also drop folders here.</p>
       <ul id="carpetas" class="filas"></ul>
 
       <div class="cabecera">

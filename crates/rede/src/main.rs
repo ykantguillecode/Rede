@@ -22,10 +22,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start sharing a folder
+    /// Start sharing one or more folders
     Share {
-        dir: PathBuf,
-        /// Name it will be shown as (default: the folder's name)
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Name it will be shown as (default: the folder's name; only with a single folder)
         #[arg(long)]
         name: Option<String>,
     },
@@ -452,17 +453,45 @@ fn run(cmd: Cmd) -> io::Result<()> {
     let _lock = config::lock(&home)?;
     let mut cfg = Config::load(&home, &user_home)?;
     match cmd {
-        Cmd::Share { dir, name } => {
-            let (name, dir) = cfg.add_share(&home, &user_home, &dir, name.as_deref())?;
+        Cmd::Share { dirs, name } => {
+            if name.is_some() && dirs.len() > 1 {
+                return Err(io::Error::other(tr!(
+                    "--name only works with a single folder",
+                    "--name solo sirve con una carpeta"
+                )));
+            }
+            let results = match name.as_deref() {
+                Some(n) => vec![(
+                    dirs[0].clone(),
+                    cfg.add_share(&home, &user_home, &dirs[0], Some(n))
+                        .map(|(n, _)| n),
+                )],
+                None => cfg.add_shares(&home, &user_home, &dirs),
+            };
             cfg.save(&home)?;
-            println!(
-                "{}",
-                tr!(
-                    "sharing {} as {name}",
-                    "compartiendo {} como {name}",
-                    config::display_path(&dir)
-                )
-            );
+            let mut failed = 0;
+            for (dir, result) in results {
+                match result {
+                    Ok(name) => println!(
+                        "{}",
+                        tr!(
+                            "sharing {} as {name}",
+                            "compartiendo {} como {name}",
+                            config::display_path(&dir)
+                        )
+                    ),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{}: {e}", dir.display());
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(io::Error::other(tr!(
+                    "{failed} folder(s) could not be shared",
+                    "no se han podido compartir {failed} carpeta(s)"
+                )));
+            }
         }
         Cmd::Unshare { name } => {
             cfg.remove_share(&name)?;

@@ -116,9 +116,19 @@ fn window() -> io::Result<()> {
             archivos::cancelar_descarga,
             archivos::mostrar_descarga,
             archivos::enviar,
+            archivos::enviar_soltado,
+            commands::anadir_soltado,
         ])
         .setup(|app| {
             tauri::async_runtime::spawn_blocking(commands::first_run);
+            if let Some(window) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::DragDrop(drag) = event {
+                        archivos::arrastre(&handle, drag);
+                    }
+                });
+            }
             // Sin bandeja (algunos escritorios Linux), cerrar la ventana cierra la app.
             match tray(app.handle()) {
                 Ok(()) => {
