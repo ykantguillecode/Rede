@@ -6,6 +6,7 @@ default-members = ["crates/rede", "crates/rede-agent", "crates/rede-core", "crat
 
 [workspace.package]
 version = "0.2.0"
+license = "GPL-3.0-or-later"
 
 # Sin esto, los tests que comprueban contraseñas tardarían segundos cada uno.
 [profile.dev.package.argon2]
