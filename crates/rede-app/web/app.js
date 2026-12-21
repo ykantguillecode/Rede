@@ -124,7 +124,7 @@ function summary(s) {
   return t(s.hub.instalado ? "summaryHub" : "summaryNone");
 }
 
-const VIEWS = { archivos: "explorador", equipo: "principal", hub: "hub", ajustes: "ajustes" };
+const VIEWS = { archivos: "explorador", mapa: "mapa-vista", equipo: "principal", hub: "hub", ajustes: "ajustes" };
 
 function showView(s) {
   const first = s.primera_vez && !s.windows;
@@ -142,7 +142,8 @@ function showView(s) {
 function go(name) {
   vista = name;
   showView(state);
-  if (name === "archivos") explore();
+  if (name === "archivos" || name === "mapa") explore();
+  if (name === "ajustes") loadTailscale();
 }
 
 function render(s) {
@@ -150,7 +151,9 @@ function render(s) {
   theme = s.tema;
   paintTheme();
   translate();
+  document.documentElement.classList.toggle("mac", s.mac === true);
   showView(s);
+  $("aj-hub").hidden = !s.hub.instalado;
   for (const input of document.querySelectorAll("#ajustes input"))
     input.checked = input.value === (input.name === "idioma" ? lang : theme);
   $("resumen").removeAttribute("data-i18n");
@@ -218,7 +221,7 @@ async function refresh() {
       const first = state === null;
       state = s;
       render(s);
-      if (first || vista === "archivos") explore();
+      explore();
     }
   } catch (e) {
     paintTheme(); // para que se vea el error
@@ -480,12 +483,23 @@ function folderButton(name, equipo, carpeta, ruta) {
   return button;
 }
 
-function fileRow(label, name, size, mtime, args, online, box) {
+function fileRow(label, name, size, mtime, args, online, box, onView) {
   const button = element("button", "bajar", t("download"));
   button.setAttribute("aria-label", t("download") + " " + clean(name));
   button.disabled = !online;
   button.addEventListener("click", () => download(button, name, size, args));
-  return tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), button], box);
+  const actions = element("div");
+  if (onView && viewKind(name)) {
+    const view = element("button", "ver", t("view"));
+    view.setAttribute("aria-label", t("view") + " " + clean(name));
+    view.disabled = !online;
+    view.addEventListener("click", onView);
+    actions.appendChild(view);
+  }
+  actions.appendChild(button);
+  const tr = tableRow([label, bytes(size), new Date(mtime * 1000).toLocaleDateString(lang), actions], box);
+  tr.lastChild.className = "accion-fila";
+  return tr;
 }
 
 // Orden de la lista: columna y sentido. Las carpetas siempre van delante.
@@ -658,7 +672,8 @@ function paintRows(listing) {
       label.lastChild.appendChild(element("span", "nombre", clean(name)));
       label.lastChild.appendChild(where);
       const online = devices.some((d) => d.nombre === equipo && d.conectado);
-      rows.appendChild(fileRow(label, name, size, mtime, { equipo, carpeta, ruta }, online));
+      const item = { name, size, args: { equipo, carpeta, ruta } };
+      rows.appendChild(fileRow(label, name, size, mtime, item.args, online, null, () => openViewer([item], 0)));
     }
     if (listing.total > listing.lista.length) note = t("narrow", { n: listing.total - listing.lista.length });
     else if (!listing.total) note = t("noHits");
@@ -687,12 +702,21 @@ function paintRows(listing) {
       rows.appendChild(tr);
     }
     const files = listing.archivos.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[1] - b[1] : sort.col === "fecha" ? a[2] - b[2] : collate(a[0], b[0])) || collate(a[0], b[0]));
+    const online = Boolean(device && device.conectado);
+    // Lo que se puede ver, en el orden en que se muestra: el visor pasa de uno a otro con las flechas.
+    const viewable = files
+      .filter(([name]) => viewKind(name))
+      .map(([name, size]) => ({ name, size, args: { equipo: at.equipo, carpeta: at.carpeta, ruta: prefix + name } }));
     for (const [name, size, mtime] of files) {
       const args = { equipo: at.equipo, carpeta: at.carpeta, ruta: prefix + name };
-      const online = Boolean(device && device.conectado);
       const label = named(iconFor(name), element("span", "nombre", clean(name)));
-      const tr = fileRow(label, name, size, mtime, args, online, mark("f:" + name, name));
-      selectable(tr, "f:" + name, () => { const b = tr.querySelector("button.bajar"); if (b && !b.disabled) b.click(); });
+      const show = () => openViewer(viewable, viewable.findIndex((v) => v.name === name));
+      const tr = fileRow(label, name, size, mtime, args, online, mark("f:" + name, name), show);
+      selectable(tr, "f:" + name, () => {
+        if (viewKind(name) && online) return show();
+        const b = tr.querySelector("button.bajar");
+        if (b && !b.disabled) b.click();
+      });
       rows.appendChild(tr);
     }
     syncMarks();
@@ -706,13 +730,16 @@ function paintRows(listing) {
 }
 
 let tried = false;
+let picked = null; // equipo elegido en el esquema de la red ("#hub" para el hub)
 
 // Pide lo que se está mirando y redibuja solo si cambió, para no perder el foco ni un clic.
 async function explore() {
-  if (!state || vista !== "archivos" || document.hidden) return;
+  if (!state || document.hidden) return;
   const mine = ++visit;
   try {
-    let found = await invoke("equipos_hub");
+    // Sin hub (primera vez, o sin emparejar) no hay a quién preguntar ni contraseña que probar.
+    const hubless = !state.hub_emparejado && !state.hub.instalado;
+    let found = hubless ? null : await invoke("equipos_hub");
     // Con la contraseña recordada se entra solo. Un intento hasta que vuelva a haber sesión, para
     // no insistir contra un hub que la rechaza.
     if (found === null && !tried) {
@@ -722,33 +749,36 @@ async function explore() {
     if (found !== null) tried = false;
     if (mine !== visit) return;
     devices = found;
-    const hubless = found === null && !state.hub_emparejado && !state.hub.instalado;
     $("sin-hub").hidden = !hubless;
     $("sesion").hidden = found !== null || hubless;
     $("navegacion").hidden = found === null;
     let listing = null;
     if (found !== null) {
       if (at.equipo && !found.some((d) => d.nombre === at.equipo)) at = { equipo: null, carpeta: null, ruta: "" };
-      const texto = $("q").value.trim();
-      if (texto.length >= 2) listing = await invoke("buscar_archivos", { equipos: found.map((d) => d.nombre), texto });
-      else if (at.carpeta) listing = await invoke("listar", at);
+      // Los archivos solo se piden si se están mirando; el estado de los equipos, siempre.
+      if (vista === "archivos") {
+        const texto = $("q").value.trim();
+        if (texto.length >= 2) listing = await invoke("buscar_archivos", { equipos: found.map((d) => d.nombre), texto });
+        else if (at.carpeta) listing = await invoke("listar", at);
+      }
       if (mine !== visit) return;
     }
     const target = found && found.filter((d) => d.nombre === at.equipo)[0];
     $("enviar").hidden = !(target && target.recibe);
     $("q").setAttribute("placeholder", t("searchFiles"));
     $("q").setAttribute("aria-label", t("searchFiles"));
-    const signature = JSON.stringify([lang, at, sort, found && found.map((d) => [d.nombre, d.conectado, d.carpetas]), listing]);
+    const signature = JSON.stringify([lang, vista, at, sort, picked, found && found.map((d) => [d.nombre, d.conectado, d.carpetas, d.recibe, d.visto]), listing]);
     if (signature !== painted) {
       painted = signature;
       const here = $("q").value.trim().length >= 2 ? "" : JSON.stringify([at.equipo, at.carpeta, at.ruta]);
       if (here !== markedAt) marked.clear();
       markedAt = here;
       paintTree();
-      if (found !== null) {
+      if (found !== null && vista === "archivos") {
         crumbs();
         paintRows(listing);
       }
+      if (vista === "mapa") paintMap();
       paintSelection();
     }
   } catch (e) {
@@ -763,10 +793,20 @@ for (const button of document.querySelectorAll("#barra button")) {
   });
 }
 $("ir-equipo").addEventListener("click", () => go("equipo"));
-$("actualizar").addEventListener("click", () => {
+$("actualizar").addEventListener("click", async () => {
+  const button = $("actualizar");
+  button.classList.add("girando");
   painted = "";
-  explore();
+  last = "";
+  await Promise.all([refresh(), explore()]);
+  setTimeout(() => button.classList.remove("girando"), 400);
 });
+// Al volver a la ventana se pone todo al día sin esperar al reloj (en macOS los temporizadores de una
+// ventana tapada se frenan).
+window.addEventListener("focus", () => { last = ""; painted = ""; refresh(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { painted = ""; refresh(); } });
+$("ir-ajustes").addEventListener("click", () => go("ajustes"));
+$("mapa-entrar").addEventListener("click", () => go("archivos"));
 $("navegador").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_archivos")));
 $("mostrar").addEventListener("click", (e) => act(e.target, "", () => invoke("mostrar_descarga")));
 $("bandeja-boton").addEventListener("click", (e) =>
@@ -883,7 +923,7 @@ $("entrar").addEventListener("submit", (e) => {
     if (warning) say(warning, true);
   });
 });
-setInterval(explore, 10000);
+setInterval(explore, 5000);
 
 for (const input of document.querySelectorAll("#ajustes input")) {
   input.addEventListener("change", async () => {
@@ -893,8 +933,423 @@ for (const input of document.querySelectorAll("#ajustes input")) {
   });
 }
 
+// ---- Esquema de la red: el hub en el centro y los equipos alrededor ----
+
+const SVGNS = "http://www.w3.org/2000/svg";
+
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVGNS, tag);
+  for (const name in attrs || {}) node.setAttribute(name, attrs[name]);
+  if (text) node.textContent = text;
+  return node;
+}
+
+const GLYPHS = {
+  equipo: "M4 5h16v11H4zM2 19h20",
+  hub: "M12 9v6M5 19v-4h14v4M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+};
+
+function mapNode(key, label, x, y, r, kind, online, glyph) {
+  const g = svg("g", {
+    "class": "nodo" + (kind === "hub" ? " hub" : "") + (online ? " activo" : "") + (picked === key ? " elegido" : ""),
+    transform: "translate(" + x + " " + y + ")",
+    tabindex: "0",
+    role: "button",
+    "aria-label": label + (kind === "hub" ? "" : ", " + t(online ? "online" : "offline")),
+  });
+  g.appendChild(svg("circle", { "class": "cuerpo", r: r }));
+  const scale = (r * 0.62) / 12;
+  g.appendChild(svg("path", { "class": "glifo", d: glyph, transform: "scale(" + scale + ") translate(-12 -12)" }));
+  if (kind !== "hub") g.appendChild(svg("circle", { "class": "estado-punto", cx: r * 0.72, cy: -r * 0.72, r: 5 }));
+  g.appendChild(svg("text", { y: r + 16 }, label.length > 20 ? label.slice(0, 19) + "…" : label));
+  const pick = () => { picked = key; painted = ""; paintMap(); };
+  g.addEventListener("click", pick);
+  g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+  return g;
+}
+
+function paintMap() {
+  const map = $("mapa");
+  const signed = devices !== null;
+  $("sin-red").hidden = signed || !state;
+  $("mapa-caja").hidden = !signed;
+  map.textContent = "";
+  if (!signed) {
+    $("mapa-nota").textContent = "";
+    return;
+  }
+  if (picked && picked !== "#hub" && !devices.some((d) => d.nombre === picked)) picked = null;
+  const [cx, cy, rx, ry] = [320, 200, 230, 135];
+  const links = svg("g");
+  const nodes = svg("g");
+  devices.forEach((d, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / devices.length;
+    const [x, y] = [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)];
+    links.appendChild(svg("line", { "class": "enlace" + (d.conectado ? " activo" : ""), x1: cx, y1: cy, x2: x, y2: y }));
+    const node = mapNode(d.nombre, clean(d.nombre), x, y, devices.length > 10 ? 18 : 24, "equipo", d.conectado, GLYPHS.equipo);
+    node.dataset.equipo = d.nombre; // también se puede soltar archivos encima
+    nodes.appendChild(node);
+  });
+  map.appendChild(links);
+  map.appendChild(nodes);
+  map.appendChild(mapNode("#hub", t("hubNav"), cx, cy, 32, "hub", true, GLYPHS.hub));
+  const online = devices.filter((d) => d.conectado).length;
+  $("mapa-nota").textContent = devices.length ? t("networkCount", { online: online, total: devices.length }) : t("networkEmpty");
+  paintNodeInfo();
+}
+
+function infoRow(dl, name, value) {
+  dl.appendChild(element("dt", "", name));
+  const dd = element("dd");
+  if (typeof value === "string") dd.textContent = value;
+  else dd.appendChild(value);
+  dl.appendChild(dd);
+}
+
+function paintNodeInfo() {
+  const box = $("nodo");
+  box.textContent = "";
+  if (!picked) {
+    box.appendChild(element("p", "ayuda", t("networkPick")));
+    return;
+  }
+  const dl = element("dl");
+  const actions = element("div", "acciones-fila");
+  if (picked === "#hub") {
+    box.appendChild(element("h3", "", t("hubNav")));
+    const online = devices.filter((d) => d.conectado).length;
+    infoRow(dl, t("nodeAddress"), state.hub_emparejado ? clean(state.hub_emparejado) : t("onThisDevice"));
+    infoRow(dl, t("nodeDevices"), t("networkCount", { online: online, total: devices.length }));
+    const web = element("button", "primario", t("openWebPage"));
+    web.addEventListener("click", () => act(web, "", () => invoke("abrir_archivos")));
+    actions.appendChild(web);
+  } else {
+    const d = devices.filter((x) => x.nombre === picked)[0];
+    box.appendChild(element("h3", "", clean(d.nombre)));
+    const status = element("p", "estado" + (d.conectado ? " activo" : ""), t(d.conectado ? "online" : "offline"));
+    box.appendChild(status);
+    if (!d.conectado) infoRow(dl, t("nodeLastSeen"), d.visto ? new Date(d.visto * 1000).toLocaleString(lang) : t("never"));
+    const shares = Object.keys(d.carpetas || {});
+    const list = element("ul");
+    for (const share of shares.slice(0, 8)) list.appendChild(element("li", "", clean(share) + " · " + filesCount(d.carpetas[share])));
+    if (shares.length > 8) list.appendChild(element("li", "", "…"));
+    infoRow(dl, t("nodeFolders"), shares.length ? list : t("noShares"));
+    infoRow(dl, t("nodeReceives"), t(d.recibe ? "yes" : "no"));
+    const files = element("button", "primario", t("viewFiles"));
+    files.addEventListener("click", () => move(d.nombre));
+    actions.appendChild(files);
+    const send = element("button", "", t("sendFiles"));
+    send.disabled = !(d.conectado && d.recibe);
+    if (send.disabled) send.title = t("sendOff");
+    send.addEventListener("click", () => sendTo(d.nombre, "enviar"));
+    actions.appendChild(send);
+  }
+  box.appendChild(dl);
+  box.appendChild(actions);
+}
+
+// ---- Visor de archivos ----
+
+// El visor muestra lo que el navegador sabe enseñar sin ejecutar nada. Rust vuelve a comprobarlo: esto solo decide qué botón sale.
+const VIEW_KINDS = [
+  ["imagen", /^(jpe?g|png|gif|webp|bmp|svg|avif)$/],
+  ["audio", /^(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/],
+  ["video", /^(mp4|m4v|mov|webm|ogv|mkv)$/],
+  ["pdf", /^pdf$/],
+  ["texto", /^(txt|md|markdown|log|csv|tsv|json|ya?ml|ini|toml|xml)$/],
+];
+const IMAGE_MAX = 48 * 1024 * 1024;
+
+function viewKind(name) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+  for (const [kind, pattern] of VIEW_KINDS) if (pattern.test(ext)) return kind;
+  return null;
+}
+
+// Rust sirve esto por un esquema propio: la contraseña del hub nunca llega a la ventana.
+function viewUrl(args) {
+  const base = state.windows ? "http://rede.localhost/v/" : "rede://localhost/v/";
+  return base + [args.equipo, args.carpeta].concat(args.ruta.split("/")).map(encodeURIComponent).join("/");
+}
+
+let viewer = null; // { items, i }
+let viewToken = 0;
+let pdf = null;
+
+function viewMessage(text) {
+  const body = $("visor-cuerpo");
+  body.textContent = "";
+  body.appendChild(element("p", "mensaje", text));
+}
+
+function stopViewing() {
+  viewToken++;
+  if (pdf) {
+    if (pdf.task) pdf.task.cancel();
+    pdf.doc.destroy();
+    pdf = null;
+  }
+  const body = $("visor-cuerpo");
+  for (const media of body.querySelectorAll("audio, video")) {
+    media.pause();
+    media.removeAttribute("src");
+    media.load();
+  }
+  body.textContent = "";
+}
+
+function openViewer(items, i) {
+  if (!items.length || i < 0) return;
+  viewer = { items: items, i: i };
+  $("visor").hidden = false;
+  showViewed();
+  $("visor-cerrar").focus();
+}
+
+function closeViewer() {
+  stopViewing();
+  $("visor").hidden = true;
+  viewer = null;
+}
+
+function showViewed() {
+  stopViewing();
+  const mine = viewToken;
+  const item = viewer.items[viewer.i];
+  const kind = viewKind(item.name);
+  const url = viewUrl(item.args);
+  $("visor-nombre").textContent = clean(item.name);
+  $("visor-pos").textContent = viewer.items.length > 1 ? (viewer.i + 1) + " / " + viewer.items.length : "";
+  $("visor-ant").hidden = $("visor-sig").hidden = viewer.items.length < 2;
+  $("visor-ant").disabled = viewer.i === 0;
+  $("visor-sig").disabled = viewer.i === viewer.items.length - 1;
+  const body = $("visor-cuerpo");
+  if (kind === "imagen") {
+    if (item.size > IMAGE_MAX) return viewMessage(t("viewTooBig"));
+    const img = element("img");
+    img.alt = clean(item.name);
+    img.addEventListener("error", () => viewToken === mine && viewMessage(t("viewError")));
+    img.src = url;
+    body.appendChild(img);
+  } else if (kind === "audio" || kind === "video") {
+    const media = element(kind);
+    media.controls = true;
+    media.preload = "metadata";
+    if (kind === "video") media.setAttribute("playsinline", "");
+    media.addEventListener("error", () => viewToken === mine && viewMessage(t("viewError")));
+    media.src = url;
+    body.appendChild(media);
+  } else if (kind === "texto") {
+    viewMessage(t("loading"));
+    invoke("ver_texto", item.args).then(
+      (r) => {
+        if (viewToken !== mine) return;
+        body.textContent = "";
+        body.appendChild(element("pre", "", r.texto));
+        if (r.truncado) say(t("viewTruncated", { n: bytes(r.texto.length) }));
+      },
+      (e) => viewToken === mine && viewMessage(String(e)),
+    );
+  } else if (kind === "pdf") {
+    showPdf(url, mine);
+  }
+}
+
+let pdfScript = null;
+
+function loadPdfjs() {
+  if (!pdfScript) {
+    pdfScript = new Promise((ok, fail) => {
+      const script = document.createElement("script");
+      script.src = "vendor/pdfjs/pdf.min.js";
+      script.onload = () => {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdfjs/pdf.worker.min.js";
+        ok(window.pdfjsLib);
+      };
+      script.onerror = () => { pdfScript = null; fail(new Error("pdf.js")); };
+      document.head.appendChild(script);
+    });
+  }
+  return pdfScript;
+}
+
+// pdf.js solo pide trozos por http(s); con rede:// lo hacemos nosotros: nunca se baja el PDF entero.
+async function pdfRange(lib, url) {
+  const get = async (from, to) => {
+    const r = await fetch(url, { headers: { Range: "bytes=" + from + "-" + to } });
+    if (r.status !== 206) throw new Error("range");
+    return r;
+  };
+  const first = await get(0, 1048575);
+  const total = Number((first.headers.get("content-range") || "").split("/")[1]);
+  if (!total) throw new Error("size");
+  const transport = new lib.PDFDataRangeTransport(total, new Uint8Array(await first.arrayBuffer()));
+  transport.requestDataRange = (begin, end) => {
+    const part = async (from) => {
+      if (from >= end) return;
+      const r = await get(from, Math.min(end, from + 2097152) - 1);
+      const data = new Uint8Array(await r.arrayBuffer());
+      transport.onDataRange(from, data);
+      return part(from + data.length);
+    };
+    part(begin).catch(() => {});
+  };
+  return transport;
+}
+
+async function showPdf(url, mine) {
+  viewMessage(t("loading"));
+  try {
+    const lib = await loadPdfjs();
+    // Sin eval y con la descarga a trozos (Range): el PDF no se baja entero para abrirlo.
+    const doc = await lib.getDocument({ range: await pdfRange(lib, url), isEvalSupported: false, disableAutoFetch: true, disableStream: true }).promise;
+    if (viewToken !== mine) return doc.destroy();
+    const body = $("visor-cuerpo");
+    body.textContent = "";
+    const root = element("div", "pdf");
+    const bar = element("div", "pdf-barra");
+    const sheet = element("div", "pdf-hoja");
+    const canvas = element("canvas");
+    sheet.appendChild(canvas);
+    const small = (label, text, action) => {
+      const b = element("button", "icono", text);
+      b.setAttribute("aria-label", t(label));
+      b.title = t(label);
+      b.addEventListener("click", action);
+      return b;
+    };
+    const where = element("span", "cuenta");
+    pdf = { doc: doc, n: 1, zoom: 1, job: 0, task: null };
+    const go = (n) => { pdf.n = Math.max(1, Math.min(doc.numPages, n)); draw(); };
+    pdf.go = go;
+    bar.appendChild(small("previous", "‹", () => go(pdf.n - 1)));
+    bar.appendChild(where);
+    bar.appendChild(small("next", "›", () => go(pdf.n + 1)));
+    bar.appendChild(small("zoomOut", "−", () => { pdf.zoom = Math.max(0.4, pdf.zoom / 1.25); draw(); }));
+    bar.appendChild(small("zoomIn", "+", () => { pdf.zoom = Math.min(4, pdf.zoom * 1.25); draw(); }));
+    root.appendChild(bar);
+    root.appendChild(sheet);
+    body.appendChild(root);
+    const draw = async () => {
+      const state = pdf;
+      const job = ++state.job;
+      if (state.task) state.task.cancel();
+      where.textContent = t("pdfPage", { n: state.n, total: doc.numPages });
+      const page = await doc.getPage(state.n);
+      if (pdf !== state || job !== state.job) return;
+      const base = page.getViewport({ scale: 1 });
+      let scale = ((sheet.clientWidth - 24) / base.width) * state.zoom;
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      // Un lienzo enorme gasta memoria de más: se limita a unos 16 millones de píxeles.
+      scale = Math.min(scale, Math.sqrt(16e6 / (base.width * base.height)) / ratio);
+      const view = page.getViewport({ scale: scale * ratio });
+      canvas.width = Math.floor(view.width);
+      canvas.height = Math.floor(view.height);
+      canvas.style.width = Math.floor(view.width / ratio) + "px";
+      canvas.style.height = Math.floor(view.height / ratio) + "px";
+      state.task = page.render({ canvasContext: canvas.getContext("2d"), viewport: view });
+      try {
+        await state.task.promise;
+      } catch (e) {
+        if (!e || e.name !== "RenderingCancelledException") throw e;
+      }
+    };
+    draw();
+  } catch (e) {
+    if (viewToken === mine) viewMessage(t("viewError"));
+  }
+}
+
+$("visor-cerrar").addEventListener("click", closeViewer);
+$("visor-ant").addEventListener("click", () => { viewer.i--; showViewed(); });
+$("visor-sig").addEventListener("click", () => { viewer.i++; showViewed(); });
+$("visor-bajar").addEventListener("click", () => {
+  const item = viewer.items[viewer.i];
+  download($("visor-bajar"), item.name, item.size, item.args);
+});
+document.addEventListener("keydown", (e) => {
+  if ($("visor").hidden) return;
+  if (e.key === "Escape") closeViewer();
+  else if (e.key === "ArrowLeft" && viewer.i > 0 && !pdf) { viewer.i--; showViewed(); }
+  else if (e.key === "ArrowRight" && viewer.i < viewer.items.length - 1 && !pdf) { viewer.i++; showViewed(); }
+  else if (pdf && (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "PageUp" || e.key === "PageDown")) {
+    e.preventDefault();
+    pdf.go(pdf.n + (e.key === "ArrowLeft" || e.key === "PageUp" ? -1 : 1));
+  }
+});
+
+// ---- Fuera de casa (Tailscale) ----
+
+let tsToken = 0;
+
+function check(list, ok, text, detail) {
+  const li = element("li", ok ? "ok" : "mal");
+  const box = element("span", "", text);
+  if (detail) box.appendChild(element("span", "detalle", detail));
+  li.appendChild(box);
+  list.appendChild(li);
+}
+
+async function loadTailscale() {
+  const mine = ++tsToken;
+  let ts;
+  try {
+    ts = await invoke("tailscale");
+  } catch (e) {
+    return say(String(e), true);
+  }
+  if (mine !== tsToken) return;
+  const list = $("ts-lista");
+  list.textContent = "";
+  check(list, ts.instalado, t(ts.instalado ? "tsInstalled" : "tsNotInstalled"), ts.instalado ? "" : t("tsNotInstalledHint"));
+  if (ts.instalado) {
+    check(list, ts.conectado, t(ts.conectado ? "tsConnected" : "tsDown"),
+      ts.conectado ? (ts.ip || "") : t("tsDownHint", { state: ts.estado || "?" }));
+  }
+  if (ts.hub_instalado) {
+    check(list, true, t("tsHubOn"));
+    check(list, ts.hub_en_red, t("tsHubNet"), ts.hub_en_red ? "" : t("tsHubNetHint"));
+    check(list, ts.hub_clave, t("tsPass"), ts.hub_clave ? "" : t("tsPassHint"));
+    if (ts.nombre) check(list, ts.hub_nombre, t("tsCert"));
+  }
+  const ready = ts.conectado && ts.hub_instalado && ts.hub_en_red && ts.hub_clave && ts.hub_nombre;
+  const summary = $("ts-resumen");
+  if (!ts.instalado || !ts.conectado) {
+    summary.textContent = t(ts.instalado ? "tsDown" : "tsNotInstalled");
+    summary.className = "estado fallo";
+  } else if (!ts.hub_instalado) {
+    summary.textContent = t("tsOnlyAgent");
+    summary.className = "estado activo";
+  } else {
+    summary.textContent = t(ready ? "tsReady" : "tsAlmost");
+    summary.className = "estado " + (ready ? "activo" : "fallo");
+  }
+  const can = ts.conectado && ts.hub_instalado && ts.hub_clave;
+  $("ts-configurar").hidden = ready || !ts.instalado;
+  $("ts-configurar").disabled = !can;
+  $("ts-ayuda").textContent = can || ready ? "" : t(!ts.conectado ? "tsDownHint" : !ts.hub_instalado ? "tsNeedHub" : "tsPassHint", { state: ts.estado || "?" });
+  const data = $("ts-datos");
+  data.textContent = "";
+  const host = ts.nombre || ts.ip || "";
+  if (ts.ip) infoRow(data, t("tsIp"), ts.ip);
+  if (ts.nombre) infoRow(data, t("tsName"), ts.nombre);
+  infoRow(data, t("tsPort"), String(ts.puerto));
+  if (host) infoRow(data, t("tsAddr"), "https://" + host + ":" + ts.puerto);
+  $("ts-orden").textContent = "rede install-service hub --bind 0.0.0.0" + (ts.nombre ? " --name " + ts.nombre : "");
+}
+
+$("ts-revisar").addEventListener("click", loadTailscale);
+$("ts-configurar").addEventListener("click", (e) =>
+  act(e.target, t("tsWorking"), async () => {
+    const note = await invoke("tailscale_configurar");
+    await loadTailscale();
+    return note;
+  }));
+setInterval(() => { if (vista === "ajustes" && !document.hidden) loadTailscale(); }, 10000);
+
 // Barra de la ventana propia. En macOS los círculos van a la izquierda.
-if (/Mac/.test(navigator.platform)) document.documentElement.classList.add("mac");
+if (/Mac/.test(navigator.platform + navigator.userAgent)) document.documentElement.classList.add("mac");
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 $("v-min").addEventListener("click", () => appWindow.minimize());
 $("v-max").addEventListener("click", () => appWindow.toggleMaximize());

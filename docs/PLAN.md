@@ -218,3 +218,25 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - La app entra en el hub con la contraseña de la web (`rede_agent::web`), por TLS con la huella fijada;
   la cookie vive solo en memoria. El pase de agente no sirve para mirar archivos.
 - Sin probar: el diálogo de guardar en WebKitGTK real, carpetas enormes, macOS y Windows.
+
+## Interfaz compacta, red, visor y Tailscale (hecho)
+
+- Diseño plano y compacto: sin tarjetas, márgenes iguales en todas las pestañas (`.pagina`), botones finos.
+  «Este equipo» pasa a llamarse **Agente** (el hub es otra sección). Botones de ventana a la izquierda en macOS.
+- El botón de recargar y el estado de los equipos se actualizan en todas las pestañas (antes solo en Archivos).
+- Pestaña **Red**: esquema SVG con el hub en el centro y los equipos alrededor; al elegir uno, su estado,
+  carpetas, si recibe archivos, «Ver archivos» y «Enviar archivos…».
+- **Visor embebido** (fotos, PDF, audio, vídeo, texto/Markdown): protocolo `rede://` de Tauri (`visor.rs`) que pide
+  al hub trozos con `Range` (2 MiB); la cookie nunca sale de Rust. Imágenes y texto se sirven enteros hasta 48 MiB
+  (atajo: en memoria), texto con `ver_texto` (256 KiB). PDF con pdf.js 3.11.174 (`web/vendor/pdfjs`, Apache-2.0,
+  `isEvalSupported:false`) dibujado en canvas (sin selección de texto). Markdown se ve como texto plano.
+- **Tailscale** en Ajustes («Fuera de casa»): estado (instalado, conectado, hub abierto a la red, contraseña,
+  nombre en el certificado), botón «Configurar automáticamente» (`expose_hub`: bind a la red + nombre MagicDNS +
+  reinicio del servicio) y las órdenes manuales en «Opciones avanzadas». Ajustes también recoge la contraseña
+  de la web y «visible en la red de casa».
+- Una sola instancia (`tauri-plugin-single-instance`): abrir Rede de nuevo trae la ventana al frente.
+- Web del hub con la misma paleta (solo CSS; sigue usando solo Inter).
+- Icono de la bandeja en la Pi: el .deb instala `tray-icon-rede-0.png` en el tema `hicolor`.
+- Sin probar: macOS (botones, estado, `rede://` y pdf.js en WKWebView), Windows, el icono en una Pi real,
+  Tailscale en equipos reales, audio y vídeo (el WebKit de pruebas no tiene sonido; el protocolo sí contestó
+  206 correcto), instancia única sin D-Bus, imágenes de más de 48 MiB.

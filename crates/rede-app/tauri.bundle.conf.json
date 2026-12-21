@@ -4,6 +4,10 @@
     "externalBin": ["binaries/rede"],
     "shortDescription": "See and download your computers' files from a web page",
     "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "windows/hooks.nsh" } },
+    "linux": { "deb": { "files": {
+      "/usr/share/icons/hicolor/64x64/apps/tray-icon-rede-0.png": "icons/tray.png",
+      "/usr/share/icons/hicolor/32x32/apps/tray-icon-rede-0.png": "icons/32x32.png"
+    } } },
     "macOS": { "minimumSystemVersion": "11.0" }
   }
 }

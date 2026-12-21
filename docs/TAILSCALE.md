@@ -3,6 +3,9 @@
 Rede no depende de Tailscale: solo escucha donde le dices. Tailscale es una carretera privada y
 cifrada entre tus dispositivos, y no hay que abrir ningún puerto en el router.
 
+En la app, **Ajustes → Fuera de casa** comprueba si Tailscale está instalado y conectado, y «Configurar
+automáticamente» hace el paso de «Dejar el hub preparado» de abajo por ti. Lo manual sigue valiendo.
+
 ## Una vez
 
 1. Crea una cuenta gratuita en tailscale.com (con Google o GitHub). No hace falta pagar nada.

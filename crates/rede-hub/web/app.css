@@ -3,48 +3,52 @@
 /* La misma paleta que la app; claro u oscuro según el dispositivo que mira. */
 :root {
   color-scheme: light;
-  --fondo: #F0FFF1; --panel: #fff; --texto: #1E0B36; --suave: #52456B; --linea: #B3E9C7; --borde: #8367C7;
-  --acento: #5603AD; --sobre-acento: #fff; --bien: #17603A; --mal: #A4123F;
+  --fondo: #F2F1F7; --panel: #fff; --texto: #17142A; --suave: #5D5976; --linea: #E4E2EE; --borde: #C7C3DA;
+  --resalte: #ECE6FC; --acento: #5F25D5; --sobre-acento: #fff; --acento2: #B9F23C; --sobre-acento2: #1B2600;
+  --bien: #14803F; --mal: #B3123F;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --fondo: #140A24; --panel: #20123A; --texto: #F0FFF1; --suave: #BFB0DE; --linea: #3A2860;
-    --acento: #BBA4F0; --sobre-acento: #1E0B36; --bien: #B3E9C7; --mal: #FF9DB0;
+    --fondo: #0D0E12; --panel: #15171D; --texto: #ECEEF4; --suave: #A1A5B6; --linea: #262A35; --borde: #3B4050;
+    --resalte: #251F3F; --acento: #C6F136; --sobre-acento: #121A02; --acento2: #A184FF; --sobre-acento2: #fff;
+    --bien: #B6F23A; --mal: #FF8FA3;
   }
 }
 * { box-sizing: border-box; }
-body { margin: 0; font: 16px/1.4 Inter, system-ui, -apple-system, sans-serif; color: var(--texto); background: var(--fondo); }
-header { display: flex; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--linea); }
-header .brand { font-weight: 700; color: inherit; text-decoration: none; margin-right: 12px; }
-header input { flex: 1; min-width: 0; padding: 8px 10px; font-size: 16px; border: 1px solid var(--borde); border-radius: 8px; }
+body { margin: 0; font: 14px/1.45 Inter, system-ui, -apple-system, sans-serif; color: var(--texto); background: var(--fondo); -webkit-font-smoothing: antialiased; }
+::selection { background: var(--acento2); color: var(--sobre-acento2); }
+button, input { font-family: inherit; color: var(--texto); }
+header { display: flex; align-items: center; padding: 6px 16px; background: var(--panel); border-bottom: 1px solid var(--linea); }
+header .brand { display: flex; align-items: center; font-weight: 600; color: var(--texto); text-decoration: none; margin-right: 16px; }
+header .brand img { width: 24px; height: 24px; margin-right: 8px; }
+header input { flex: 1; min-width: 0; padding: 6px 10px; font-size: 16px; background: var(--panel); border: 1px solid var(--borde); border-radius: 6px; }
 header form { margin: 0 0 0 12px; }
-button { font-size: 15px; padding: 7px 12px; border: 1px solid var(--borde); border-radius: 8px; background: var(--panel); cursor: pointer; }
-nav { padding: 8px 12px; font-size: 14px; color: var(--suave); }
+button { font-size: 14px; min-height: 30px; padding: 4px 12px; border: 1px solid var(--borde); border-radius: 6px; background: transparent; cursor: pointer; }
+button:hover { background: var(--resalte); }
+nav { max-width: 56rem; margin: 0 auto; padding: 12px 16px 4px; font-size: 13px; color: var(--suave); }
 nav a { color: var(--acento); text-decoration: none; }
-main { padding: 0 12px 24px; max-width: 900px; margin: 0 auto; }
-#msg { padding: 0 12px; color: var(--mal); }
-.row { display: flex; align-items: center; padding: 10px 12px; margin-bottom: 6px; background: var(--panel); border-radius: 10px; color: inherit; text-decoration: none; }
+main { padding: 0 16px 24px; max-width: 56rem; margin: 0 auto; }
+#msg { max-width: 56rem; margin: 0 auto; padding: 0 16px; color: var(--mal); }
+/* Filas planas separadas por una línea, sin tarjetas. */
+.row { display: flex; align-items: center; padding: 8px 4px; border-bottom: 1px solid var(--linea); color: inherit; text-decoration: none; }
+a.row:hover { background: var(--resalte); }
 .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .meta { margin-left: 10px; font-size: 13px; color: var(--suave); white-space: nowrap; }
-.row .act { margin-left: 10px; text-decoration: none; font-size: 18px; color: var(--acento); background: none; border: 0; padding: 0 4px; }
-.dot { width: 10px; height: 10px; border-radius: 5px; background: var(--bien); margin-right: 10px; flex: none; }
-.off .dot { background: var(--suave); }
+.row .meta { margin-left: 12px; font-size: 12.5px; color: var(--suave); white-space: nowrap; }
+.row .act { margin-left: 8px; text-decoration: none; font-size: 18px; color: var(--acento); background: none; border: 0; padding: 0 4px; min-height: 0; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bien); margin-right: 10px; flex: none; }
+.off .dot { background: transparent; border: 2px solid var(--suave); }
 .off { color: var(--suave); }
-#player { padding: 0 12px; max-width: 900px; margin: 0 auto; }
-#player video, #player img { width: 100%; max-height: 70vh; background: #000; border-radius: 10px; }
+#player { padding: 0 16px; max-width: 56rem; margin: 0 auto; }
+#player video, #player img { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
 #player audio { width: 100%; }
 .login { display: flex; justify-content: center; padding-top: 15vh; }
-.login form { background: var(--panel); padding: 24px; border-radius: 12px; width: 300px; }
+.login form { width: 300px; text-align: center; }
+.login h1 { margin: 0 0 8px; font-size: 22px; }
 .login label, .login input { display: block; width: 100%; }
-.login input { margin: 6px 0 14px; padding: 9px; font-size: 16px; border: 1px solid var(--borde); border-radius: 8px; }
+.login label { text-align: left; font-weight: 600; }
+.login input { margin: 6px 0 14px; padding: 8px 10px; font-size: 16px; background: var(--panel); border: 1px solid var(--borde); border-radius: 6px; font-weight: 400; }
 .err { color: var(--mal); min-height: 1.4em; margin: 0 0 8px; }
-header .brand { display: flex; align-items: center; color: var(--acento); }
-header .brand img { margin-right: 4px; }
-button, input { font-family: inherit; color: var(--texto); }
-header input, .login input { background: var(--panel); }
-.login form { border: 1px solid var(--linea); text-align: center; }
-.login h1 { margin: 0 0 8px; }
-.login label { text-align: left; }
 .login button { width: 100%; background: var(--acento); border-color: var(--acento); color: var(--sobre-acento); font-weight: 600; }
-button:focus, a:focus, input:focus { outline: 3px solid var(--borde); outline-offset: 2px; }
+.login button:hover { filter: brightness(1.08); }
+button:focus, a:focus, input:focus { outline: 2px solid var(--acento); outline-offset: 2px; }

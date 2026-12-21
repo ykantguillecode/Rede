@@ -157,6 +157,57 @@ pub async fn get_json<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&body.to_bytes())?)
 }
 
+/// Un trozo de un archivo del hub, para enseñarlo sin bajarlo.
+pub struct Piece {
+    pub status: StatusCode,
+    pub content_range: Option<String>,
+    pub body: Bytes,
+}
+
+/// Pide `range` (cabecera `Range`) de `path`, sin aceptar más de `limit` bytes de cuerpo. Un archivo
+/// que no cabe en `limit` es un error, no un trozo cortado en silencio.
+pub async fn fetch_piece(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    range: &str,
+    limit: usize,
+) -> io::Result<Piece> {
+    let extra = [(header::RANGE, range.to_owned())];
+    let response = request(target, Method::GET, path, cookie, String::new(), &extra).await?;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+    ) {
+        return Err(refused(status));
+    }
+    let content_range = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 100)
+        .map(str::to_owned);
+    let body = timeout(SILENCE, Limited::new(response.into_body(), limit).collect())
+        .await
+        .map_err(|_| silent())?
+        .map_err(|_| {
+            io::Error::new(
+                ErrorKind::FileTooLarge,
+                tr!(
+                    "the file is too big to preview",
+                    "el archivo es demasiado grande para verlo aquí"
+                ),
+            )
+        })?
+        .to_bytes();
+    Ok(Piece {
+        status,
+        content_range,
+        body,
+    })
+}
+
 /// Manda el archivo `from` al equipo `device`, leyéndolo a trozos. Devuelve el nombre con el
 /// que se ha guardado allí.
 pub async fn send_file(

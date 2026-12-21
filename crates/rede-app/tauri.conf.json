@@ -6,7 +6,7 @@
     "withGlobalTauri": true,
     "windows": [{ "title": "Rede", "width": 1100, "height": 720, "minWidth": 820, "minHeight": 520, "decorations": false, "center": true }],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self'",
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' rede: http://rede.localhost; media-src 'self' rede: http://rede.localhost; connect-src 'self' ipc: http://ipc.localhost rede: http://rede.localhost; worker-src 'self'",
       "freezePrototype": true
     }
   },

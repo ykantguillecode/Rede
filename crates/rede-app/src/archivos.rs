@@ -96,9 +96,9 @@ pub fn arrastre(app: &AppHandle, event: &tauri::DragDropEvent) {
 }
 
 #[derive(Clone)]
-struct Entrada {
-    target: Target,
-    cookie: String,
+pub(crate) struct Entrada {
+    pub(crate) target: Target,
+    pub(crate) cookie: String,
     cache: HashMap<String, (Instant, Arc<Shares>)>,
 }
 
@@ -128,7 +128,7 @@ fn not_signed_in() -> String {
 }
 
 impl Sesion {
-    fn current(&self) -> Option<Entrada> {
+    pub(crate) fn current(&self) -> Option<Entrada> {
         self.entrada.lock().ok()?.clone()
     }
 
@@ -139,7 +139,7 @@ impl Sesion {
     }
 
     /// Una sesión caducada se olvida, para que la ventana vuelva a pedir la contraseña.
-    fn failed(&self, e: io::Error) -> String {
+    pub(crate) fn failed(&self, e: io::Error) -> String {
         if e.kind() == ErrorKind::PermissionDenied {
             self.set(None);
         }
@@ -471,7 +471,7 @@ pub async fn descargar(
     Ok(Some(shown))
 }
 
-fn download_path(equipo: &str, carpeta: &str, ruta: &str) -> String {
+pub(crate) fn download_path(equipo: &str, carpeta: &str, ruta: &str) -> String {
     let mut url = format!(
         "{}/{}/{}",
         protocol::DOWNLOAD_PATH,
@@ -740,6 +740,54 @@ pub async fn enviar_soltado(
 ) -> Answer<(usize, usize)> {
     let files = sesion.soltado();
     send_paths(&sesion, &equipo, files, progreso).await
+}
+
+/// Lo máximo que se lee de un archivo de texto para enseñarlo.
+const TEXT_MAX: usize = 256 * 1024;
+
+#[derive(Serialize)]
+pub struct Texto {
+    texto: String,
+    truncado: bool,
+}
+
+/// El principio de un archivo de texto, para el visor. Va por aquí y no por `rede://` para no
+/// depender de permisos entre orígenes en el navegador.
+#[tauri::command]
+pub async fn ver_texto(
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    carpeta: String,
+    ruta: String,
+) -> Answer<Texto> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    if !crate::visor::valid(&equipo, &carpeta, &ruta)
+        || crate::visor::view_type(&ruta) != Some("text/plain; charset=utf-8")
+    {
+        return Err(tr!(
+            "that file cannot be shown",
+            "ese archivo no se puede mostrar"
+        ));
+    }
+    let piece = web::fetch_piece(
+        &entrada.target,
+        &entrada.cookie,
+        &download_path(&equipo, &carpeta, &ruta),
+        &format!("bytes=0-{}", TEXT_MAX - 1),
+        TEXT_MAX,
+    )
+    .await
+    .map_err(|e| sesion.failed(e))?;
+    let total = piece
+        .content_range
+        .as_deref()
+        .and_then(|r| r.rsplit_once('/'))
+        .and_then(|(_, t)| t.parse::<usize>().ok())
+        .unwrap_or(piece.body.len());
+    Ok(Texto {
+        texto: String::from_utf8_lossy(&piece.body).into_owned(),
+        truncado: total > piece.body.len(),
+    })
 }
 
 /// Abre una carpeta o una dirección con lo que use el sistema.

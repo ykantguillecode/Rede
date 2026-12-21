@@ -25,9 +25,12 @@
     <button data-vista="archivos" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5h6l2 2h10v12H3z"/></svg>
       <span data-i18n="navFiles">Files</span></button>
+    <button data-vista="mapa" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M10.3 10.4 6.5 7.4M13.7 10.4l3.8-3M12 14.5V18"/></svg>
+      <span data-i18n="navNetwork">Network</span></button>
     <button data-vista="equipo" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H4zM2 19h20"/></svg>
-      <span data-i18n="navDevice">This device</span></button>
+      <span data-i18n="navDevice">Agent</span></button>
     <button id="nav-hub" data-vista="hub" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v6M5 19v-4h14v4M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
       <span data-i18n="hubNav">Hub</span></button>
@@ -39,7 +42,7 @@
   <aside id="lateral" hidden>
     <div class="cabecera">
       <h2 data-i18n="devicesTitle">Devices</h2>
-      <button id="actualizar" class="plano" data-i18n="reload">Reload</button>
+      <button id="actualizar" class="icono" data-i18n-label="reload"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg></button>
     </div>
     <ul id="arbol"></ul>
     <p id="arbol-nota" class="ayuda"></p>
@@ -48,10 +51,10 @@
   <div id="contenido">
   <div id="aviso" role="status" aria-live="polite"><span id="aviso-texto"></span><button id="mostrar" class="plano" data-i18n="showInFolder" hidden>Show in folder</button><button id="cancelar" class="plano" data-i18n="cancel" hidden>Cancel</button><button id="aviso-cerrar" class="plano" data-i18n="close">Close</button></div>
 
-  <main id="explorador" hidden>
+  <main id="explorador" class="explorador" hidden>
     <section id="sin-hub" hidden>
       <p data-i18n="pairToBrowse">Pair this device with a hub to see its files.</p>
-      <button id="ir-equipo" class="primario" data-i18n="navDevice">This device</button>
+      <button id="ir-equipo" class="primario" data-i18n="navDevice">Agent</button>
     </section>
     <section id="sesion" hidden>
       <form id="entrar">
@@ -109,16 +112,30 @@
     </form>
   </main>
 
-  <main id="ajustes" hidden>
+  <main id="mapa-vista" class="pagina ancha" hidden>
+    <div class="cabecera">
+      <h2 data-i18n="networkTitle">Network</h2>
+      <p id="mapa-nota" class="ayuda"></p>
+    </div>
+    <div id="sin-red" hidden>
+      <p class="ayuda" data-i18n="networkSignIn">Sign in to the hub to see the network.</p>
+      <button id="mapa-entrar" class="primario" data-i18n="navFiles">Files</button>
+    </div>
+    <div id="mapa-caja" class="mapa-caja">
+      <svg id="mapa" viewBox="0 0 640 420" role="img" data-i18n-label="networkTitle"></svg>
+      <aside id="nodo" aria-live="polite"></aside>
+    </div>
+  </main>
+
+  <main id="ajustes" class="pagina" hidden>
     <section>
+      <h2 data-i18n="general">General</h2>
       <fieldset>
         <legend data-i18n="language">Language</legend>
         <label class="casilla"><input type="radio" name="idioma" value="en"> <span lang="en">English</span></label>
         <label class="casilla"><input type="radio" name="idioma" value="es"> <span lang="es-ES">Español (España)</span></label>
       </fieldset>
       <p class="ayuda" data-i18n="languageHint"></p>
-    </section>
-    <section>
       <fieldset>
         <legend data-i18n="appearance">Appearance</legend>
         <label class="casilla"><input type="radio" name="tema" value="system"> <span data-i18n="themeSystem"></span></label>
@@ -126,9 +143,42 @@
         <label class="casilla"><input type="radio" name="tema" value="dark"> <span data-i18n="themeDark"></span></label>
       </fieldset>
     </section>
+
+    <section id="aj-hub" hidden>
+      <h2 data-i18n="hubOptions">Hub options</h2>
+      <form id="contrasena">
+        <label for="f-clave" data-i18n="password">Web page password</label>
+        <div class="junto">
+          <input id="f-clave" name="texto" type="password" required minlength="8" autocomplete="new-password" aria-describedby="h-clave">
+          <button type="submit" data-i18n="savePassword">Save password</button>
+        </div>
+        <p id="h-clave" class="ayuda" data-i18n="passwordHint">8 characters or more. The web page asks for it before showing any file.</p>
+      </form>
+      <label class="casilla"><input type="checkbox" id="red"> <span data-i18n="lan">Visible to the home network</span></label>
+      <p class="ayuda" data-i18n="lanHint">Requires a password.</p>
+    </section>
+
+    <section id="aj-fuera">
+      <div class="cabecera">
+        <h2 data-i18n="outsideTitle">Outside home</h2>
+        <button id="ts-revisar" class="plano" data-i18n="checkAgain">Check again</button>
+      </div>
+      <p id="ts-resumen" class="estado"></p>
+      <ul id="ts-lista" class="comprobaciones"></ul>
+      <div class="acciones-fila">
+        <button id="ts-configurar" class="primario" data-i18n="tsSetup">Set up automatically</button>
+        <p id="ts-ayuda" class="ayuda"></p>
+      </div>
+      <details id="ts-avanzado">
+        <summary data-i18n="advanced">Advanced</summary>
+        <dl id="ts-datos"></dl>
+        <p class="ayuda" data-i18n="tsManual"></p>
+        <pre id="ts-orden"></pre>
+      </details>
+    </section>
   </main>
 
-  <main id="principal" class="columnas" hidden>
+  <main id="principal" class="pagina" hidden>
     <section id="zona-carpetas">
       <div class="cabecera">
         <h2 data-i18n="folders">Shared folders</h2>
@@ -176,8 +226,8 @@
     </section>
   </main>
 
-  <main id="hub" hidden>
-    <div id="hub-caja" class="columnas">
+  <main id="hub" class="pagina" hidden>
+    <div id="hub-caja">
     <section>
       <div class="cabecera">
         <h2 data-i18n="hubSection">This device as a hub</h2>
@@ -185,18 +235,7 @@
       </div>
       <p id="hub-estado" class="estado"></p>
 
-      <form id="contrasena">
-        <label for="f-clave" data-i18n="password">Web page password</label>
-        <div class="junto">
-          <input id="f-clave" name="texto" type="password" required minlength="8" autocomplete="new-password" aria-describedby="h-clave">
-          <button type="submit" data-i18n="savePassword">Save password</button>
-        </div>
-        <p id="h-clave" class="ayuda" data-i18n="passwordHint">8 characters or more. The web page asks for it before showing any file.</p>
-      </form>
-
-      <label class="casilla"><input type="checkbox" id="red"> <span data-i18n="lan">Visible to the home network</span></label>
-      <p class="ayuda" data-i18n="lanHint">Requires a password.</p>
-
+      <p class="ayuda"><span data-i18n="hubMoreIn">More hub options are in</span> <button id="ir-ajustes" class="plano" data-i18n="settings">Settings</button>.</p>
     </section>
 
     <section id="hub-panel" hidden>
@@ -219,6 +258,18 @@
     </section>
     </div>
   </main>
+  </div>
+
+  <div id="visor" role="dialog" aria-modal="true" aria-labelledby="visor-nombre" hidden>
+    <div class="visor-barra">
+      <span id="visor-nombre"></span>
+      <span id="visor-pos" class="cuenta"></span>
+      <button id="visor-ant" class="icono" data-i18n-label="previous"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <button id="visor-sig" class="icono" data-i18n-label="next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+      <button id="visor-bajar" data-i18n="download">Download</button>
+      <button id="visor-cerrar" class="icono" data-i18n-label="close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div id="visor-cuerpo"></div>
   </div>
 
   <footer id="pie" hidden>

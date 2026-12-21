@@ -17,7 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 
 type Answer<T> = Result<T, String>;
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Answer<T> {
     tauri::async_runtime::spawn_blocking(work)
@@ -50,6 +50,7 @@ pub struct State {
     idioma: String,
     tema: String,
     windows: bool,
+    mac: bool,
     /// Primera vez: todavía no se ha dicho qué hace este equipo.
     primera_vez: bool,
     /// Dirección del hub con el que está emparejado. Del `agent.json` no sale nada más.
@@ -131,6 +132,7 @@ pub async fn estado() -> Answer<State> {
             idioma: settings.lang,
             tema: settings.theme,
             windows: cfg!(windows),
+            mac: cfg!(target_os = "macos"),
             primera_vez: hub_emparejado.is_none()
                 && service::chosen(Role::Agent).is_none()
                 && service::chosen(Role::Hub).is_none(),
@@ -489,6 +491,19 @@ fn start(role: Role, network: bool) -> io::Result<()> {
         remember_bind()?;
     }
     service::install(role, &current()?, &arguments(role, network), false, true)
+}
+
+/// Hub escuchando en la red y con `name` en el certificado (para entrar por Tailscale). Reinicia el hub.
+pub(crate) fn expose_hub(name: Option<&str>) -> io::Result<()> {
+    let mut hub = service::installed_hub().unwrap_or_default();
+    hub.bind = network_bind().parse().unwrap_or(hub.bind);
+    if let Some(name) = name
+        && !hub.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    {
+        hub.names.push(name.to_owned());
+    }
+    remember_bind()?;
+    service::install(Role::Hub, &current()?, &hub.to_args(), false, true)
 }
 
 #[tauri::command]

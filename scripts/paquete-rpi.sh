@@ -46,6 +46,10 @@ install -Dm755 "$bin/rede-app" "$root/usr/bin/rede-app"
 install -Dm644 crates/rede-app/icons/32x32.png "$root/usr/share/icons/hicolor/32x32/apps/rede-app.png"
 install -Dm644 crates/rede-app/icons/128x128.png "$root/usr/share/icons/hicolor/128x128/apps/rede-app.png"
 install -Dm644 crates/rede-app/web/logo.svg "$root/usr/share/icons/hicolor/scalable/apps/rede-app.svg"
+# El icono de la bandeja: Tauri lo escribe en /run/user/… y lo pide por nombre (tray-icon-rede-0).
+# Algunos paneles (el de Raspberry Pi OS) ignoran esa carpeta y lo buscan en el tema del sistema.
+install -Dm644 crates/rede-app/icons/tray.png "$root/usr/share/icons/hicolor/64x64/apps/tray-icon-rede-0.png"
+install -Dm644 crates/rede-app/icons/32x32.png "$root/usr/share/icons/hicolor/32x32/apps/tray-icon-rede-0.png"
 mkdir -p "$root/DEBIAN" "$root/usr/share/applications"
 cat > "$root/usr/share/applications/rede-app.desktop" <<DESKTOP
 [Desktop Entry]

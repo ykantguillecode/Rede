@@ -6,6 +6,8 @@
 mod archivos;
 mod commands;
 mod llavero;
+mod tailscale;
+mod visor;
 
 use rede_core::config;
 use rede_core::service::{HubArgs, Role};
@@ -32,6 +34,8 @@ fn service(role: &str, args: &[String]) -> io::Result<()> {
 
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        // Escondida en la bandeja o minimizada: se trae al frente.
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -75,19 +79,19 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn window() -> io::Result<()> {
-    // Una sola ventana a la vez.
-    // shortcut: abrirla otra vez no trae la primera al frente; usar tauri-plugin-single-instance.
-    let home = config::rede_home()?;
-    config::create_home(&home)?;
-    let lock = std::fs::File::create(home.join("app.lock"))?;
-    lock.try_lock().map_err(|_| {
-        io::Error::other(tr!(
-            "Rede is already open: look for it in the tray",
-            "Rede ya está abierta: búscala en la bandeja"
-        ))
-    })?;
+    config::create_home(&config::rede_home()?)?;
     tauri::Builder::default()
+        // Una sola ventana a la vez: abrir Rede otra vez trae la que ya hay al frente.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show(app)
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("rede", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(visor::serve(app, request).await);
+            });
+        })
         .manage(archivos::Sesion::default())
         .invoke_handler(tauri::generate_handler![
             commands::estado,
@@ -117,7 +121,10 @@ fn window() -> io::Result<()> {
             archivos::mostrar_descarga,
             archivos::enviar,
             archivos::enviar_soltado,
+            archivos::ver_texto,
             commands::anadir_soltado,
+            tailscale::tailscale,
+            tailscale::tailscale_configurar,
         ])
         .setup(|app| {
             tauri::async_runtime::spawn_blocking(commands::first_run);

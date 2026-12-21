@@ -63,3 +63,6 @@ Run `git config core.hooksPath .githooks` once after cloning (secret scanning wi
 ## License
 
 Rede is free software under the [GNU General Public License, version 3 or (at your option) any later version](LICENSE).
+
+Third-party code: the viewer bundles [PDF.js](https://github.com/mozilla/pdf.js) 3.11.174 (Apache-2.0, see
+`crates/rede-app/web/vendor/pdfjs/`).
