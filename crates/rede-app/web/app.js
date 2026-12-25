@@ -511,14 +511,17 @@ const marked = new Set();
 let anchor = null;
 let markedAt = "";
 let batch = false;
+let unlisted = 0; // lo que hay en la carpeta y no cabe en la lista
 
 function paintSelection() {
   $("subir").hidden = !at.equipo;
   $("seleccion").hidden = !marked.size;
-  $("sel-n").textContent = t("selectedN", { n: marked.size });
   const boxes = document.querySelectorAll("#filas input[type=checkbox]");
+  const all = boxes.length > 0 && marked.size >= boxes.length;
   $("todos").hidden = !boxes.length;
-  $("todos").checked = boxes.length > 0 && marked.size >= boxes.length;
+  $("todos").checked = all;
+  $("todos").indeterminate = !all && marked.size > 0;
+  $("sel-n").textContent = t("selectedN", { n: marked.size + (all ? unlisted : 0) });
   $("bajar-varios").textContent = t("downloadSelected");
   $("bajar-varios").disabled = batch || !devices || !devices.some((d) => d.nombre === at.equipo && d.conectado);
 }
@@ -656,6 +659,7 @@ for (const th of document.querySelectorAll("th[data-col]")) {
 function paintRows(listing) {
   const rows = $("filas");
   rows.textContent = "";
+  unlisted = (listing && listing.resto) || 0;
   let note = "";
   if (listing && listing.lista) {
     const base = (r) => r.slice(r.lastIndexOf("/") + 1);
@@ -867,11 +871,12 @@ window.__TAURI__.event.listen("arrastre", (event) => {
   else sendTo(target.name, "enviar_soltado");
 });
 
+// De una vez: marcar casilla a casilla repintaba la de arriba a mitad y la desmarcaba.
 $("todos").addEventListener("change", (e) => {
-  for (const box of document.querySelectorAll("#filas input[type=checkbox]")) {
-    box.checked = e.target.checked;
-    box.dispatchEvent(new Event("change"));
-  }
+  const on = e.target.checked;
+  marked.clear();
+  if (on) for (const tr of rowList()) marked.add(tr.dataset.key);
+  syncMarks();
 });
 $("desmarcar").addEventListener("click", () => {
   marked.clear();
@@ -881,7 +886,7 @@ $("desmarcar").addEventListener("click", () => {
 $("cancelar").addEventListener("click", () => invoke("cancelar_descarga"));
 $("bajar-varios").addEventListener("click", async () => {
   const names = (kind) => Array.from(marked).filter((k) => k[0] === kind).map((k) => k.slice(2));
-  const args = { equipo: at.equipo, carpeta: at.carpeta, base: at.ruta, carpetas: names("d"), archivos: names("f") };
+  const args = { equipo: at.equipo, carpeta: at.carpeta, base: at.ruta, carpetas: names("d"), archivos: names("f"), todo: $("todos").checked };
   const progress = new window.__TAURI__.core.Channel();
   progress.onmessage = (p) => {
     say(t("downloadingMany", { n: p.n, total: p.total, name: clean(p.nombre) }));

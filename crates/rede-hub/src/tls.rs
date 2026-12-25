@@ -27,7 +27,24 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 // ring no trae intercambio de claves post-cuántico (por eso está marcado obsoleto); aquí no hace falta.
 #[allow(deprecated)]
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::ring::default_provider();
+    if !has_aes() {
+        chacha_first(&mut provider.cipher_suites);
+    }
+    Arc::new(provider)
+}
+
+/// Sin instrucciones AES (la Raspberry Pi 4) ChaCha20 es varias veces más rápido, y el hub cifra
+/// dos veces cada byte.
+fn has_aes() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(not(target_arch = "aarch64"))]
+    true
+}
+
+fn chacha_first(suites: &mut [rustls::SupportedCipherSuite]) {
+    suites.sort_by_key(|s| !format!("{:?}", s.suite()).contains("CHACHA20"));
 }
 
 /// Nombres e IPs por los que se puede llegar al hub: todos deben ir en el certificado.
@@ -136,12 +153,14 @@ pub fn acceptor(home: &Path) -> io::Result<TlsAcceptor> {
     })?;
     let key = KeyPair::from_pem(&fs::read_to_string(home.join(KEY))?).map_err(other)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-    let config = rustls::ServerConfig::builder_with_provider(provider())
+    let mut config = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(other)?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(other)?;
+    // Sin AES manda el orden del hub; si no, el del cliente, como siempre.
+    config.ignore_client_order = !has_aes();
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -158,6 +177,16 @@ mod tests {
         ensure(t.path(), &[]).unwrap();
         assert_ne!(old, pin(t.path()).unwrap());
         acceptor(t.path()).unwrap(); // clave y certificado vuelven a casar
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn sin_aes_va_primero_chacha() {
+        let mut suites = rustls::crypto::ring::default_provider().cipher_suites;
+        let n = suites.len();
+        chacha_first(&mut suites);
+        assert!(format!("{:?}", suites[0].suite()).contains("CHACHA20"));
+        assert_eq!(suites.len(), n);
     }
 
     #[test]

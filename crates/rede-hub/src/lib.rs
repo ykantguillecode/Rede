@@ -1092,6 +1092,7 @@ async fn accept_loop(
             },
             _ = stopped(&mut stopping) => return,
         };
+        let _ = tcp.set_nodelay(true);
         let ip = Throttles::key(peer.ip());
         {
             let mut open = per_ip.lock().unwrap();

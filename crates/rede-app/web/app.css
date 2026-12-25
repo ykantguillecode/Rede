@@ -203,6 +203,8 @@ input[type="radio"] { border-radius: 50%; }
 input[type="checkbox"]:hover, input[type="radio"]:hover { border-color: var(--acento); }
 input[type="checkbox"]:checked { background: var(--acento); border-color: var(--acento); }
 input[type="checkbox"]:checked::after { content: ""; position: absolute; left: .28125rem; top: .0625rem; width: .25rem; height: .5625rem; border: solid var(--sobre-acento); border-width: 0 2px 2px 0; -webkit-transform: rotate(45deg); transform: rotate(45deg); }
+input[type="checkbox"]:indeterminate { background: var(--acento); border-color: var(--acento); }
+input[type="checkbox"]:indeterminate::after { content: ""; position: absolute; left: .1875rem; top: .34375rem; width: .4375rem; height: 2px; background: var(--sobre-acento); }
 input[type="radio"]:checked { border-color: var(--acento); background: radial-gradient(circle, var(--acento) 0, var(--acento) 42%, transparent 48%); }
 label.casilla { display: flex; align-items: center; font-weight: 400; cursor: pointer; min-height: 1.75rem; margin: .125rem 0 0; font-size: .8125rem; }
 label.casilla input { margin: 0 .5rem 0 0; }

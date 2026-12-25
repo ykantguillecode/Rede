@@ -15,11 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::time::timeout;
 
 /// Lo más que se espera sin recibir nada. El hub aguarda a que el otro equipo empiece a enviar.
 const SILENCE: Duration = Duration::from_secs(70);
+
+/// Lo que se lee o escribe en disco de una vez.
+const CHUNK: usize = 256 * 1024;
 
 /// Dónde está el hub y qué huella tiene que presentar.
 #[derive(Clone)]
@@ -237,7 +240,7 @@ pub async fn send_file(
     // Exactamente `size` bytes: si el archivo crece mientras tanto, lo nuevo no va.
     let chunks = stream::try_unfold((file.take(size), 0u64), move |(mut file, sent)| {
         let count = count.clone();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; CHUNK];
         async move {
             let n = file.read(&mut buf).await?;
             if n == 0 {
@@ -463,7 +466,8 @@ async fn attempt(
             saved.flush().await?;
         }
     }
-    let mut file = options.open(&part).await?;
+    // Junta los trozos pequeños de la red: cada escritura pasa por otro hilo.
+    let mut file = BufWriter::with_capacity(CHUNK, options.open(&part).await?);
     let mut body = response.into_body();
     let mut total = if resumed { have } else { 0 };
     progress(total);

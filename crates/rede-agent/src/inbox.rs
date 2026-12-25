@@ -13,7 +13,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout};
 
@@ -203,7 +203,7 @@ async fn write(
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(part).await?;
+    let mut file = BufWriter::with_capacity(256 << 10, options.open(part).await?);
     let mut total = 0u64;
     let mut checked = Instant::now();
     while let Some(frame) = timeout(IDLE, body.frame())
@@ -229,7 +229,8 @@ async fn write(
     if total != size || !still_wanted() {
         return Err(io::Error::from(ErrorKind::UnexpectedEof));
     }
-    file.sync_all().await
+    file.flush().await?;
+    file.get_ref().sync_all().await
 }
 
 /// Lo que dejó a medias un corte de luz. Solo los temporales propios.

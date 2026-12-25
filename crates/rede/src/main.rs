@@ -108,7 +108,8 @@ enum Cmd {
 }
 
 fn run_async(task: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()?;
     let result = rt.block_on(task);

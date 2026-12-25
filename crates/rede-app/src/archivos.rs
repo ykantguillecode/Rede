@@ -99,7 +99,10 @@ pub fn arrastre(app: &AppHandle, event: &tauri::DragDropEvent) {
 pub(crate) struct Entrada {
     pub(crate) target: Target,
     pub(crate) cookie: String,
-    cache: HashMap<String, (Instant, Arc<Shares>)>,
+    /// Equipo -> (cuándo se pidió, huella de entonces, su lista).
+    cache: HashMap<String, (Instant, String, Arc<Shares>)>,
+    /// La huella actual de la lista de cada equipo, según el hub.
+    huellas: HashMap<String, String>,
 }
 
 /// El hub de este equipo si hace de hub; si no, aquel con el que está emparejado.
@@ -162,6 +165,7 @@ async fn open_session(sesion: &Sesion, target: Target, clave: &str) -> io::Resul
         target,
         cookie,
         cache: HashMap::new(),
+        huellas: HashMap::new(),
     }));
     Ok(())
 }
@@ -270,6 +274,14 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoV
         }
         Err(e) => return Err(e.to_string()),
     };
+    if let Ok(mut slot) = sesion.entrada.lock()
+        && let Some(e) = slot.as_mut()
+    {
+        e.huellas = devices
+            .iter()
+            .map(|d| (d.name.clone(), d.hash.clone()))
+            .collect();
+    }
     Ok(Some(
         devices
             .into_iter()
@@ -330,11 +342,17 @@ fn hijos(files: &[FileEntry], dir: &str) -> Listado {
 /// La lista de archivos de un equipo, de la caché si es reciente.
 async fn shares_of(sesion: &Sesion, equipo: &str) -> Answer<Arc<Shares>> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let cached = entrada
-        .cache
-        .get(equipo)
-        .filter(|(at, _)| at.elapsed() < FRESH);
-    if let Some((_, shares)) = cached {
+    let hash = entrada.huellas.get(equipo).cloned().unwrap_or_default();
+    // La lista puede pesar megas: solo se vuelve a pedir cuando cambia. Sin huella (hub antiguo),
+    // cada pocos segundos.
+    let cached = entrada.cache.get(equipo).filter(|(at, of, _)| {
+        if hash.is_empty() {
+            at.elapsed() < FRESH
+        } else {
+            *of == hash
+        }
+    });
+    if let Some((_, _, shares)) = cached {
         return Ok(shares.clone());
     }
     let path = format!("{}/{}", protocol::FILES_PATH, web::encode(equipo));
@@ -346,7 +364,7 @@ async fn shares_of(sesion: &Sesion, equipo: &str) -> Answer<Arc<Shares>> {
         && let Some(e) = slot.as_mut()
     {
         e.cache
-            .insert(equipo.to_owned(), (Instant::now(), shares.clone()));
+            .insert(equipo.to_owned(), (Instant::now(), hash, shares.clone()));
     }
     Ok(shares)
 }
@@ -491,6 +509,7 @@ fn seleccion<'a>(
     base: &str,
     carpetas: &[String],
     archivos: &[String],
+    todo: bool,
 ) -> Vec<(&'a str, &'a str, u64)> {
     files
         .iter()
@@ -500,10 +519,11 @@ fn seleccion<'a>(
             } else {
                 f.path.strip_prefix(base)?.strip_prefix('/')?
             };
-            let chosen = match rest.split_once('/') {
-                Some((folder, _)) => carpetas.iter().any(|c| c == folder),
-                None => archivos.iter().any(|a| a == rest),
-            };
+            let chosen = todo
+                || match rest.split_once('/') {
+                    Some((folder, _)) => carpetas.iter().any(|c| c == folder),
+                    None => archivos.iter().any(|a| a == rest),
+                };
             chosen.then_some((f.path.as_str(), rest, f.size))
         })
         .collect()
@@ -587,12 +607,14 @@ pub async fn descargar_varios(
     base: String,
     carpetas: Vec<String>,
     archivos: Vec<String>,
+    // Todo lo que hay bajo `base`, también lo que la lista no llega a enseñar.
+    todo: bool,
     progreso: Channel<Lote>,
 ) -> Answer<Option<Resumen>> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
     let shares = shares_of(&sesion, &equipo).await?;
     let files = shares.get(&carpeta).map_or(&[][..], Vec::as_slice);
-    let chosen: Vec<(String, String, u64)> = seleccion(files, &base, &carpetas, &archivos)
+    let chosen: Vec<(String, String, u64)> = seleccion(files, &base, &carpetas, &archivos, todo)
         .into_iter()
         .map(|(path, rel, size)| {
             let url = download_path(&equipo, &carpeta, path);
@@ -878,9 +900,10 @@ mod tests {
             file("x/c"),
             file("y/a/3"),
         ];
-        let got = seleccion(&files, "x", &["a".into()], &["b".into()]);
+        let got = seleccion(&files, "x", &["a".into()], &["b".into()], false);
         assert_eq!(got, [("x/a/1", "a/1", 1), ("x/b", "b", 1)]);
-        assert_eq!(seleccion(&files, "", &["y".into()], &[]).len(), 1);
+        assert_eq!(seleccion(&files, "", &["y".into()], &[], false).len(), 1);
+        assert_eq!(seleccion(&files, "x", &[], &[], true).len(), 4);
     }
 
     #[cfg(unix)]

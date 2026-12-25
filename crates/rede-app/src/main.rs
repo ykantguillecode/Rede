@@ -20,7 +20,8 @@ use tauri::{AppHandle, Manager, WindowEvent};
 
 /// Sin ventana: lo que ejecuta el arranque automático.
 fn service(role: &str, args: &[String]) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()?;
     if role == Role::Agent.name() {

@@ -174,9 +174,9 @@ fn body_of(
                 }
                 checked = Instant::now();
             }
-            let mut buf = BytesMut::with_capacity(left.min(64 << 10) as usize);
+            let mut buf = BytesMut::with_capacity(left.min(256 << 10) as usize);
             let n = (&mut file)
-                .take(left.min(64 << 10))
+                .take(left.min(256 << 10))
                 .read_buf(&mut buf)
                 .await?;
             if n == 0 {

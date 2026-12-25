@@ -584,3 +584,167 @@ async fn una_descarga_a_medias_sigue_por_donde_iba() {
     fs::write(&note, &etag).unwrap();
     assert_eq!(fetch().await.2, data);
 }
+
+/// Banco de velocidad en localhost: sirve para comparar antes y después, no como velocidad real
+/// (hub, agente y cliente comparten CPU). Se lanza a mano:
+/// `cargo test --release -p rede --test descarga banco -- --ignored --nocapture`
+/// `BANCO_HILOS=1` se parece a un solo hilo.
+#[test]
+#[ignore = "banco de velocidad: se lanza a mano"]
+fn banco() {
+    let threads = std::env::var("BANCO_HILOS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(measure(threads));
+}
+
+async fn measure(threads: usize) {
+    use rede_agent::web::{self, Target};
+    use std::time::Instant;
+    const BIG: u64 = 512 << 20;
+    const SMALL: usize = 500;
+
+    let w = world().await;
+    let inbox = w.user.join("recibido");
+    fs::create_dir(&inbox).unwrap();
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, Some(&inbox)).unwrap();
+    cfg.save(&w.home).unwrap();
+    fs::File::create(w.docs.join("grande.bin"))
+        .unwrap()
+        .set_len(BIG)
+        .unwrap();
+    for i in 0..SMALL {
+        fs::write(w.docs.join(format!("p{i}.bin")), vec![7u8; 64 << 10]).unwrap();
+    }
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let files: rede_core::protocol::Shares =
+                web::get_json(&target, &cookie, "/api/files/pc", 8 << 20)
+                    .await
+                    .unwrap();
+            let devices: Vec<rede_core::protocol::DeviceView> =
+                web::get_json(&target, &cookie, "/api/devices", 1 << 20)
+                    .await
+                    .unwrap();
+            if files["docs"].len() == SMALL + 1 && devices.iter().any(|d| d.inbox) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("el índice no está listo");
+
+    let out = tempfile::tempdir().unwrap();
+    let report = |label: &str, bytes: u64, files: usize, since: Instant| {
+        let s = since.elapsed().as_secs_f64();
+        println!(
+            "[{threads} hilos] {label}: {s:.2} s · {:.0} MB/s · {:.0} archivos/s",
+            bytes as f64 / 1e6 / s,
+            files as f64 / s
+        );
+    };
+
+    let to = out.path().join("grande.bin");
+    let t = Instant::now();
+    web::download(&target, &cookie, "/dl/pc/docs/grande.bin", &to, |_| {})
+        .await
+        .unwrap();
+    report("bajar 1 grande", BIG, 1, t);
+
+    let t = Instant::now();
+    let parts: Vec<_> = (0..4)
+        .map(|i| {
+            let (home, port, cookie) = (w.home.clone(), w.port, w.cookie.clone());
+            tokio::spawn(async move {
+                let range = format!(
+                    "{cookie}Range: bytes={}-{}\r\n",
+                    i * (BIG / 4),
+                    (i + 1) * (BIG / 4) - 1
+                );
+                let mut s = open(port, &home, "GET", "/dl/pc/docs/grande.bin", &range).await;
+                tokio::io::copy(&mut s, &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+            })
+        })
+        .collect();
+    for p in parts {
+        p.await.unwrap();
+    }
+    report("bajar 1 grande en 4 rangos (sin guardar)", BIG, 1, t);
+
+    let small = (SMALL as u64) * (64 << 10);
+    for width in [1usize, 3] {
+        let dir = out.path().join(format!("ancho{width}"));
+        fs::create_dir(&dir).unwrap();
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(width));
+        let t = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..SMALL {
+            let slot = gate.clone().acquire_owned().await.unwrap();
+            let (target, cookie, to) = (target.clone(), cookie.clone(), dir.join(format!("{i}")));
+            tasks.spawn(async move {
+                let url = format!("/dl/pc/docs/p{i}.bin");
+                web::download(&target, &cookie, &url, &to, |_| {})
+                    .await
+                    .unwrap();
+                drop(slot);
+            });
+        }
+        while let Some(r) = tasks.join_next().await {
+            r.unwrap();
+        }
+        report(
+            &format!("bajar {SMALL} pequeños, {width} a la vez"),
+            small,
+            SMALL,
+            t,
+        );
+    }
+
+    let from = out.path().join("grande.bin");
+    let t = Instant::now();
+    web::send_file(&target, &cookie, "pc", &from, |_| {})
+        .await
+        .unwrap();
+    report("enviar 1 grande", BIG, 1, t);
+
+    for width in [1usize, 2] {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(width));
+        let t = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..SMALL {
+            let slot = gate.clone().acquire_owned().await.unwrap();
+            let (target, cookie) = (target.clone(), cookie.clone());
+            let from = w.docs.join(format!("p{i}.bin"));
+            tasks.spawn(async move {
+                web::send_file(&target, &cookie, "pc", &from, |_| {})
+                    .await
+                    .unwrap();
+                drop(slot);
+            });
+        }
+        while let Some(r) = tasks.join_next().await {
+            r.unwrap();
+        }
+        report(
+            &format!("enviar {SMALL} pequeños, {width} a la vez"),
+            small,
+            SMALL,
+            t,
+        );
+    }
+}
