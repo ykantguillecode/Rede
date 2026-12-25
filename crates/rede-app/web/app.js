@@ -354,7 +354,8 @@ function bytes(n) {
     n /= 1024;
     i++;
   }
-  return n.toLocaleString(lang, { maximumFractionDigits: i && n < 10 ? 1 : 0 }) + " " + units[i];
+  const decimals = i >= 3 ? 2 : i === 2 || (i && n < 10) ? 1 : 0;
+  return n.toLocaleString(lang, { maximumFractionDigits: decimals }) + " " + units[i];
 }
 
 function filesCount(n) {
@@ -431,20 +432,118 @@ function crumbs() {
   }
 }
 
+// ---- Panel de transferencias ----
+
+let lastTransfer = 0;
+
+function duration(seconds) {
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) return s + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+  return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
+}
+
+// Una fila del panel. Devuelve cómo actualizarla y cómo darla por terminada.
+function transferRow(id, title) {
+  const row = element("div", "traslado");
+  const head = element("div", "cabecera");
+  const name = element("strong", "", title);
+  const buttons = element("span");
+  const cancel = element("button", "plano", t("cancel"));
+  cancel.addEventListener("click", () => invoke("cancelar", { id }));
+  buttons.appendChild(cancel);
+  head.appendChild(name);
+  head.appendChild(buttons);
+  const bar = element("progress");
+  bar.max = 1;
+  bar.setAttribute("aria-label", title);
+  const figures = element("p", "cifras");
+  const now = element("p", "ayuda nombre");
+  for (const node of [head, bar, figures, now]) row.appendChild(node);
+  $("traslados").appendChild(row);
+  $("traslados").hidden = false;
+  // (cuándo, bytes por la red) de los últimos segundos: la velocidad sale de aquí.
+  const samples = [];
+  return {
+    update(p) {
+      const time = Date.now() / 1000;
+      samples.push([time, p.movido]);
+      while (samples.length > 2 && time - samples[0][0] > 3) samples.shift();
+      const span = time - samples[0][0];
+      const speed = span >= 1 ? (p.movido - samples[0][1]) / span : 0;
+      bar.value = p.total ? Math.min(1, p.hecho / p.total) : 0;
+      const parts = [
+        Math.floor(bar.value * 100) + " %",
+        t("progressBytes", { done: bytes(p.hecho), total: bytes(p.total) }),
+      ];
+      if (p.archivos > 1) parts.push(t("filesDone", { n: p.n, total: p.archivos }));
+      if (speed > 0) {
+        parts.push(bytes(speed) + "/s");
+        parts.push(t("eta", { time: duration((p.total - p.hecho) / speed) }));
+      } else if (span < 1) parts.push(t("calculating"));
+      parts.push(t(p.conexiones === 1 ? "oneStream" : "manyStreams", { n: p.conexiones }));
+      figures.textContent = parts.join(" · ");
+      figures.title = t("streamsHint");
+      now.textContent = clean(p.nombre);
+    },
+    end(text, failed, showFolder) {
+      row.setAttribute("role", "status");
+      row.classList.toggle("error", failed);
+      bar.hidden = true;
+      now.hidden = true;
+      figures.textContent = text;
+      buttons.textContent = "";
+      if (showFolder) {
+        const show = element("button", "plano", t("showInFolder"));
+        show.addEventListener("click", () => act(show, "", () => invoke("mostrar_descarga", { id })));
+        buttons.appendChild(show);
+      }
+      const close = element("button", "plano", t("close"));
+      close.addEventListener("click", () => {
+        row.remove();
+        $("traslados").hidden = !$("traslados").firstChild;
+      });
+      buttons.appendChild(close);
+    },
+  };
+}
+
+// Lanza `command` y lo enseña en el panel. La fila sale con el primer aviso: si se cancela al
+// elegir archivos o carpeta, no hay fila. `ending` dice qué poner al acabar.
+async function transfer(title, command, args, ending, folder) {
+  const id = ++lastTransfer;
+  const progress = new window.__TAURI__.core.Channel();
+  let row = null;
+  let over = false;
+  progress.onmessage = (p) => {
+    if (over) return;
+    if (!row) row = transferRow(id, title);
+    row.update(p);
+  };
+  try {
+    const r = await invoke(command, Object.assign({ id, progreso: progress }, args));
+    over = true;
+    if (!r) return;
+    if (!row) row = transferRow(id, title);
+    let text = r.cancelado ? t("cancelled") : ending(r);
+    if (r.error) text += " " + clean(r.error);
+    row.end(text, r.fallidos > 0, folder && r.hechos > 0);
+  } catch (e) {
+    over = true;
+    if (row) row.end(String(e), true, false);
+    else say(String(e), true);
+  }
+}
+
 async function download(button, name, size, args) {
   button.disabled = true;
-  $("mostrar").hidden = true;
-  const progress = new window.__TAURI__.core.Channel();
-  const tell = (done) => say(t("downloading", { name: clean(name), done: bytes(done), total: bytes(size) }));
-  progress.onmessage = tell;
-  tell(0);
-  try {
-    const path = await invoke("descargar", Object.assign({ progreso: progress }, args));
-    say(path ? t("downloaded", { path: clean(path) }) : "");
-    $("mostrar").hidden = !path;
-  } catch (e) {
-    say(String(e), true);
-  }
+  await transfer(
+    t("downloadingTitle", { name: clean(name) }),
+    "descargar",
+    Object.assign({ tam: size }, args),
+    (r) => (r.fallidos ? "" : t("downloaded", { path: clean(r.carpeta) })),
+    true,
+  );
   button.disabled = false;
 }
 
@@ -510,7 +609,6 @@ const collate = (a, b) => a.localeCompare(b, lang, { numeric: true, sensitivity:
 const marked = new Set();
 let anchor = null;
 let markedAt = "";
-let batch = false;
 let unlisted = 0; // lo que hay en la carpeta y no cabe en la lista
 
 function paintSelection() {
@@ -523,7 +621,21 @@ function paintSelection() {
   $("todos").indeterminate = !all && marked.size > 0;
   $("sel-n").textContent = t("selectedN", { n: marked.size + (all ? unlisted : 0) });
   $("bajar-varios").textContent = t("downloadSelected");
-  $("bajar-varios").disabled = batch || !devices || !devices.some((d) => d.nombre === at.equipo && d.conectado);
+  const online = Boolean(devices && devices.some((d) => d.nombre === at.equipo && d.conectado));
+  $("bajar-varios").disabled = !online;
+  // A quién se le puede pasar lo marcado sin bajarlo aquí.
+  const select = $("destino");
+  const targets = (devices || []).filter((d) => d.recibe && d.conectado && d.nombre !== at.equipo);
+  const chosen = select.value;
+  select.textContent = "";
+  for (const d of targets) {
+    const option = element("option", "", clean(d.nombre));
+    option.value = d.nombre;
+    select.appendChild(option);
+  }
+  if (targets.some((d) => d.nombre === chosen)) select.value = chosen;
+  select.hidden = $("enviar-marcados").hidden = !targets.length;
+  $("enviar-marcados").disabled = !online;
 }
 
 function mark(key, name) {
@@ -768,7 +880,7 @@ async function explore() {
       if (mine !== visit) return;
     }
     const target = found && found.filter((d) => d.nombre === at.equipo)[0];
-    $("enviar").hidden = !(target && target.recibe);
+    $("enviar").hidden = $("enviar-carpeta").hidden = !(target && target.recibe);
     $("q").setAttribute("placeholder", t("searchFiles"));
     $("q").setAttribute("aria-label", t("searchFiles"));
     const signature = JSON.stringify([lang, vista, at, sort, picked, found && found.map((d) => [d.nombre, d.conectado, d.carpetas, d.recibe, d.visto]), listing]);
@@ -816,28 +928,12 @@ $("mostrar").addEventListener("click", (e) => act(e.target, "", () => invoke("mo
 $("bandeja-boton").addEventListener("click", (e) =>
   act(e.target, "", () => invoke("bandeja", { encender: !state.bandeja })));
 $("bandeja-abrir").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_bandeja")));
-let sendingNow = false;
-
 // Manda archivos a un equipo con la orden `command` ("enviar" pregunta cuáles; "enviar_soltado" usa lo soltado).
-async function sendTo(equipo, command) {
-  if (sendingNow) return;
-  sendingNow = true;
-  $("enviar").disabled = true;
-  $("mostrar").hidden = true;
-  const progress = new window.__TAURI__.core.Channel();
-  progress.onmessage = (p) =>
-    say(t("sending", { name: clean(p.nombre), done: bytes(p.hecho), total: bytes(p.total) }));
-  try {
-    const [sent, skipped] = await invoke(command, { equipo, progreso: progress });
-    const note = skipped ? " " + t("skippedFolders", { n: skipped }) : "";
-    say(sent ? t("sent", { n: sent, device: clean(equipo) }) + note : skipped ? t("onlyFiles") : "", !sent && skipped > 0);
-  } catch (err) {
-    say(String(err), true);
-  }
-  $("enviar").disabled = false;
-  sendingNow = false;
+function sendTo(equipo, command, carpetas) {
+  transfer(t("sendingTitle", { device: clean(equipo) }), command, { equipo, carpetas: Boolean(carpetas) }, sentText, false);
 }
 $("enviar").addEventListener("click", () => sendTo(at.equipo, "enviar"));
+$("enviar-carpeta").addEventListener("click", () => sendTo(at.equipo, "enviar", true));
 
 // Arrastrar desde el sistema: el sistema avisa por dónde va (Rust, en píxeles de la página) y las rutas
 // se quedan en Rust; la ventana solo decide a qué equipo van.
@@ -883,30 +979,20 @@ $("desmarcar").addEventListener("click", () => {
   painted = "";
   explore();
 });
-$("cancelar").addEventListener("click", () => invoke("cancelar_descarga"));
-$("bajar-varios").addEventListener("click", async () => {
+// Lo marcado, tal como lo piden las órdenes de Rust.
+function selection() {
   const names = (kind) => Array.from(marked).filter((k) => k[0] === kind).map((k) => k.slice(2));
-  const args = { equipo: at.equipo, carpeta: at.carpeta, base: at.ruta, carpetas: names("d"), archivos: names("f"), todo: $("todos").checked };
-  const progress = new window.__TAURI__.core.Channel();
-  progress.onmessage = (p) => {
-    say(t("downloadingMany", { n: p.n, total: p.total, name: clean(p.nombre) }));
-    $("cancelar").hidden = false;
-  };
-  batch = true;
-  paintSelection();
-  $("mostrar").hidden = true;
-  try {
-    const r = await invoke("descargar_varios", Object.assign({ progreso: progress }, args));
-    if (r) {
-      say(t("downloadedMany", { done: r.hechos, skipped: r.saltados, failed: r.fallidos, path: clean(r.carpeta) })
-        + (r.error ? " " + clean(r.error) : ""), r.fallidos > 0);
-    } else say("");
-  } catch (e) {
-    say(String(e), true);
-  }
-  $("cancelar").hidden = true;
-  batch = false;
-  paintSelection();
+  return { equipo: at.equipo, carpeta: at.carpeta, base: at.ruta, carpetas: names("d"), archivos: names("f"), todo: $("todos").checked };
+}
+
+const downloadedText = (r) => t("downloadedMany", { done: r.hechos, skipped: r.saltados, failed: r.fallidos, path: clean(r.carpeta) });
+const sentText = (r) => t("sentSummary", { done: r.hechos, skipped: r.saltados, failed: r.fallidos });
+
+$("bajar-varios").addEventListener("click", () =>
+  transfer(t("downloadingTitle", { name: clean(at.carpeta) }), "descargar_varios", selection(), downloadedText, true));
+$("enviar-marcados").addEventListener("click", () => {
+  const destino = $("destino").value;
+  transfer(t("sendingTitle", { device: clean(destino) }), "reenviar", Object.assign({ destino }, selection()), sentText, false);
 });
 let typing;
 $("q").addEventListener("input", () => {
@@ -1048,6 +1134,10 @@ function paintNodeInfo() {
     if (send.disabled) send.title = t("sendOff");
     send.addEventListener("click", () => sendTo(d.nombre, "enviar"));
     actions.appendChild(send);
+    const sendFolder = element("button", "", t("sendFolder"));
+    sendFolder.disabled = send.disabled;
+    sendFolder.addEventListener("click", () => sendTo(d.nombre, "enviar", true));
+    actions.appendChild(sendFolder);
   }
   box.appendChild(dl);
   box.appendChild(actions);

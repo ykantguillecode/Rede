@@ -18,7 +18,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout};
 
 /// Archivos que se reciben a la vez.
-pub(crate) const MAX_RECEIVING: usize = 2;
+pub(crate) const MAX_RECEIVING: usize = 4;
 /// Lo que tiene que quedar libre en el disco después de recibir.
 const MARGIN: u64 = 256 << 20;
 /// Silencio que se aguanta a mitad de un archivo.

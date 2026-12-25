@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 /// Envíos a la vez.
-pub(crate) const MAX_SENDS: usize = 2;
+pub(crate) const MAX_SENDS: usize = 4;
 /// Silencio de quien envía que se aguanta a mitad de un archivo.
 /// Con todo entregado, el otro equipo aún guarda y revisa el archivo (un antivirus, un disco USB).
 const PLACING: Duration = Duration::from_secs(300);
@@ -351,13 +351,15 @@ mod tests {
             .await;
             assert!(sending.await.unwrap().starts_with("http/1.1 507"));
 
-            // Nadie lo recoge; y mientras hay dos esperando, el tercero no entra.
-            let (first, second) = (begin(), begin());
-            next_push(&mut ws).await;
-            next_push(&mut ws).await;
+            // Nadie lo recoge; y con todas las plazas esperando, uno más no entra.
+            let waiting: Vec<_> = (0..MAX_SENDS).map(|_| begin()).collect();
+            for _ in 0..MAX_SENDS {
+                next_push(&mut ws).await;
+            }
             assert!(begin().await.unwrap().starts_with("http/1.1 503"));
-            assert!(first.await.unwrap().starts_with("http/1.1 504"));
-            assert!(second.await.unwrap().starts_with("http/1.1 504"));
+            for sending in waiting {
+                assert!(sending.await.unwrap().starts_with("http/1.1 504"));
+            }
             assert!(state.lock().await.sending.is_empty());
 
             // Se desconecta: se entera quien envía y la plaza vuelve.

@@ -43,6 +43,15 @@ fn unix_secs(time: SystemTime) -> i64 {
     }
 }
 
+/// Los archivos de una carpeta que se va a enviar, como (ruta dentro, tamaño). Con las mismas
+/// reglas que al compartir: ni ocultos ni enlaces.
+pub fn list_folder(root: &Path) -> std::io::Result<Vec<(String, u64)>> {
+    let root = root.canonicalize()?;
+    let mut shares = scan(&BTreeMap::from([(String::new(), root)]));
+    let files = shares.remove("").unwrap_or_default();
+    Ok(files.into_iter().map(|f| (f.path, f.size)).collect())
+}
+
 pub fn scan(shares: &BTreeMap<String, PathBuf>) -> Shares {
     let mut out = Shares::new();
     let mut total = 0;

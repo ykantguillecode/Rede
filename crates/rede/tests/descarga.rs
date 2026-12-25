@@ -748,3 +748,97 @@ async fn measure(threads: usize) {
         );
     }
 }
+
+#[tokio::test]
+async fn varios_a_la_vez_y_de_equipo_a_equipo() {
+    use rede_agent::web::{self, Target};
+    let w = world().await;
+    let inbox = w.user.join("recibido");
+    fs::create_dir(&inbox).unwrap();
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, Some(&inbox)).unwrap();
+    cfg.save(&w.home).unwrap();
+    for i in 0..20u8 {
+        fs::write(w.docs.join(format!("{i}.bin")), vec![i; 100_000]).unwrap();
+    }
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let devices: Vec<rede_core::protocol::DeviceView> =
+                web::get_json(&target, &cookie, "/api/devices", 1 << 20)
+                    .await
+                    .unwrap();
+            if devices
+                .iter()
+                .any(|d| d.inbox && d.shares.get("docs") == Some(&20))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let mut failed = Vec::new();
+    let left = rede_agent::batch::run(
+        (0..20u8).collect(),
+        3,
+        &rede_agent::batch::WAITS,
+        |i| {
+            let (target, cookie) = (target.clone(), cookie.clone());
+            let to = out.path().join(i.to_string());
+            async move {
+                let url = format!("/dl/pc/docs/{i}.bin");
+                web::download(&target, &cookie, &url, &to, |_| {}).await?;
+                Ok(true)
+            }
+        },
+        |i, r| failed.extend(r.err().map(|e| format!("{i}: {e}"))),
+    )
+    .await;
+    assert_eq!((left, failed), (0, Vec::<String>::new()));
+    for i in 0..20u8 {
+        assert_eq!(
+            fs::read(out.path().join(i.to_string())).unwrap(),
+            vec![i; 100_000]
+        );
+    }
+    assert_eq!(
+        fs::read_dir(out.path()).unwrap().count(),
+        20,
+        "sin temporales"
+    );
+
+    // Del hub a la bandeja de un equipo, sin pasar por disco, y con otro nombre.
+    let mut moved = 0;
+    let saved = web::forward(
+        &target,
+        &cookie,
+        "/dl/pc/docs/7.bin",
+        "pc",
+        "Fotos - 7.bin",
+        |n| moved = n,
+    )
+    .await
+    .unwrap();
+    assert_eq!((saved.as_str(), moved), ("Fotos - 7.bin", 100_000));
+    assert_eq!(fs::read(inbox.join(saved)).unwrap(), vec![7u8; 100_000]);
+}
+
+#[test]
+fn una_carpeta_para_enviar_sin_ocultos_ni_enlaces() {
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t.path().join("a/.git")).unwrap();
+    fs::write(t.path().join("a/uno"), "1").unwrap();
+    fs::write(t.path().join("a/.git/config"), "secreto").unwrap();
+    fs::write(t.path().join(".env"), "secreto").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", t.path().join("enlace")).unwrap();
+    let files = rede_agent::list_folder(t.path()).unwrap();
+    assert_eq!(files, [("a/uno".to_owned(), 1)]);
+}

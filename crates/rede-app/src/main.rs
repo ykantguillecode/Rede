@@ -7,6 +7,7 @@ mod archivos;
 mod commands;
 mod llavero;
 mod tailscale;
+mod traslado;
 mod visor;
 
 use rede_core::config;
@@ -118,10 +119,11 @@ fn window() -> io::Result<()> {
             archivos::buscar_archivos,
             archivos::descargar,
             archivos::descargar_varios,
-            archivos::cancelar_descarga,
+            archivos::cancelar,
             archivos::mostrar_descarga,
             archivos::enviar,
             archivos::enviar_soltado,
+            archivos::reenviar,
             archivos::ver_texto,
             commands::anadir_soltado,
             tailscale::tailscale,

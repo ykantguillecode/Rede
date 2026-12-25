@@ -1,6 +1,7 @@
 //! Agente: mantiene un WebSocket abierto con el hub, le dice que sigue aquí
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
+pub mod batch;
 mod inbox;
 mod pair;
 mod scan;
@@ -9,6 +10,7 @@ mod upload;
 pub mod web;
 
 pub use pair::{pair, pair_found};
+pub use scan::list_folder;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};

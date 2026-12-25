@@ -4,7 +4,7 @@
 use crate::tls;
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
-use hyper::body::{Bytes, Frame, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::{Method, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use rede_core::protocol;
@@ -49,7 +49,7 @@ fn refused(status: StatusCode) -> io::Error {
             tr!("that is no longer shared", "eso ya no se comparte"),
         ),
         429 => (
-            ErrorKind::Other,
+            ErrorKind::ResourceBusy,
             tr!(
                 "too many at once or too many attempts: wait a moment",
                 "demasiadas cosas a la vez o demasiados intentos: espera un poco"
@@ -218,7 +218,7 @@ pub async fn send_file(
     cookie: &str,
     device: &str,
     from: &Path,
-    mut progress: impl FnMut(u64) + Send + 'static,
+    progress: impl FnMut(u64) + Send,
 ) -> io::Result<String> {
     let name = from.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         io::Error::new(
@@ -226,6 +226,18 @@ pub async fn send_file(
             tr!("that is not a file", "eso no es un archivo"),
         )
     })?;
+    send_file_as(target, cookie, device, from, name, progress).await
+}
+
+/// Como `send_file`, pero allí se llamará `name`.
+pub async fn send_file_as(
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    from: &Path,
+    name: &str,
+    progress: impl FnMut(u64) + Send,
+) -> io::Result<String> {
     let file = tokio::fs::File::open(from).await?;
     let meta = file.metadata().await?;
     if !meta.is_file() {
@@ -235,11 +247,8 @@ pub async fn send_file(
         ));
     }
     let size = meta.len();
-    let moved = Arc::new(AtomicU64::new(0));
-    let count = moved.clone();
     // Exactamente `size` bytes: si el archivo crece mientras tanto, lo nuevo no va.
     let chunks = stream::try_unfold((file.take(size), 0u64), move |(mut file, sent)| {
-        let count = count.clone();
         let mut buf = vec![0u8; CHUNK];
         async move {
             let n = file.read(&mut buf).await?;
@@ -251,14 +260,61 @@ pub async fn send_file(
                 };
             }
             buf.truncate(n);
-            count.fetch_add(n as u64, Ordering::Relaxed);
             Ok(Some((
                 Frame::data(Bytes::from(buf)),
                 (file, sent + n as u64),
             )))
         }
     });
+    let body = StreamBody::new(chunks);
+    send_body(target, cookie, device, name, size, body, progress).await
+}
 
+/// Pasa un archivo del hub a otro equipo sin escribirlo en este.
+// shortcut: los bytes vienen aquí y vuelven al hub; si molesta, que el hub copie él de equipo a
+// equipo.
+pub async fn forward(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    device: &str,
+    name: &str,
+    progress: impl FnMut(u64) + Send,
+) -> io::Result<String> {
+    let response = request(target, Method::GET, path, cookie, String::new(), &[]).await?;
+    if response.status() != StatusCode::OK {
+        return Err(refused(response.status()));
+    }
+    let size = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
+    let body = response.into_body();
+    send_body(target, cookie, device, name, size, body, progress).await
+}
+
+async fn send_body<B>(
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    name: &str,
+    size: u64,
+    body: B,
+    mut progress: impl FnMut(u64) + Send,
+) -> io::Result<String>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let moved = Arc::new(AtomicU64::new(0));
+    let count = moved.clone();
+    let body = body.map_frame(move |frame| {
+        if let Some(data) = frame.data_ref() {
+            count.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    });
     let (stream, _) = tls::connect(&target.addr, Some(target.pin)).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -275,8 +331,9 @@ pub async fn send_file(
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_LENGTH, size)
         .header(protocol::SEND_HEADER, "1")
-        .body(StreamBody::new(chunks))
+        .body(body)
         .map_err(io::Error::other)?;
+    progress(0);
     let answer = sender.send_request(request);
     tokio::pin!(answer);
     // La respuesta llega al final: lo que se vigila es que el archivo avance.
@@ -315,27 +372,42 @@ pub async fn send_file(
 }
 
 fn not_sent(status: StatusCode) -> io::Error {
-    let message = match status.as_u16() {
-        404 => tr!(
-            "no such device (or the hub is too old to send files: update it)",
-            "no existe ese equipo (o el hub es antiguo y no sabe enviar: actualízalo)"
+    let (kind, message) = match status.as_u16() {
+        404 => (
+            ErrorKind::Other,
+            tr!(
+                "no such device (or the hub is too old to send files: update it)",
+                "no existe ese equipo (o el hub es antiguo y no sabe enviar: actualízalo)"
+            ),
         ),
-        403 | 409 => tr!(
-            "that device does not receive files: turn it on there",
-            "ese equipo no recibe archivos: enciéndelo allí"
+        403 | 409 => (
+            ErrorKind::Other,
+            tr!(
+                "that device does not receive files: turn it on there",
+                "ese equipo no recibe archivos: enciéndelo allí"
+            ),
         ),
-        507 => tr!(
-            "there is not enough room on that device",
-            "no cabe en ese equipo"
+        507 => (
+            ErrorKind::Other,
+            tr!(
+                "there is not enough room on that device",
+                "no cabe en ese equipo"
+            ),
         ),
-        429 | 503 => tr!(
-            "that device is off or busy",
-            "ese equipo está apagado u ocupado"
+        429 | 503 => (
+            ErrorKind::ResourceBusy,
+            tr!(
+                "that device is off or busy",
+                "ese equipo está apagado u ocupado"
+            ),
         ),
-        502 | 504 => tr!("the file did not arrive", "el archivo no ha llegado"),
+        502 | 504 => (
+            ErrorKind::Other,
+            tr!("the file did not arrive", "el archivo no ha llegado"),
+        ),
         _ => return refused(status),
     };
-    io::Error::other(message)
+    io::Error::new(kind, message)
 }
 
 /// Esperas entre reintentos de una descarga cortada.

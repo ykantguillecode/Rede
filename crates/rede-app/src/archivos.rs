@@ -3,6 +3,8 @@
 
 use crate::commands::local_addr;
 use crate::llavero;
+use crate::traslado::{Avance, Aviso, Cuenta, Parte};
+use rede_agent::batch;
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
@@ -33,15 +35,18 @@ const SEARCH_MAX: usize = 200;
 const SHOW_MAX: usize = 500;
 /// Lo que dura una lista de archivos antes de volver a pedirla.
 const FRESH: Duration = Duration::from_secs(5);
-/// Cada cuántos bytes se avisa a la ventana de cómo va una descarga.
-const STEP: u64 = 512 * 1024;
+/// Archivos que viajan a la vez. El agente admite cuatro subidas: queda una para el visor.
+const DOWNLOADS: usize = 3;
+/// Envíos a la vez: lo que admiten también los hubs y agentes anteriores.
+const SENDS: usize = 2;
 
 #[derive(Default)]
 pub struct Sesion {
     entrada: Mutex<Option<Entrada>>,
-    ultima: Mutex<Option<PathBuf>>,
-    /// La descarga de varios que está en marcha, para poder pararla.
-    lote: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Operación -> carpeta donde ha dejado lo bajado.
+    ultima: Mutex<HashMap<u32, PathBuf>>,
+    /// Las transferencias en marcha, para poder pararlas.
+    enmarcha: Mutex<HashMap<u32, tokio::task::AbortHandle>>,
     /// Lo último que se ha soltado sobre la ventana. Las rutas las da el sistema, nunca la ventana web.
     soltado: Mutex<Vec<PathBuf>>,
 }
@@ -449,20 +454,27 @@ pub async fn listar(
 
 /// El nombre que se propone al guardar. Viene de otro equipo: sin separadores de ruta, sin letras
 /// que den la vuelta al texto (para disfrazar la extensión) y sin convertirlo en oculto.
-/// Pregunta dónde guardar y descarga. `None`: se canceló.
+/// Pregunta dónde guardar y descarga. `None`: se canceló al elegir.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn descargar(
     app: AppHandle,
     sesion: State<'_, Sesion>,
     equipo: String,
     carpeta: String,
     ruta: String,
-    progreso: Channel<u64>,
-) -> Answer<Option<String>> {
+    tam: u64,
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Option<Resumen>> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
     let name = clean_name(ruta.rsplit('/').next().unwrap_or_default());
+    let proposed = name.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        app.dialog().file().set_file_name(name).blocking_save_file()
+        app.dialog()
+            .file()
+            .set_file_name(proposed)
+            .blocking_save_file()
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -470,23 +482,47 @@ pub async fn descargar(
         return Ok(None);
     };
     let to = to.into_path().map_err(|e| e.to_string())?;
-    let url = download_path(&equipo, &carpeta, &ruta);
-    let mut told = 0;
-    web::download(&entrada.target, &entrada.cookie, &url, &to, |total| {
-        // Puede volver atrás si hay que empezar de cero.
-        if total.abs_diff(told) >= STEP {
-            told = total;
-            let _ = progreso.send(total);
-        }
-    })
-    .await
-    .map_err(|e| sesion.failed(e))?;
-    mark_downloaded(&to);
-    let shown = config::display_path(&to);
-    if let Ok(mut last) = sesion.ultima.lock() {
-        *last = Some(to);
+    if let Ok(mut last) = sesion.ultima.lock()
+        && let Some(dir) = to.parent()
+    {
+        last.insert(id, dir.to_path_buf());
     }
-    Ok(Some(shown))
+    let url = download_path(&equipo, &carpeta, &ruta);
+    let summary = Resumen {
+        carpeta: config::display_path(&to),
+        ..Resumen::default()
+    };
+    let pieza = Pieza {
+        rel: name,
+        size: tam,
+        origen: Origen::Hub(url),
+    };
+    let done = transferir(
+        &sesion,
+        id,
+        vec![pieza],
+        1,
+        progreso,
+        summary,
+        move |p, c| {
+            let (entrada, to) = (entrada.clone(), to.clone());
+            async move {
+                let Origen::Hub(url) = &p.origen else {
+                    return Err(io::Error::from(ErrorKind::InvalidInput));
+                };
+                let mut parte = Parte::new(c, &p.rel);
+                web::download(&entrada.target, &entrada.cookie, url, &to, |n| {
+                    parte.lleva(n)
+                })
+                .await?;
+                parte.lista();
+                mark_downloaded(&to);
+                Ok(true)
+            }
+        },
+    )
+    .await;
+    Ok(Some(done))
 }
 
 pub(crate) fn download_path(equipo: &str, carpeta: &str, ruta: &str) -> String {
@@ -553,13 +589,6 @@ fn local_dir(root: &Path, rel: &str) -> io::Result<(PathBuf, String)> {
     Ok((dir, name))
 }
 
-#[derive(Serialize, Clone)]
-pub struct Lote {
-    n: usize,
-    total: usize,
-    nombre: String,
-}
-
 #[derive(Serialize, Default)]
 pub struct Resumen {
     hechos: usize,
@@ -568,6 +597,97 @@ pub struct Resumen {
     /// El primer fallo.
     error: String,
     carpeta: String,
+    cancelado: bool,
+    #[serde(skip)]
+    sin_sesion: bool,
+}
+
+#[derive(Clone)]
+enum Origen {
+    /// Un archivo de este equipo.
+    Local(PathBuf),
+    /// La dirección de descarga en el hub.
+    Hub(String),
+}
+
+/// Un archivo de una operación: `rel` es la ruta que se crea aquí o el nombre que tendrá allí.
+#[derive(Clone)]
+struct Pieza {
+    rel: String,
+    size: u64,
+    origen: Origen,
+}
+
+/// Un error del disco de este equipo no es «sin sesión» ni «apagado»: no debe parar el lote.
+fn local(e: io::Error) -> io::Error {
+    if e.raw_os_error().is_some() {
+        io::Error::other(e.to_string())
+    } else {
+        e
+    }
+}
+
+/// Hace `work` con cada pieza, `width` a la vez, avisando a la ventana. Se puede parar con
+/// `cancelar(id)`: lo terminado se queda y una bajada a medias se reanudará.
+async fn transferir<F, Fut>(
+    sesion: &Sesion,
+    id: u32,
+    piezas: Vec<Pieza>,
+    width: usize,
+    canal: Channel<Avance>,
+    summary: Resumen,
+    work: F,
+) -> Resumen
+where
+    F: Fn(Pieza, Arc<Cuenta>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<bool>> + Send + 'static,
+{
+    let total = piezas.iter().map(|p| p.size).sum();
+    let cuenta = Cuenta::new(piezas.len(), total);
+    let done = Arc::new(Mutex::new(summary));
+    let tally = done.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let _aviso = Aviso::new(cuenta.clone(), canal);
+        let one = |p: Pieza| {
+            let task = work(p, cuenta.clone());
+            async move { task.await.map_err(local) }
+        };
+        let left = batch::run(piezas, width, &batch::WAITS, one, |p, result| {
+            cuenta.terminado(p.size, result.is_ok());
+            let Ok(mut tally) = tally.lock() else { return };
+            match result {
+                Ok(true) => tally.hechos += 1,
+                Ok(false) => tally.saltados += 1,
+                Err(e) => {
+                    tally.fallidos += 1;
+                    tally.sin_sesion |= e.kind() == ErrorKind::PermissionDenied;
+                    if tally.error.is_empty() {
+                        tally.error = format!("{}: {e}", p.rel);
+                    }
+                }
+            }
+        })
+        .await;
+        if let Ok(mut tally) = tally.lock() {
+            tally.fallidos += left;
+        }
+    });
+    if let Ok(mut slot) = sesion.enmarcha.lock() {
+        slot.insert(id, task.inner().abort_handle());
+    }
+    let cancelled = task.await.is_err();
+    if let Ok(mut slot) = sesion.enmarcha.lock() {
+        slot.remove(&id);
+    }
+    let mut summary = done
+        .lock()
+        .map(|mut r| std::mem::take(&mut *r))
+        .unwrap_or_default();
+    summary.cancelado = cancelled;
+    if summary.sin_sesion {
+        sesion.set(None);
+    }
+    summary
 }
 
 /// Baja un archivo a su sitio sin pisar nada. `false`: ya estaba.
@@ -577,11 +697,13 @@ async fn fetch_into(
     root: &Path,
     rel: &str,
     size: u64,
+    cuenta: Arc<Cuenta>,
 ) -> io::Result<bool> {
     let (dir, name) = local_dir(root, rel)?;
     // shortcut: mismo nombre y tamaño se da por el mismo archivo; comparar contenidos pediría que
     // el agente diera huellas.
     if std::fs::symlink_metadata(dir.join(&name)).is_ok_and(|m| m.is_file() && m.len() == size) {
+        cuenta.estaba(size);
         return Ok(false);
     }
     // Se baja a un nombre propio y fijo (así se reanuda) y se coloca sin pisar.
@@ -590,10 +712,50 @@ async fn fetch_into(
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     let staging = dir.join(format!(".{short}-{:x}.rede", hasher.finish()));
-    web::download(&entrada.target, &entrada.cookie, url, &staging, |_| {}).await?;
+    let mut parte = Parte::new(cuenta, rel);
+    web::download(&entrada.target, &entrada.cookie, url, &staging, |n| {
+        parte.lleva(n)
+    })
+    .await?;
     mark_downloaded(&staging);
     place(&staging, &dir, &name)?;
+    parte.lista();
     Ok(true)
+}
+
+/// Lo marcado en `carpeta` de `equipo`, como piezas que hay que traer del hub.
+#[allow(clippy::too_many_arguments)]
+async fn marcadas(
+    sesion: &Sesion,
+    equipo: &str,
+    carpeta: &str,
+    base: &str,
+    carpetas: &[String],
+    archivos: &[String],
+    todo: bool,
+) -> Answer<Vec<Pieza>> {
+    let shares = shares_of(sesion, equipo).await?;
+    let files = shares.get(carpeta).map_or(&[][..], Vec::as_slice);
+    let chosen: Vec<Pieza> = seleccion(files, base, carpetas, archivos, todo)
+        .into_iter()
+        .map(|(path, rel, size)| Pieza {
+            rel: rel.to_owned(),
+            size,
+            origen: Origen::Hub(download_path(equipo, carpeta, path)),
+        })
+        .collect();
+    too_many(chosen.len())?;
+    Ok(chosen)
+}
+
+fn too_many(files: usize) -> Answer<()> {
+    if files > BATCH_MAX {
+        return Err(tr!(
+            "more than {BATCH_MAX} files: choose fewer",
+            "más de {BATCH_MAX} archivos: elige menos"
+        ));
+    }
+    Ok(())
 }
 
 /// Descarga lo marcado (archivos y carpetas enteras) a una carpeta que se elige. `None`: cancelado.
@@ -609,24 +771,14 @@ pub async fn descargar_varios(
     archivos: Vec<String>,
     // Todo lo que hay bajo `base`, también lo que la lista no llega a enseñar.
     todo: bool,
-    progreso: Channel<Lote>,
+    id: u32,
+    progreso: Channel<Avance>,
 ) -> Answer<Option<Resumen>> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let shares = shares_of(&sesion, &equipo).await?;
-    let files = shares.get(&carpeta).map_or(&[][..], Vec::as_slice);
-    let chosen: Vec<(String, String, u64)> = seleccion(files, &base, &carpetas, &archivos, todo)
-        .into_iter()
-        .map(|(path, rel, size)| {
-            let url = download_path(&equipo, &carpeta, path);
-            (url, rel.to_owned(), size)
-        })
-        .collect();
-    if chosen.len() > BATCH_MAX {
-        return Err(tr!(
-            "more than {BATCH_MAX} files: choose fewer",
-            "más de {BATCH_MAX} archivos: elige menos"
-        ));
-    }
+    let piezas = marcadas(
+        &sesion, &equipo, &carpeta, &base, &carpetas, &archivos, todo,
+    )
+    .await?;
     let picked =
         tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
             .await
@@ -635,122 +787,149 @@ pub async fn descargar_varios(
         return Ok(None);
     };
     let root = to.into_path().map_err(|e| e.to_string())?;
-    let done = Arc::new(Mutex::new(Resumen {
+    if let Ok(mut last) = sesion.ultima.lock() {
+        last.insert(id, root.clone());
+    }
+    let summary = Resumen {
         carpeta: config::display_path(&root),
         ..Resumen::default()
-    }));
-    let tally = done.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        let total = chosen.len();
-        for (n, (url, rel, size)) in chosen.into_iter().enumerate() {
-            let _ = progreso.send(Lote {
-                n: n + 1,
-                total,
-                nombre: rel.clone(),
-            });
-            let result = fetch_into(&entrada, &url, &root, &rel, size).await;
-            let Ok(mut tally) = tally.lock() else {
-                return;
-            };
-            match result {
-                Ok(true) => tally.hechos += 1,
-                Ok(false) => tally.saltados += 1,
-                Err(e) => {
-                    tally.fallidos += 1;
-                    if tally.error.is_empty() {
-                        tally.error = format!("{rel}: {e}");
-                    }
-                    // Sin sesión fallarían todos.
-                    if e.kind() == ErrorKind::PermissionDenied {
-                        return;
-                    }
-                }
+    };
+    let done = transferir(
+        &sesion,
+        id,
+        piezas,
+        DOWNLOADS,
+        progreso,
+        summary,
+        move |p, c| {
+            let (entrada, root) = (entrada.clone(), root.clone());
+            async move {
+                let Origen::Hub(url) = &p.origen else {
+                    return Err(io::Error::from(ErrorKind::InvalidInput));
+                };
+                fetch_into(&entrada, url, &root, &p.rel, p.size, c).await
             }
-        }
-    });
-    if let Ok(mut slot) = sesion.lote.lock() {
-        *slot = Some(task.inner().abort_handle());
-    }
-    // Parada a medias, lo ya bajado se queda y la que iba a medias se reanudará.
-    let _ = task.await;
-    let summary = done.lock().map(|mut r| std::mem::take(&mut *r));
-    Ok(summary.ok())
+        },
+    )
+    .await;
+    Ok(Some(done))
 }
 
 #[tauri::command]
-pub async fn cancelar_descarga(sesion: State<'_, Sesion>) -> Answer<()> {
-    if let Some(task) = sesion.lote.lock().ok().and_then(|mut l| l.take()) {
+pub async fn cancelar(sesion: State<'_, Sesion>, id: u32) -> Answer<()> {
+    if let Some(task) = sesion.enmarcha.lock().ok().and_then(|mut l| l.remove(&id)) {
         task.abort();
     }
     Ok(())
 }
 
-/// Cuánto va del envío: qué archivo, y bytes hechos y totales.
-#[derive(Serialize, Clone)]
-pub struct Envio {
-    nombre: String,
-    hecho: u64,
-    total: u64,
-}
-
-/// Manda cada archivo de `files` (las carpetas se saltan) a `equipo`. Devuelve (enviados, saltados).
-async fn send_paths(
-    sesion: &Sesion,
-    equipo: &str,
-    files: Vec<PathBuf>,
-    progreso: Channel<Envio>,
-) -> Answer<(usize, usize)> {
-    let entrada = sesion.current().ok_or_else(not_signed_in)?;
-    let (mut sent, mut skipped) = (0, 0);
-    for from in files {
-        if !std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
-            skipped += 1;
-            continue;
-        }
-        let nombre = from
-            .file_name()
+/// Lo que se va a enviar de este equipo, y cuántas cosas se saltan. De una carpeta va todo menos
+/// lo oculto y los enlaces; quien recibe no la recrea (quien envía nunca elige ruta), así que la
+/// ruta viaja en el nombre.
+fn locales(paths: Vec<PathBuf>) -> (Vec<Pieza>, usize) {
+    let (mut piezas, mut skipped) = (Vec::new(), 0);
+    let name_of = |p: &Path| {
+        p.file_name()
             .unwrap_or_default()
             .to_string_lossy()
-            .into_owned();
-        let total = std::fs::metadata(&from).map_or(0, |m| m.len());
-        let (tell, name, mut told) = (progreso.clone(), nombre.clone(), 0);
-        let report = move |hecho| {
-            if hecho == 0 || hecho - told >= STEP {
-                told = hecho;
-                let _ = tell.send(Envio {
-                    nombre: name.clone(),
-                    hecho,
-                    total,
-                });
-            }
-        };
-        web::send_file(&entrada.target, &entrada.cookie, equipo, &from, report)
-            .await
-            .map_err(|e| format!("{nombre}: {}", sesion.failed(e)))?;
-        sent += 1;
+            .into_owned()
+    };
+    for path in paths {
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => piezas.push(Pieza {
+                rel: name_of(&path),
+                size: m.len(),
+                origen: Origen::Local(path),
+            }),
+            Ok(m) if m.is_dir() => match rede_agent::list_folder(&path) {
+                Ok(files) => {
+                    let folder = name_of(&path);
+                    piezas.extend(files.into_iter().map(|(rel, size)| Pieza {
+                        rel: flat(&format!("{folder}/{rel}")),
+                        size,
+                        origen: Origen::Local(path.join(rel)),
+                    }));
+                }
+                Err(_) => skipped += 1,
+            },
+            _ => skipped += 1,
+        }
     }
-    Ok((sent, skipped))
+    (piezas, skipped)
 }
 
-/// Pregunta qué archivos y los manda a `equipo`. Devuelve cuántos han llegado.
+/// `Fotos/2024/a.jpg` -> `Fotos - 2024 - a.jpg`.
+fn flat(rel: &str) -> String {
+    clean_name(&rel.replace('/', " - "))
+}
+
+/// Manda las piezas a `equipo`: las de este equipo, leyéndolas; las del hub, de paso.
+async fn mandar(
+    sesion: &Sesion,
+    equipo: String,
+    piezas: Vec<Pieza>,
+    skipped: usize,
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Resumen> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    too_many(piezas.len())?;
+    let summary = Resumen {
+        saltados: skipped,
+        ..Resumen::default()
+    };
+    Ok(
+        transferir(sesion, id, piezas, SENDS, progreso, summary, move |p, c| {
+            let (entrada, equipo) = (entrada.clone(), equipo.clone());
+            async move {
+                let mut parte = Parte::new(c, &p.rel);
+                let (target, cookie) = (&entrada.target, &entrada.cookie);
+                let report = |n| parte.lleva(n);
+                match &p.origen {
+                    Origen::Local(from) => {
+                        web::send_file_as(target, cookie, &equipo, from, &p.rel, report).await?
+                    }
+                    Origen::Hub(url) => {
+                        web::forward(target, cookie, url, &equipo, &p.rel, report).await?
+                    }
+                };
+                parte.lista();
+                Ok(true)
+            }
+        })
+        .await,
+    )
+}
+
+/// Pregunta qué archivos (o carpetas) y los manda a `equipo`. `None`: no se eligió nada.
 #[tauri::command]
 pub async fn enviar(
     app: AppHandle,
     sesion: State<'_, Sesion>,
     equipo: String,
-    progreso: Channel<Envio>,
-) -> Answer<(usize, usize)> {
+    carpetas: bool,
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Option<Resumen>> {
     sesion.current().ok_or_else(not_signed_in)?;
-    let picked =
-        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_files())
-            .await
-            .map_err(|e| e.to_string())?;
-    let files = picked
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|f| f.into_path().ok())
-        .collect();
-    send_paths(&sesion, &equipo, files, progreso).await
+    let (piezas, skipped) = tauri::async_runtime::spawn_blocking(move || {
+        let picker = app.dialog().file();
+        let picked = if carpetas {
+            picker.blocking_pick_folders()
+        } else {
+            picker.blocking_pick_files()
+        };
+        picked.map(|p| locales(p.into_iter().filter_map(|f| f.into_path().ok()).collect()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .unwrap_or_default();
+    if piezas.is_empty() && skipped == 0 {
+        return Ok(None);
+    }
+    mandar(&sesion, equipo, piezas, skipped, id, progreso)
+        .await
+        .map(Some)
 }
 
 /// Manda lo que se acaba de soltar sobre la ventana.
@@ -758,10 +937,39 @@ pub async fn enviar(
 pub async fn enviar_soltado(
     sesion: State<'_, Sesion>,
     equipo: String,
-    progreso: Channel<Envio>,
-) -> Answer<(usize, usize)> {
-    let files = sesion.soltado();
-    send_paths(&sesion, &equipo, files, progreso).await
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Resumen> {
+    let paths = sesion.soltado();
+    let (piezas, skipped) = tauri::async_runtime::spawn_blocking(move || locales(paths))
+        .await
+        .map_err(|e| e.to_string())?;
+    mandar(&sesion, equipo, piezas, skipped, id, progreso).await
+}
+
+/// Manda a `destino` lo marcado en una carpeta de otro equipo.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn reenviar(
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    carpeta: String,
+    base: String,
+    carpetas: Vec<String>,
+    archivos: Vec<String>,
+    todo: bool,
+    destino: String,
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Resumen> {
+    let mut piezas = marcadas(
+        &sesion, &equipo, &carpeta, &base, &carpetas, &archivos, todo,
+    )
+    .await?;
+    for p in &mut piezas {
+        p.rel = flat(&p.rel);
+    }
+    mandar(&sesion, destino, piezas, 0, id, progreso).await
 }
 
 /// Lo máximo que se lee de un archivo de texto para enseñarlo.
@@ -828,9 +1036,9 @@ pub fn abrir(what: &std::ffi::OsStr) -> io::Result<()> {
 
 /// Enseña la carpeta de la última descarga. Nunca abre el archivo, y la ventana no pasa rutas.
 #[tauri::command]
-pub async fn mostrar_descarga(sesion: State<'_, Sesion>) -> Answer<()> {
-    let last = sesion.ultima.lock().ok().and_then(|l| l.clone());
-    match last.as_deref().and_then(std::path::Path::parent) {
+pub async fn mostrar_descarga(sesion: State<'_, Sesion>, id: u32) -> Answer<()> {
+    let last = sesion.ultima.lock().ok().and_then(|l| l.get(&id).cloned());
+    match last {
         Some(dir) => abrir(dir.as_os_str()).map_err(|e| e.to_string()),
         None => Ok(()),
     }
@@ -904,6 +1112,19 @@ mod tests {
         assert_eq!(got, [("x/a/1", "a/1", 1), ("x/b", "b", 1)]);
         assert_eq!(seleccion(&files, "", &["y".into()], &[], false).len(), 1);
         assert_eq!(seleccion(&files, "x", &[], &[], true).len(), 4);
+    }
+
+    #[test]
+    fn una_carpeta_enviada_no_lleva_rutas() {
+        let t = tempfile::tempdir().unwrap();
+        let photos = t.path().join("Fotos");
+        std::fs::create_dir_all(photos.join("2024")).unwrap();
+        std::fs::write(photos.join("2024/a.jpg"), "xx").unwrap();
+        std::fs::write(photos.join(".oculto"), "x").unwrap();
+        let (piezas, skipped) = locales(vec![photos, t.path().join("no-existe")]);
+        assert_eq!((piezas.len(), skipped), (1, 1));
+        assert_eq!(piezas[0].rel, "Fotos - 2024 - a.jpg");
+        assert_eq!(piezas[0].size, 2);
     }
 
     #[cfg(unix)]
