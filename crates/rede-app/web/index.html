@@ -99,20 +99,89 @@
   </main>
 
   <main id="inicio" hidden>
-    <h2 data-i18n="firstTitle">What will this device do?</h2>
-    <p class="ayuda" data-i18n="firstHint">Your files stay where they are. The hub is only the switchboard that shows them on a web page.</p>
-    <button class="opcion" data-hub="0" data-agente="1"><strong data-i18n="optShare">Share its folders</strong>
-      <span data-i18n="optShareHint">You already have a hub on another device and want to see this one's files from it.</span></button>
-    <button class="opcion" data-hub="1" data-agente="0"><strong data-i18n="optHub">Be the hub</strong>
-      <span data-i18n="optHubHint">Best on a device that is always on, such as a Raspberry Pi.</span></button>
-    <button class="opcion" data-hub="1" data-agente="1"><strong data-i18n="optBoth">Both</strong>
-      <span data-i18n="optBothHint">If this is your only device for now, or it also stores files.</span></button>
-    <form id="nueva-clave" hidden>
-      <label for="f-primera" data-i18n="choosePassword">Choose the hub password</label>
-      <input id="f-primera" type="password" required minlength="8" autocomplete="new-password" aria-describedby="h-primera">
-      <p id="h-primera" class="ayuda" data-i18n="choosePasswordHint"></p>
-      <button type="submit" class="primario" data-i18n="startHub">Start the hub</button>
-    </form>
+    <p class="paso-n"><span id="paso-n" class="cuenta"></span><button id="saltar" class="plano" data-i18n="wizSkip">Skip setup</button></p>
+
+    <section data-paso="bienvenida">
+      <h2 tabindex="-1" data-i18n="wizWelcome">Welcome to Rede</h2>
+      <p data-i18n="wizWelcomeHint">See, download and send files between your computers. Your files stay where they are.</p>
+      <fieldset>
+        <legend data-i18n="language">Language</legend>
+        <label class="casilla"><input type="radio" name="idioma-inicio" value="en"> <span lang="en">English</span></label>
+        <label class="casilla"><input type="radio" name="idioma-inicio" value="es"> <span lang="es-ES">Español (España)</span></label>
+      </fieldset>
+      <p class="botones"><button id="empezar" class="primario" data-i18n="wizStart">Start</button></p>
+    </section>
+
+    <section data-paso="tipo" hidden>
+      <h2 tabindex="-1" data-i18n="wizKind">Do you already use Rede on another computer?</h2>
+      <p class="ayuda" data-i18n="wizKindHint">One computer is the hub: the switchboard that the others connect to.</p>
+      <button class="opcion" data-tipo="primero"><strong data-i18n="wizFirst">No, this is the first one</strong>
+        <span data-i18n="wizFirstHint">This computer becomes the hub and can share its folders too.</span></button>
+      <button class="opcion" data-tipo="conectar"><strong data-i18n="wizJoin">Yes, connect this one</strong>
+        <span data-i18n="wizJoinHint">You will need an invitation code from the hub and its password.</span></button>
+      <button class="opcion" data-tipo="hub"><strong data-i18n="wizHubOnly">This computer will only be the hub</strong>
+        <span data-i18n="wizHubOnlyHint">For a device that is always on, such as a Raspberry Pi.</span></button>
+    </section>
+
+    <section data-paso="clave" hidden>
+      <h2 tabindex="-1" data-i18n="choosePassword">Choose the hub password</h2>
+      <p class="ayuda" data-i18n="choosePasswordHint"></p>
+      <form id="nueva-clave">
+        <label for="f-primera" data-i18n="password">Password</label>
+        <input id="f-primera" type="password" required minlength="8" autocomplete="new-password">
+        <label for="f-repetida" data-i18n="wizRepeat">Repeat it</label>
+        <input id="f-repetida" type="password" required minlength="8" autocomplete="new-password">
+        <label class="casilla"><input type="checkbox" id="ver-clave"> <span data-i18n="wizShow">Show password</span></label>
+        <label class="casilla"><input type="checkbox" id="recordar-inicio" checked> <span data-i18n="remember">Remember it on this device</span></label>
+        <p class="botones"><button type="button" class="atras" data-i18n="wizBack">Back</button> <button type="submit" class="primario" data-i18n="startHub">Start the hub</button></p>
+      </form>
+    </section>
+
+    <section data-paso="conectar" hidden>
+      <h2 tabindex="-1" data-i18n="pairTitle">Pair with a hub</h2>
+      <p class="ayuda" data-i18n="pairHint"></p>
+      <form id="conectar-inicio">
+        <label for="i-codigo" data-i18n="code">Code</label>
+        <input id="i-codigo" name="codigo" required autocomplete="off" spellcheck="false">
+        <label for="i-clave" data-i18n="hubPassword">Hub password</label>
+        <input id="i-clave" name="clave" type="password" required autocomplete="current-password">
+        <label class="casilla"><input type="checkbox" name="recordar" checked> <span data-i18n="remember">Remember it on this device</span></label>
+        <details>
+          <summary data-i18n="advanced">Advanced</summary>
+          <label for="i-direccion" data-i18n="address">Hub address (optional)</label>
+          <input id="i-direccion" name="direccion" autocomplete="off" spellcheck="false" placeholder="192.168.1.50:7070…">
+          <p class="ayuda" data-i18n="addressHint"></p>
+          <label for="i-nombre" data-i18n="deviceName">Name of this device (optional)</label>
+          <input id="i-nombre" name="nombre" autocomplete="off" spellcheck="false">
+          <button type="button" id="buscar-inicio" data-i18n="findHubs">Look for hubs</button>
+          <ul id="hubs-inicio" class="filas"></ul>
+        </details>
+        <p class="botones"><button type="button" class="atras" data-i18n="wizBack">Back</button> <button type="submit" class="primario" data-i18n="pair">Pair</button></p>
+      </form>
+    </section>
+
+    <section data-paso="carpetas" hidden>
+      <h2 tabindex="-1" data-i18n="wizFolders">Which folders do you want to share?</h2>
+      <p class="ayuda" data-i18n="wizFoldersHint">Your other computers can see and download them, not change them.</p>
+      <ul id="carpetas-inicio" class="filas"></ul>
+      <p class="botones"><button id="anadir-inicio" data-i18n="addFolder">Add folders…</button> <button class="primario siguiente" data-i18n="next">Next</button></p>
+    </section>
+
+    <section data-paso="bandeja" hidden>
+      <h2 tabindex="-1" data-i18n="wizInbox">Do you want to receive files here?</h2>
+      <p id="bandeja-inicio" class="ayuda"></p>
+      <p class="botones"><button id="bandeja-elegir" data-i18n="wizChooseInbox">Choose a folder…</button> <button class="primario siguiente" data-i18n="next">Next</button></p>
+    </section>
+
+    <section data-paso="listo" hidden>
+      <h2 tabindex="-1" data-i18n="wizDone">All set</h2>
+      <div id="listo-hub">
+        <p data-i18n="wizInviteHint">To add another computer, open Rede there, choose “Yes, connect this one” and type this code and the password.</p>
+        <button id="invitar-inicio" data-i18n="invite">Invite a device</button>
+        <p id="codigo-inicio" class="codigo" hidden></p>
+      </div>
+      <p class="botones"><button id="terminar" class="primario" data-i18n="wizFinish">Open Rede</button></p>
+    </section>
   </main>
 
   <main id="mapa-vista" class="pagina ancha" hidden>

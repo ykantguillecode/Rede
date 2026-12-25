@@ -246,7 +246,12 @@ dd { font: 400 .8125rem/1.4 JetBrains, ui-monospace, Menlo, Consolas, monospace;
 dd span { padding-right: .5ch; }
 dd.ayuda, dd button { font-family: Inter, sans-serif; word-break: normal; }
 #codigo { font: 700 1.5rem/1.3 JetBrains, ui-monospace, monospace; letter-spacing: .08em; }
-#nueva-clave input { width: 100%; }
+#nueva-clave input:not([type="checkbox"]), #conectar-inicio input:not([type="checkbox"]) { width: 100%; }
+.paso-n { display: flex; justify-content: space-between; align-items: center; color: var(--suave); font-size: .75rem; }
+.botones { display: flex; flex-wrap: wrap; margin-top: 1rem; }
+.botones button { margin: 0 .5rem .25rem 0; }
+.codigo { font: 700 1.5rem/1.3 JetBrains, ui-monospace, monospace; letter-spacing: .08em; -webkit-user-select: all; user-select: all; }
+#inicio h2:focus { outline: none; }
 #avanzado > * { margin-top: .5rem; }
 #principal section:first-child .cabecera:not(:first-child) { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--linea); }
 #bandeja-abrir { padding-left: 0; }

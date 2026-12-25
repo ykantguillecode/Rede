@@ -6,7 +6,9 @@ let last = "";
 let state = null;
 let openedPairing = false;
 let vista = null;
-let choice = null;
+// El asistente del primer arranque: en qué paso está (null: no está) y por qué camino va.
+let paso = null;
+let camino = "primero";
 let lang = "en";
 let theme = "system";
 const darkSystem = window.matchMedia("(prefers-color-scheme: dark)");
@@ -127,7 +129,8 @@ function summary(s) {
 const VIEWS = { archivos: "explorador", mapa: "mapa-vista", equipo: "principal", hub: "hub", ajustes: "ajustes" };
 
 function showView(s) {
-  const first = s.primera_vez && !s.windows;
+  if (s.primera_vez && paso === null) paso = "bienvenida";
+  const first = paso !== null;
   // Al entrar se abre el explorador si hay hub que explorar; si no, lo que falta por hacer.
   if (!first && vista === null) vista = s.hub_emparejado || s.hub.instalado ? "archivos" : "equipo";
   document.body.className = first ? "primera" : "";
@@ -137,6 +140,44 @@ function showView(s) {
   for (const button of document.querySelectorAll("#barra button"))
     button.setAttribute("aria-pressed", String(button.dataset.vista === vista));
   $("nav-hub").hidden = s.windows;
+  if (first) paintWizard(s);
+}
+
+// Pasos de cada camino. En Windows no hay hub: solo se puede conectar.
+function steps() {
+  if (state.windows) return ["bienvenida", "conectar", "carpetas", "bandeja", "listo"];
+  if (camino === "hub") return ["bienvenida", "tipo", "clave", "listo"];
+  return ["bienvenida", "tipo", camino === "conectar" ? "conectar" : "clave", "carpetas", "bandeja", "listo"];
+}
+
+function goStep(name) {
+  paso = name;
+  say("");
+  showView(state);
+  const title = document.querySelector("#inicio [data-paso='" + name + "'] h2");
+  if (title) title.focus();
+}
+
+const nextStep = () => goStep(steps()[steps().indexOf(paso) + 1]);
+
+function paintWizard(s) {
+  for (const section of document.querySelectorAll("#inicio [data-paso]")) section.hidden = section.dataset.paso !== paso;
+  $("paso-n").textContent = t("stepOf", { n: steps().indexOf(paso) + 1, total: steps().length });
+  // Una vez hecho lo importante ya no hay nada que saltarse.
+  $("saltar").hidden = !s.primera_vez;
+  for (const input of document.querySelectorAll("input[name=idioma-inicio]")) input.checked = input.value === lang;
+  list("carpetas-inicio", s.carpetas, t("wizNoFolders"), ([name, path]) => [name, path]);
+  $("bandeja-inicio").textContent = s.bandeja ? t("receivingIn", { path: s.bandeja }) : t("receiveHint");
+  $("listo-hub").hidden = camino === "conectar";
+}
+
+async function finishWizard() {
+  paso = null;
+  vista = null;
+  say("");
+  last = "";
+  await refresh();
+  showView(state);
 }
 
 function go(name) {
@@ -232,28 +273,100 @@ async function refresh() {
 
 $("aviso-cerrar").addEventListener("click", () => say(""));
 
-for (const option of document.querySelectorAll(".opcion")) {
+for (const input of document.querySelectorAll("input[name=idioma-inicio]")) {
+  input.addEventListener("change", () => act(input, "", () => invoke("ajustes", { idioma: input.value, tema: theme })));
+}
+$("empezar").addEventListener("click", () => {
+  if (state.windows) camino = "conectar";
+  nextStep();
+});
+for (const option of document.querySelectorAll("#inicio .opcion")) {
   option.addEventListener("click", () => {
-    const hub = option.dataset.hub === "1";
-    const agente = option.dataset.agente === "1";
-    // El hub pide primero su contraseña, aquí mismo.
-    $("nueva-clave").hidden = !hub;
-    choice = { hub: hub, agente: agente };
-    for (const other of document.querySelectorAll(".opcion"))
-      other.setAttribute("aria-pressed", String(hub && other === option));
-    if (hub) $("f-primera").focus();
-    else act(option, t("preparing"), () => invoke("elegir", choice));
+    camino = option.dataset.tipo;
+    nextStep();
   });
 }
+for (const button of document.querySelectorAll("#inicio .atras"))
+  button.addEventListener("click", () => goStep(steps()[steps().indexOf(paso) - 1]));
+for (const button of document.querySelectorAll("#inicio .siguiente")) button.addEventListener("click", nextStep);
+$("saltar").addEventListener("click", (e) =>
+  act(e.target, t("preparing"), async () => {
+    await invoke("elegir", { hub: false, agente: true });
+    paso = null;
+    vista = null;
+  }));
+$("ver-clave").addEventListener("change", (e) => {
+  for (const id of ["f-primera", "f-repetida"]) $(id).type = e.target.checked ? "text" : "password";
+});
+
+// Hace `work` desde un formulario del asistente y, si sale bien, pasa al paso siguiente. Si falla,
+// se queda en el paso con el aviso.
+async function stepForm(form, busy, work) {
+  const button = form.querySelector("button[type=submit]");
+  button.disabled = true;
+  say(busy);
+  try {
+    await work();
+    form.reset();
+    last = "";
+    await refresh();
+    nextStep();
+  } catch (e) {
+    say(String(e), true);
+  }
+  button.disabled = false;
+}
+
+// Entrar de paso ahorra volver a teclear la contraseña. Si falla, ya saldrá el formulario normal.
+const signIn = (clave, recordar) => invoke("entrar", { clave, recordar }).catch(() => {});
 
 $("nueva-clave").addEventListener("submit", (e) => {
   e.preventDefault();
-  const form = e.target;
-  act(form.querySelector("button"), t("preparing"), async () => {
-    await invoke("elegir", { hub: choice.hub, agente: choice.agente, clave: $("f-primera").value });
-    form.reset();
+  const clave = $("f-primera").value;
+  if (clave !== $("f-repetida").value) return say(t("wizMismatch"), true);
+  const recordar = $("recordar-inicio").checked;
+  stepForm(e.target, t("preparing"), async () => {
+    await invoke("elegir", { hub: true, agente: camino !== "hub", clave });
+    await signIn(clave, recordar);
   });
 });
+
+$("conectar-inicio").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const data = {};
+  for (const name of ["codigo", "clave", "direccion", "nombre"]) data[name] = form.elements[name].value;
+  const recordar = form.elements.recordar.checked;
+  stepForm(form, t("pairing"), async () => {
+    // Primero emparejar: si el código falla, el asistente sigue aquí, también al reabrir la app.
+    await invoke("emparejar", data);
+    await invoke("elegir", { hub: false, agente: true });
+    await signIn(data.clave, recordar);
+  });
+});
+
+$("buscar-inicio").addEventListener("click", (e) =>
+  act(e.target, t("searching"), async () => {
+    const hubs = await invoke("buscar");
+    list("hubs-inicio", hubs, t("noHubs"), ([name, address]) => {
+      const use = element("button", "", t("wizUse"));
+      use.type = "button";
+      use.addEventListener("click", () => { $("i-direccion").value = address; });
+      return [clean(name), address, use];
+    });
+    return t("foundNotTrusted");
+  }));
+
+$("anadir-inicio").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("anadir_carpeta")));
+$("bandeja-elegir").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("bandeja", { encender: true })));
+$("invitar-inicio").addEventListener("click", (e) =>
+  act(e.target, "", async () => {
+    $("codigo-inicio").textContent = await invoke("invitar");
+    $("codigo-inicio").hidden = false;
+  }));
+$("terminar").addEventListener("click", finishWizard);
 
 $("anadir").addEventListener("click", (e) =>
   act(e.target, "", () => invoke("anadir_carpeta")));
