@@ -842,3 +842,97 @@ fn una_carpeta_para_enviar_sin_ocultos_ni_enlaces() {
     let files = rede_agent::list_folder(t.path()).unwrap();
     assert_eq!(files, [("a/uno".to_owned(), 1)]);
 }
+
+/// Lo que el hub cuenta para entrar en el agente: (dirección, huella, pedido).
+async fn offer(w: &World, file: &str) -> (String, [u8; 32], String) {
+    let extra = "Content-Length: 0\r\n";
+    let (status, _, body) = w
+        .http("POST", &format!("/api/direct/pc/docs/{file}"), extra)
+        .await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let text = |key: &str| json[key].as_str().unwrap().to_owned();
+    (
+        text("addr"),
+        rede_core::auth::from_hex32(&text("pin")).unwrap(),
+        text("token"),
+    )
+}
+
+/// Una petición al agente, sin sesión ninguna.
+async fn ask_agent(
+    addr: &str,
+    pin: [u8; 32],
+    token: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut s = rede_agent::tls::connect(addr, Some(pin)).await.unwrap().0;
+    let req = format!("GET /direct/{token} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    s
+}
+
+async fn read_all(mut s: tokio_rustls::client::TlsStream<TcpStream>) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Un corte a mitad puede salir como error: lo leído hasta ahí es lo que interesa.
+    let _ = timeout(Duration::from_secs(30), s.read_to_end(&mut out))
+        .await
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn bajada_directa_del_agente_sin_pasar_por_el_hub() {
+    use rede_agent::web::{self, Target};
+    rede_hub::direct::ON_LOOPBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    let w = world().await;
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(w.docs.join("grande.bin"), &data).unwrap();
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("copia.bin");
+    let mut direct = 0;
+    let mut told = || direct += 1;
+    let url = "/dl/pc/docs/grande.bin";
+    web::download_direct(&target, &cookie, url, &to, |_| {}, &mut told)
+        .await
+        .unwrap();
+    assert_eq!(direct, 1, "no fue directo");
+    assert_eq!(fs::read(&to).unwrap(), data);
+
+    // Sin el pedido no hay nada, y no se gasta; con él, una sola vez.
+    let (addr, pin, token) = offer(&w, "grande.bin").await;
+    let (status, _, _) = parse(read_all(ask_agent(&addr, pin, &"0".repeat(32)).await).await);
+    assert_eq!(status, 404);
+    let (status, _, body) = parse(read_all(ask_agent(&addr, pin, &token).await).await);
+    assert!(status == 200 && body == data);
+    assert!(rede_agent::tls::connect(&addr, Some(pin)).await.is_err());
+    // Con otra huella no se entra.
+    let (addr, _, _) = offer(&w, "grande.bin").await;
+    assert!(
+        rede_agent::tls::connect(&addr, Some([0; 32]))
+            .await
+            .is_err()
+    );
+
+    // `unshare` corta una bajada directa a medias, y también la siguiente.
+    fs::File::create(w.docs.join("enorme.bin"))
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+    let (addr, pin, token) = offer(&w, "enorme.bin").await;
+    let (late_addr, late_pin, late_token) = offer(&w, "grande.bin").await;
+    let mut s = ask_agent(&addr, pin, &token).await;
+    let mut start = [0u8; 4096];
+    s.read_exact(&mut start).await.unwrap();
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.remove_share("docs").unwrap();
+    cfg.save(&w.home).unwrap();
+    sleep(Duration::from_millis(1200)).await;
+    assert!(read_all(s).await.len() < 256 << 20);
+    let (status, ..) = parse(read_all(ask_agent(&late_addr, late_pin, &late_token).await).await);
+    assert_eq!(status, 404);
+}

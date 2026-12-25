@@ -245,7 +245,16 @@ mod tests {
     async fn connect(state: &Shared, port: u16, token: &str, inbox: bool) -> Client {
         let mut client = ws(port, Some(token)).await.unwrap();
         let hash = "h".into();
-        say_msg(&mut client, AgentMsg::Hello { hash, inbox }).await;
+        let direct = false;
+        say_msg(
+            &mut client,
+            AgentMsg::Hello {
+                hash,
+                inbox,
+                direct,
+            },
+        )
+        .await;
         while state.lock().await.conns.get("pc").map(|c| c.inbox) != Some(inbox) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

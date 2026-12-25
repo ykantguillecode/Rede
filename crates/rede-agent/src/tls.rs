@@ -17,7 +17,7 @@ use tokio_rustls::client::TlsStream;
 
 // ring no trae intercambio de claves post-cuántico (por eso está marcado obsoleto); aquí no hace falta.
 #[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut provider = rustls::crypto::ring::default_provider();
     // Sin instrucciones AES (Raspberry Pi 4), ChaCha20 es varias veces más rápido.

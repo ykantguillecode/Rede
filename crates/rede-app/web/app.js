@@ -595,6 +595,7 @@ function transferRow(id, title) {
         parts.push(t("eta", { time: duration((p.total - p.hecho) / speed) }));
       } else if (span < 1) parts.push(t("calculating"));
       parts.push(t(p.conexiones === 1 ? "oneStream" : "manyStreams", { n: p.conexiones }));
+      if (p.directas) parts.push(t("directN", { n: p.directas }));
       figures.textContent = parts.join(" · ");
       figures.title = t("streamsHint");
       now.textContent = clean(p.nombre);

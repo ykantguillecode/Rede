@@ -19,6 +19,11 @@ pub const DOWNLOAD_PATH: &str = "/dl";
 /// El agente entrega un archivo en `{UPLOAD_PATH}/{req_id}`.
 pub const UPLOAD_PATH: &str = "/upload";
 
+/// La app pide en `{DIRECT_PATH}/{equipo}/{carpeta}/{ruta}` hablar con el agente sin intermediario,
+/// y entra en él por `{DIRECT_AGENT_PATH}/{pedido}`.
+pub const DIRECT_PATH: &str = "/api/direct";
+pub const DIRECT_AGENT_PATH: &str = "/direct";
+
 /// Quien envía hace `POST {SEND_PATH}/{equipo}/{nombre}` con `SEND_HEADER`.
 pub const SEND_PATH: &str = "/api/send";
 pub const SEND_HEADER: &str = "x-rede-send";
@@ -73,6 +78,9 @@ pub enum AgentMsg {
         /// Admite archivos de otros equipos ahora mismo.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inbox: bool,
+        /// Sabe atender bajadas directas.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        direct: bool,
     },
     /// "Sigo aquí, y la huella de mi índice es esta".
     Beat {
@@ -83,6 +91,13 @@ pub enum AgentMsg {
     Index {
         hash: String,
         shares: Shares,
+    },
+    /// Respuesta a `HubMsg::Direct`: en qué puerto espera (0: no puede) y la huella de su clave.
+    /// Solo se manda como respuesta: un hub anterior no conoce este mensaje.
+    Direct {
+        req_id: String,
+        port: u16,
+        pin: String,
     },
     /// En qué quedó un `Push`: 201 guardado como `name`; cualquier otra cosa, no.
     Received {
@@ -100,6 +115,8 @@ pub enum HubMsg {
     NeedIndex,
     /// "Súbeme este archivo a `/upload/{req_id}`".
     Fetch(Fetch),
+    /// "Van a bajar esto de ti directamente": solo a quien anuncia `direct`.
+    Direct(Fetch),
     /// "Te mandan un archivo: recógelo en `{INBOX_PATH}/{req_id}`". Solo a quien admite.
     Push(Push),
 }
@@ -112,7 +129,7 @@ pub struct Push {
     pub size: u64,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Fetch {
     pub req_id: String,
     pub share: String,
@@ -136,6 +153,7 @@ mod tests {
                 AgentMsg::Hello {
                     hash: "a3".into(),
                     inbox: false,
+                    direct: false,
                 },
                 r#"{"type":"hello","hash":"a3"}"#,
             ),

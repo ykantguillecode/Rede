@@ -318,6 +318,7 @@ mod tests {
             serde_json::to_string(&AgentMsg::Hello {
                 hash: "h".into(),
                 inbox: false,
+                direct: false,
             })
             .unwrap(),
         ))

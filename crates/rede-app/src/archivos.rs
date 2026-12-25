@@ -37,6 +37,8 @@ const SHOW_MAX: usize = 500;
 const FRESH: Duration = Duration::from_secs(5);
 /// Archivos que viajan a la vez. El agente admite cuatro subidas: queda una para el visor.
 const DOWNLOADS: usize = 3;
+/// A partir de este tamaño compensa intentar bajarlo del equipo que lo tiene sin pasar por el hub.
+const DIRECT_FROM: u64 = 16 << 20;
 /// Envíos a la vez: lo que admiten también los hubs y agentes anteriores.
 const SENDS: usize = 2;
 
@@ -510,11 +512,8 @@ pub async fn descargar(
                 let Origen::Hub(url) = &p.origen else {
                     return Err(io::Error::from(ErrorKind::InvalidInput));
                 };
-                let mut parte = Parte::new(c, &p.rel);
-                web::download(&entrada.target, &entrada.cookie, url, &to, |n| {
-                    parte.lleva(n)
-                })
-                .await?;
+                let mut parte = Parte::new(c.clone(), &p.rel);
+                traer(&entrada, url, &to, p.size, c, |n| parte.lleva(n)).await?;
                 parte.lista();
                 mark_downloaded(&to);
                 Ok(true)
@@ -690,6 +689,23 @@ where
     summary
 }
 
+/// Descarga de `url`: los grandes, del equipo que los tiene si se puede.
+async fn traer(
+    entrada: &Entrada,
+    url: &str,
+    to: &Path,
+    size: u64,
+    cuenta: Arc<Cuenta>,
+    progress: impl FnMut(u64),
+) -> io::Result<u64> {
+    let (target, cookie) = (&entrada.target, &entrada.cookie);
+    if size < DIRECT_FROM {
+        return web::download(target, cookie, url, to, progress).await;
+    }
+    let mut told = move || cuenta.directa();
+    web::download_direct(target, cookie, url, to, progress, &mut told).await
+}
+
 /// Baja un archivo a su sitio sin pisar nada. `false`: ya estaba.
 async fn fetch_into(
     entrada: &Entrada,
@@ -712,11 +728,8 @@ async fn fetch_into(
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     let staging = dir.join(format!(".{short}-{:x}.rede", hasher.finish()));
-    let mut parte = Parte::new(cuenta, rel);
-    web::download(&entrada.target, &entrada.cookie, url, &staging, |n| {
-        parte.lleva(n)
-    })
-    .await?;
+    let mut parte = Parte::new(cuenta.clone(), rel);
+    traer(entrada, url, &staging, size, cuenta, |n| parte.lleva(n)).await?;
     mark_downloaded(&staging);
     place(&staging, &dir, &name)?;
     parte.lista();

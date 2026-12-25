@@ -2,6 +2,8 @@
 //! Nadie entra sin pase: los agentes con el suyo, la web con contraseña y cookie.
 
 pub mod auth;
+#[doc(hidden)]
+pub mod direct;
 mod download;
 mod pair;
 mod send;
@@ -73,6 +75,8 @@ struct Conn {
     orders: mpsc::Sender<HubMsg>,
     /// ¿Admite archivos de otros equipos?
     inbox: bool,
+    /// Sabe atender bajadas directas, en esta dirección.
+    direct: Option<IpAddr>,
 }
 
 #[derive(Default)]
@@ -139,6 +143,8 @@ struct Hub {
     dir: PathBuf,
     /// Descargas pedidas a un agente que todavía no ha empezado a subirlas, por `req_id`.
     pending: HashMap<String, download::Pending>,
+    /// Bajadas directas esperando a que el agente diga en qué puerto.
+    direct: HashMap<String, direct::Pending>,
     slots: Arc<Semaphore>,
     /// Envíos en curso hacia un equipo, por `req_id`.
     sending: HashMap<String, send::Sending>,
@@ -205,6 +211,7 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         home,
         dir,
         pending: HashMap::new(),
+        direct: HashMap::new(),
         slots: Arc::new(Semaphore::new(download::MAX_DOWNLOADS)),
         sending: HashMap::new(),
         send_slots: Arc::new(Semaphore::new(send::MAX_SENDS)),
@@ -301,7 +308,7 @@ async fn order(ws: &mut WebSocket, msg: &HubMsg) -> bool {
     }
 }
 
-async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool)> {
+async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool, bool)> {
     let first = async {
         loop {
             match ws.recv().await?.ok()? {
@@ -312,13 +319,17 @@ async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool)> {
         }
     };
     match timeout(Duration::from_secs(10), first).await.ok()?? {
-        AgentMsg::Hello { hash, inbox } if hash.len() <= 64 => Some((hash, inbox)),
+        AgentMsg::Hello {
+            hash,
+            inbox,
+            direct,
+        } if hash.len() <= 64 => Some((hash, inbox, direct)),
         _ => None,
     }
 }
 
-async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
-    let Some((hash, inbox)) = read_hello(&mut ws).await else {
+async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], ip: IpAddr) {
+    let Some((hash, inbox, direct)) = read_hello(&mut ws).await else {
         return;
     };
     let (tx, mut orders) = mpsc::channel(16);
@@ -337,6 +348,7 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                 id,
                 orders: tx,
                 inbox,
+                direct: direct.then_some(ip),
             },
         );
         let need = match hub.devices.get_mut(&name) {
@@ -398,6 +410,18 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32]) {
                     && let Some(sending) = hub.sending.remove(&req_id)
                 {
                     sending.finish(status, saved);
+                }
+            }
+            Ok(AgentMsg::Direct { req_id, port, pin }) if pin.len() <= 64 => {
+                let mut hub = state.lock().await;
+                // Solo a quien se le preguntó, por la misma conexión.
+                if hub
+                    .direct
+                    .get(&req_id)
+                    .is_some_and(|p| p.device == name && p.conn_id == id)
+                    && let Some(pending) = hub.direct.remove(&req_id)
+                {
+                    let _ = pending.reply.send((port, pin));
                 }
             }
             Ok(AgentMsg::Beat { hash, inbox }) if hash.len() <= 64 => {
@@ -507,6 +531,7 @@ impl FromRequestParts<Shared> for AgentName {
 async fn agent_ws(
     State(state): State<Shared>,
     AgentName(name, token): AgentName,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -518,7 +543,7 @@ async fn agent_ws(
     upgrade
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |ws| conn(state, ws, name, token))
+        .on_upgrade(move |ws| conn(state, ws, name, token, peer.ip().to_canonical()))
 }
 
 #[derive(Deserialize)]
@@ -840,6 +865,10 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
         .route(
             &format!("{}/{{device}}/{{name}}", protocol::SEND_PATH),
             post(send::send),
+        )
+        .route(
+            &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DIRECT_PATH),
+            post(direct::direct),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
@@ -1325,6 +1354,7 @@ pub(crate) mod testutil {
             &AgentMsg::Hello {
                 hash: hash.into(),
                 inbox: false,
+                direct: false,
             },
         )
         .await;

@@ -2,6 +2,7 @@
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
 pub mod batch;
+mod direct;
 mod inbox;
 mod pair;
 mod scan;
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tokio_rustls::client::TlsStream;
@@ -481,8 +482,13 @@ async fn session(
         AgentMsg::Hello {
             hash: now.hash.clone(),
             inbox: now.inbox,
+            // En Windows el cortafuegos sacaría un aviso al abrir un puerto.
+            direct: !cfg!(windows),
         }
     };
+    // Las bajadas directas se ofrecen en la IP con la que se habla con el hub.
+    let local_ip = ws.get_ref().get_ref().0.local_addr().ok().map(|a| a.ip());
+    let (replies, mut offers) = mpsc::channel::<AgentMsg>(8);
     if let Err(e) = say_to(&mut ws, &hello).await {
         return e;
     }
@@ -501,6 +507,12 @@ async fn session(
             _ = tick.tick() => None,
             // Un índice nuevo se anuncia en el acto, sin esperar al siguiente latido.
             Ok(()) = snap.changed() => None,
+            Some(offer) = offers.recv() => {
+                if let Err(e) = say_to(&mut ws, &offer).await {
+                    return e;
+                }
+                continue;
+            }
             Some(done) = arriving.join_next() => {
                 if let Ok(done) = done
                     && let Err(e) = say_to(&mut ws, &done).await
@@ -557,6 +569,17 @@ async fn session(
                                 user_home.to_owned(),
                                 fetch,
                                 permit,
+                            ));
+                            Ok(())
+                        }
+                        Ok(HubMsg::Direct(fetch)) => {
+                            sending.spawn(direct::run(
+                                local_ip,
+                                home.to_owned(),
+                                user_home.to_owned(),
+                                fetch,
+                                uploads.clone().try_acquire_owned().ok(),
+                                replies.clone(),
                             ));
                             Ok(())
                         }

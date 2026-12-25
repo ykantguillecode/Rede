@@ -410,6 +410,52 @@ fn not_sent(status: StatusCode) -> io::Error {
     io::Error::new(kind, message)
 }
 
+/// Lo que se espera a que el otro equipo conteste directamente antes de ir por el hub.
+const DIRECT_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(serde::Deserialize)]
+struct Offer {
+    addr: std::net::SocketAddr,
+    pin: String,
+    token: String,
+}
+
+/// Pide al hub que presente al agente y le pide el archivo a él, con la huella que dé el hub. La
+/// sesión nunca va al agente.
+async fn direct_request(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    extra: &[(header::HeaderName, String)],
+) -> io::Result<Response<Incoming>> {
+    let no = || io::Error::from(ErrorKind::Unsupported);
+    let rest = path.strip_prefix(protocol::DOWNLOAD_PATH).ok_or_else(no)?;
+    let ask = format!("{}{rest}", protocol::DIRECT_PATH);
+    let response = request(target, Method::POST, &ask, cookie, String::new(), &[]).await?;
+    if response.status() != StatusCode::OK {
+        return Err(no());
+    }
+    let body = timeout(
+        DIRECT_WAIT,
+        Limited::new(response.into_body(), 1024).collect(),
+    )
+    .await
+    .map_err(|_| silent())?
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let offer: Offer = serde_json::from_slice(&body.to_bytes())?;
+    let agent = Target {
+        addr: offer.addr.to_string(),
+        pin: rede_core::auth::from_hex32(&offer.pin).ok_or_else(no)?,
+    };
+    let url = format!("{}/{}", protocol::DIRECT_AGENT_PATH, encode(&offer.token));
+    let send = request(&agent, Method::GET, &url, "", String::new(), extra);
+    let response = timeout(DIRECT_WAIT, send).await.map_err(|_| silent())??;
+    match response.status() {
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(response),
+        _ => Err(no()),
+    }
+}
+
 /// Esperas entre reintentos de una descarga cortada.
 const RETRIES: [u64; 3] = [1, 4, 15];
 
@@ -440,11 +486,37 @@ pub async fn download(
     cookie: &str,
     path: &str,
     to: &Path,
+    progress: impl FnMut(u64),
+) -> io::Result<u64> {
+    fetch_file(target, cookie, path, to, progress, None).await
+}
+
+/// Como `download`, pero primero intenta hablar con el equipo que tiene el archivo, sin pasar por
+/// el hub; `on_direct` avisa si lo consigue. Si no, o si se corta, sigue por el hub.
+pub async fn download_direct(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    to: &Path,
+    progress: impl FnMut(u64),
+    on_direct: &mut (dyn FnMut() + Send),
+) -> io::Result<u64> {
+    fetch_file(target, cookie, path, to, progress, Some(on_direct)).await
+}
+
+async fn fetch_file(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    to: &Path,
     mut progress: impl FnMut(u64),
+    mut direct: Option<&mut (dyn FnMut() + Send)>,
 ) -> io::Result<u64> {
     let mut retries = RETRIES.iter();
     loop {
-        match attempt(target, cookie, path, to, &mut progress).await {
+        // Solo el primer intento va directo.
+        let shortcut = direct.take();
+        match attempt(target, cookie, path, to, &mut progress, shortcut).await {
             Ok(total) => return Ok(total),
             Err(Attempt::No(e)) => return Err(e),
             Err(Attempt::Cut(e)) => match retries.next() {
@@ -461,6 +533,7 @@ async fn attempt(
     path: &str,
     to: &Path,
     progress: &mut impl FnMut(u64),
+    direct: Option<&mut (dyn FnMut() + Send)>,
 ) -> Result<u64, Attempt> {
     let part = beside(to, ".part");
     let note = beside(to, ".part.etag");
@@ -479,12 +552,24 @@ async fn attempt(
         extra.push((header::RANGE, format!("bytes={have}-")));
         extra.push((header::IF_RANGE, tag.clone()));
     }
-    let response = request(target, Method::GET, path, cookie, String::new(), &extra)
-        .await
-        .map_err(|e| match e.kind() {
-            ErrorKind::PermissionDenied => Attempt::No(e),
-            _ => Attempt::Cut(e),
-        })?;
+    let shortcut = match direct {
+        Some(on_direct) => match direct_request(target, cookie, path, &extra).await {
+            Ok(response) => {
+                on_direct();
+                Some(response)
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let response = match shortcut {
+        Some(response) => Ok(response),
+        None => request(target, Method::GET, path, cookie, String::new(), &extra).await,
+    };
+    let response = response.map_err(|e| match e.kind() {
+        ErrorKind::PermissionDenied => Attempt::No(e),
+        _ => Attempt::Cut(e),
+    })?;
     let header_text = |name| {
         response
             .headers()

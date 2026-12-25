@@ -21,6 +21,8 @@ pub struct Cuenta {
     archivos: usize,
     /// Transferencias en marcha a la vez.
     conexiones: AtomicUsize,
+    /// Cuántos han venido sin pasar por el hub.
+    directas: AtomicUsize,
     nombre: Mutex<String>,
 }
 
@@ -33,6 +35,7 @@ pub struct Avance {
     n: usize,
     archivos: usize,
     conexiones: usize,
+    directas: usize,
     nombre: String,
 }
 
@@ -53,6 +56,7 @@ impl Cuenta {
             n: self.n.load(Relaxed),
             archivos: self.archivos,
             conexiones: self.conexiones.load(Relaxed),
+            directas: self.directas.load(Relaxed),
             nombre: self.nombre.lock().map(|n| n.clone()).unwrap_or_default(),
         }
     }
@@ -64,6 +68,10 @@ impl Cuenta {
             // Su tamaño estaba en el total.
             self.total.fetch_sub(size, Relaxed);
         }
+    }
+
+    pub fn directa(&self) {
+        self.directas.fetch_add(1, Relaxed);
     }
 
     /// Un archivo que ya estaba: cuenta como hecho sin haber movido nada.

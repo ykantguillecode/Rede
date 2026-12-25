@@ -74,12 +74,28 @@ fn etag(meta: &std::fs::Metadata) -> String {
     format!("\"{:x}-{modified:x}-{file:x}\"", meta.len())
 }
 
-struct Answer {
-    status: u16,
-    etag: Option<String>,
-    content_range: Option<String>,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) etag: Option<String>,
+    pub(crate) content_range: Option<String>,
     /// El archivo, ya colocado en el primer byte a mandar, y cuántos bytes mandar.
-    file: Option<(File, u64)>,
+    pub(crate) file: Option<(File, u64)>,
+}
+
+/// Comprueba de nuevo, mientras se manda, que sigue compartido.
+pub(crate) type StillShared = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// La respuesta a un pedido y su vigilante.
+pub(crate) fn ready(home: PathBuf, user_home: PathBuf, fetch: &Fetch) -> (Answer, StillShared) {
+    let (answer, root) = prepare(&home, &user_home, fetch);
+    (answer, watcher(home, user_home, fetch.share.clone(), root))
+}
+
+/// La misma carpeta con el mismo nombre: reutilizar el nombre para otra también corta.
+fn watcher(home: PathBuf, user_home: PathBuf, share: String, root: Option<PathBuf>) -> StillShared {
+    Arc::new(move || {
+        Config::load(&home, &user_home).is_ok_and(|c| c.shares.get(&share) == root.as_ref())
+    })
 }
 
 impl Answer {
@@ -149,9 +165,9 @@ fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<Path
     (answer, Some(root.clone()))
 }
 
-fn body_of(
+pub(crate) fn body_of(
     file: Option<(File, u64)>,
-    still_shared: Arc<dyn Fn() -> bool + Send + Sync>,
+    still_shared: StillShared,
 ) -> UnsyncBoxBody<Bytes, io::Error> {
     let Some((file, len)) = file else {
         return Empty::new().map_err(|never| match never {}).boxed_unsync();
@@ -222,10 +238,7 @@ async fn send(
         }
     })
     .await?;
-    // La misma carpeta con el mismo nombre: reutilizar el nombre para otra también corta.
-    let still_shared = Arc::new(move || {
-        Config::load(&home, &user_home).is_ok_and(|c| c.shares.get(&share) == root.as_ref())
-    });
+    let still_shared = watcher(home, user_home, share, root);
     let length = answer.file.as_ref().map_or(0, |(_, len)| *len);
     let mut request = hyper::Request::post(uri)
         .header("host", host)
