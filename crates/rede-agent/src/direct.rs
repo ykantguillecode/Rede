@@ -4,6 +4,7 @@
 
 use crate::upload;
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -16,11 +17,11 @@ use std::convert::Infallible;
 use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -29,6 +30,8 @@ use tokio_rustls::TlsAcceptor;
 const WINDOW: Duration = Duration::from_secs(5);
 /// Conexiones a la vez mientras se espera: quien no traiga el pedido no lo gasta.
 const MAX_CONNS: usize = 8;
+/// Sin que salga un trozo durante este tiempo, la bajada se corta y suelta su plaza.
+const STALL: Duration = Duration::from_secs(30);
 
 /// Clave y certificado de este proceso: la app solo se fía de la huella que le da el hub.
 fn identity() -> Option<&'static (TlsAcceptor, [u8; 32])> {
@@ -56,20 +59,27 @@ struct Order {
     fetch: Fetch,
     path: String,
     taken: AtomicBool,
+    /// Las plazas de subida del agente; la de esta bajada se guarda hasta que acaba.
+    uploads: Arc<Semaphore>,
+    slot: Mutex<Option<OwnedSemaphorePermit>>,
+    /// Trozos que han salido.
+    moved: Arc<AtomicU64>,
 }
 
 /// Abre un puerto en `ip` (la que se usa para hablar con el hub), lo cuenta y sirve el archivo a
-/// quien traiga el pedido. Sin plaza o sin puerto se contesta con el puerto 0: que vaya por el hub.
+/// quien traiga el pedido. Ofrecer no gasta plaza de subida (la app puede no llegar hasta aquí), pero
+/// sí una de `offer`. Sin ella o sin puerto se contesta con el puerto 0: que vaya por el hub.
 pub(crate) async fn run(
     ip: Option<IpAddr>,
     home: PathBuf,
     user_home: PathBuf,
     fetch: Fetch,
-    permit: Option<OwnedSemaphorePermit>,
+    offer: Option<OwnedSemaphorePermit>,
+    uploads: Arc<Semaphore>,
     replies: mpsc::Sender<AgentMsg>,
 ) {
     let req_id = fetch.req_id.clone();
-    let listener = match (ip, &permit, identity()) {
+    let listener = match (ip, &offer, identity()) {
         (Some(ip), Some(_), Some(_)) => TcpListener::bind((ip, 0)).await.ok(),
         _ => None,
     };
@@ -88,6 +98,9 @@ pub(crate) async fn run(
         user_home,
         fetch,
         taken: AtomicBool::new(false),
+        uploads,
+        slot: Mutex::new(None),
+        moved: Arc::default(),
     });
     let mut connections = JoinSet::new();
     let deadline = tokio::time::sleep(WINDOW);
@@ -117,11 +130,10 @@ pub(crate) async fn run(
             break;
         }
     }
-    drop(permit);
+    drop(offer);
 }
 
 /// `true`: esta conexión traía el pedido y ya se le ha contestado.
-// shortcut: quien lo trae y deja de leer ocupa su plaza hasta que corte o el agente reconecte.
 async fn serve(tcp: TcpStream, acceptor: TlsAcceptor, order: Arc<Order>) -> bool {
     let _ = tcp.set_nodelay(true);
     let Ok(Ok(tls)) = timeout(WINDOW, acceptor.accept(tcp)).await else {
@@ -129,17 +141,31 @@ async fn serve(tcp: TcpStream, acceptor: TlsAcceptor, order: Arc<Order>) -> bool
     };
     let mine = Arc::new(AtomicBool::new(false));
     let flag = mine.clone();
+    let moved = order.moved.clone();
     let service = service_fn(move |request| {
         let (order, mine) = (order.clone(), flag.clone());
         async move { Ok::<_, Infallible>(answer(request, order, &mine).await) }
     });
-    let _ = http1::Builder::new()
+    let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(WINDOW)
         .keep_alive(false)
-        .serve_connection(TokioIo::new(tls), service)
-        .await;
+        .serve_connection(TokioIo::new(tls), service);
+    while_moving(connection, &moved, STALL).await;
     mine.load(SeqCst)
+}
+
+/// Espera a `work`, pero lo abandona si `moved` no cambia en `stall`.
+async fn while_moving(work: impl Future, moved: &AtomicU64, stall: Duration) {
+    tokio::pin!(work);
+    let mut seen = moved.load(SeqCst);
+    while timeout(stall, &mut work).await.is_err() {
+        let now = moved.load(SeqCst);
+        if now == seen {
+            return;
+        }
+        seen = now;
+    }
 }
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -161,6 +187,12 @@ async fn answer(
         return nothing(StatusCode::NOT_FOUND);
     }
     mine.store(true, SeqCst);
+    let Ok(slot) = order.uploads.clone().try_acquire_owned() else {
+        return nothing(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    if let Ok(mut held) = order.slot.lock() {
+        *held = Some(slot);
+    }
     let text = |name| {
         request
             .headers()
@@ -189,7 +221,31 @@ async fn answer(
     if let Some(range) = &ready.content_range {
         response = response.header(header::CONTENT_RANGE, range);
     }
+    let moved = order.moved.clone();
+    let body = upload::body_of(ready.file, still_shared).map_frame(move |frame| {
+        moved.fetch_add(1, SeqCst);
+        frame
+    });
     response
-        .body(upload::body_of(ready.file, still_shared))
+        .body(body.boxed_unsync())
         .unwrap_or_else(|_| nothing(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lo_que_no_avanza_se_abandona() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let moved = AtomicU64::new(0);
+                let stall = Duration::from_millis(20);
+                let stuck = while_moving(std::future::pending::<()>(), &moved, stall);
+                timeout(Duration::from_secs(5), stuck).await.unwrap();
+            });
+    }
 }

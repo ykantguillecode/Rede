@@ -43,6 +43,8 @@ const EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(400);
 /// Subidas a la vez. El hub ya limita el total; esto protege a este equipo.
 const MAX_UPLOADS: usize = 4;
+/// Bajadas directas ofrecidas a la vez (un puerto abierto cada una).
+const MAX_OFFERS: usize = 8;
 
 /// Lo último que se sabe de este equipo: qué comparte.
 #[derive(Clone)]
@@ -332,6 +334,7 @@ async fn connect_loop(
     // Uno para todas las conexiones: una reconexión no reinicia la cuenta de subidas.
     let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
     let receiving = Arc::new(Semaphore::new(inbox::MAX_RECEIVING));
+    let offers = Arc::new(Semaphore::new(MAX_OFFERS));
     // La dirección guardada no se toca: si el hub cambia de IP se le busca, pero quien emparejó por
     // Tailscale no debe quedarse con la de casa.
     let saved = hub;
@@ -373,7 +376,7 @@ async fn connect_loop(
                     &hub,
                     (&token, pin),
                     (&home, &user_home),
-                    (&uploads, &receiving),
+                    (&uploads, &receiving, &offers),
                     &mut snap,
                 )
                 .await;
@@ -474,7 +477,7 @@ async fn session(
     hub: &str,
     (token, pin): (&str, [u8; 32]),
     (home, user_home): (&Path, &Path),
-    (uploads, receiving): (&Arc<Semaphore>, &Arc<Semaphore>),
+    (uploads, receiving, offers): (&Arc<Semaphore>, &Arc<Semaphore>, &Arc<Semaphore>),
     snap: &mut watch::Receiver<Snapshot>,
 ) -> String {
     let hello = {
@@ -488,7 +491,7 @@ async fn session(
     };
     // Las bajadas directas se ofrecen en la IP con la que se habla con el hub.
     let local_ip = ws.get_ref().get_ref().0.local_addr().ok().map(|a| a.ip());
-    let (replies, mut offers) = mpsc::channel::<AgentMsg>(8);
+    let (replies, mut answers) = mpsc::channel::<AgentMsg>(8);
     if let Err(e) = say_to(&mut ws, &hello).await {
         return e;
     }
@@ -507,8 +510,8 @@ async fn session(
             _ = tick.tick() => None,
             // Un índice nuevo se anuncia en el acto, sin esperar al siguiente latido.
             Ok(()) = snap.changed() => None,
-            Some(offer) = offers.recv() => {
-                if let Err(e) = say_to(&mut ws, &offer).await {
+            Some(answer) = answers.recv() => {
+                if let Err(e) = say_to(&mut ws, &answer).await {
                     return e;
                 }
                 continue;
@@ -578,7 +581,8 @@ async fn session(
                                 home.to_owned(),
                                 user_home.to_owned(),
                                 fetch,
-                                uploads.clone().try_acquire_owned().ok(),
+                                offers.clone().try_acquire_owned().ok(),
+                                uploads.clone(),
                                 replies.clone(),
                             ));
                             Ok(())

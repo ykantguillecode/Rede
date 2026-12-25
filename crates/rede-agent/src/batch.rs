@@ -15,7 +15,7 @@ pub const WAITS: [Duration; 3] = [
 /// Ejecuta `work` con cada elemento, `width` a la vez como mucho, y va contando cada resultado a
 /// `done`. Si contestan «ocupado» o «apagado», el elemento vuelve a la cola y se baja el ancho (así
 /// vale con hubs y agentes que admiten menos). Se para del todo sin sesión, o si tras esperar
-/// sigue igual. Devuelve cuántos han quedado sin intentar.
+/// sigue igual. Devuelve cuántos no han llegado a terminar.
 ///
 /// Abortar la tarea que espera aquí aborta también las transferencias en marcha.
 pub async fn run<T, F, Fut>(
@@ -34,6 +34,7 @@ where
     let mut width = width.max(1);
     let mut left = waits.iter();
     let mut running = JoinSet::new();
+    let mut lost = 0;
     loop {
         while running.len() < width
             && let Some(item) = queue.pop_front()
@@ -44,7 +45,10 @@ where
         let Some(joined) = running.join_next().await else {
             break;
         };
-        let Ok((item, result)) = joined else { continue };
+        let Ok((item, result)) = joined else {
+            lost += 1;
+            continue;
+        };
         match result {
             Err(e) if matches!(e.kind(), ErrorKind::NotConnected | ErrorKind::ResourceBusy) => {
                 if !running.is_empty() {
@@ -68,7 +72,8 @@ where
             }
         }
     }
-    queue.len()
+    // Las que seguían en marcha al parar se abortan al soltar `running`.
+    queue.len() + running.len() + lost
 }
 
 #[cfg(test)]
@@ -116,6 +121,27 @@ mod tests {
             assert_eq!(left, 0);
             assert_eq!(finished.len(), 20);
             assert!(top.load(Ordering::SeqCst) <= 3);
+        });
+    }
+
+    #[test]
+    fn al_parar_cuenta_tambien_las_que_iban_a_medias() {
+        block_on(async {
+            let mut failed = 0;
+            let left = run(
+                vec![0, 1, 2, 3],
+                3,
+                &WAITS,
+                |i| async move {
+                    if i > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                },
+                |_, _| failed += 1,
+            )
+            .await;
+            assert_eq!((left, failed), (3, 1));
         });
     }
 

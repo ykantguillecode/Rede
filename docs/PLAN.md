@@ -240,3 +240,39 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 - Sin probar: macOS (botones, estado, `rede://` y pdf.js en WKWebView), Windows, el icono en una Pi real,
   Tailscale en equipos reales, audio y vídeo (el WebKit de pruebas no tiene sonido; el protocolo sí contestó
   206 correcto), instancia única sin D-Bus, imágenes de más de 48 MiB.
+
+## Velocidad, transferencias y asistente (0.3.0, hecho)
+
+Medido en localhost con `cargo test --release -p rede --test descarga banco -- --ignored --nocapture`
+(hub, agente y cliente comparten máquina: sirve para comparar, no como velocidad real).
+
+| Caso | Antes | Después |
+|---|---|---|
+| Bajar 1 archivo de 512 MiB | 0,49 s | 0,40 s |
+| Bajar 500 archivos de 64 KiB, de uno en uno | 23,7 s | 2,1 s |
+| Lo mismo, 3 a la vez | 7,7 s | 0,8 s |
+| Enviar 500 archivos de 64 KiB (1 / 2 a la vez) | 24 s / 12 s | 2,1 s / 1,2 s |
+
+- Casi toda la mejora en archivos pequeños es `TCP_NODELAY`. Además: hub y agente con 4 hilos, búferes de 256 KiB,
+  ChaCha20 primero si la CPU no tiene AES (Raspberry Pi 4), y la lista de archivos solo se pide cuando cambia.
+- Bajadas de 3 en 3 y envíos de 2 en 2 (`rede_agent::batch`): si el otro lado contesta «ocupado», baja el ancho.
+- Panel de transferencias (barra, bytes, velocidad, tiempo restante, flujos, cancelar). Envío de carpetas: la ruta
+  viaja en el nombre (`Fotos - 2024 - a.jpg`) porque quien envía nunca elige ruta. «Enviar al equipo» pasa lo
+  marcado de un equipo a otro sin guardarlo aquí (los bytes sí pasan por la app).
+- **Bajada directa** (desde 16 MiB, solo la app): `POST /api/direct/…` → el agente abre unos segundos un puerto
+  en la IP con la que habla con el hub, con TLS y huella que la app fija y un pedido de un solo uso. Es el único
+  momento en que un agente escucha. Si falla, va por el hub. No la ofrece el agente de Windows.
+- Descartado con motivo: varios rangos por archivo (un flujo ya llena una LAN; en el banco casi no mejora),
+  HTTP/2 (todo por una sola conexión TCP) y QUIC (entre redes ya está Tailscale).
+- Asistente paso a paso en el primer arranque.
+- Sin probar: la bajada directa y el rendimiento entre dos máquinas reales, la Raspberry, Wi-Fi, Tailscale,
+  Big Sur, Windows y los diálogos de elegir carpetas.
+
+## Comparado con otros proyectos
+
+- **Lo propio de Rede**: catálogo permanente de varios equipos con buscador, bajar sin que nadie acepte al otro
+  lado, uso desde el móvil sin instalar nada, contraseña más huella fijada, solo lectura con bandeja opcional.
+  LocalSend, croc y magic-wormhole son para envíos puntuales; Syncthing copia carpetas en cada equipo; dufs,
+  miniserve y copyparty sirven un solo ordenador.
+- **Lo que no tiene**: apps móviles, sincronización, envío con el receptor apagado, comprobación por hash,
+  conexión entre redes sin Tailscale.

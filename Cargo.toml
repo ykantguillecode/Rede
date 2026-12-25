@@ -5,7 +5,7 @@ members = ["crates/*"]
 default-members = ["crates/rede", "crates/rede-agent", "crates/rede-core", "crates/rede-hub"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 license = "GPL-3.0-or-later"
 
 # Sin esto, los tests que comprueban contraseñas tardarían segundos cada uno.

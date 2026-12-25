@@ -1,7 +1,7 @@
 //! La cuenta de cómo va una transferencia (bajada, envío o lote) y el aviso a la ventana.
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -23,6 +23,8 @@ pub struct Cuenta {
     conexiones: AtomicUsize,
     /// Cuántos han venido sin pasar por el hub.
     directas: AtomicUsize,
+    /// No se ha podido llegar al otro equipo: el resto de la operación va por el hub.
+    sin_directo: AtomicBool,
     nombre: Mutex<String>,
 }
 
@@ -68,6 +70,14 @@ impl Cuenta {
             // Su tamaño estaba en el total.
             self.total.fetch_sub(size, Relaxed);
         }
+    }
+
+    pub fn probar_directo(&self) -> bool {
+        !self.sin_directo.load(Relaxed)
+    }
+
+    pub fn no_hay_directo(&self) {
+        self.sin_directo.store(true, Relaxed);
     }
 
     pub fn directa(&self) {

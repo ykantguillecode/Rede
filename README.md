@@ -7,8 +7,9 @@ example) runs the **hub**: it knows which computers are on and shows their files
 or from your phone. Files never leave the computers that own them; the hub only passes them through.
 
 - **Browse and search** every device's shared folders, in the desktop app or in any browser.
-- **Download** files, whole folders or a selection. Interrupted downloads resume where they stopped.
-- **Send files** from one device to another's inbox (off by default; the receiver picks the folder).
+- **Download** files, whole folders or a selection, several at once, with progress, speed and time left.
+  Interrupted downloads resume where they stopped. Large ones go straight from the owning computer when possible.
+- **Send files and folders** from one device to another's inbox (off by default; the receiver picks the folder).
 - **Safe by design**: the hub only speaks HTTPS with a certificate the agents pin, devices pair with a short
   code plus the hub password (PAKE), and shared files are never executed or trusted by the browser.
 - **No port forwarding, no cloud**: it works on your home network, and from outside with [Tailscale](docs/TAILSCALE.md).
@@ -32,8 +33,8 @@ scripts\instalar.ps1             # Windows
 DOCKER_CONTEXT=desktop-linux ./scripts/paquete-rpi.sh   # Raspberry Pi .deb, built on a PC with Docker
 ```
 
-You need [Rust](https://rustup.rs) (the scripts install `tauri-cli` if it is missing). Open the app, choose what
-the device does (share folders, be the hub, or both) and follow the pairing steps.
+You need [Rust](https://rustup.rs) (the scripts install `tauri-cli` if it is missing). Open the app and follow
+the setup wizard.
 
 ## Command line
 

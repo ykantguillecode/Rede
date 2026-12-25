@@ -238,7 +238,20 @@ pub async fn send_file_as(
     name: &str,
     progress: impl FnMut(u64) + Send,
 ) -> io::Result<String> {
-    let file = tokio::fs::File::open(from).await?;
+    let file = std::fs::File::open(from)?;
+    send_open(target, cookie, device, file, name, progress).await
+}
+
+/// Como `send_file_as`, con el archivo ya abierto por quien ha comprobado de dónde sale.
+pub async fn send_open(
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    file: std::fs::File,
+    name: &str,
+    progress: impl FnMut(u64) + Send,
+) -> io::Result<String> {
+    let file = tokio::fs::File::from_std(file);
     let meta = file.metadata().await?;
     if !meta.is_file() {
         return Err(io::Error::new(

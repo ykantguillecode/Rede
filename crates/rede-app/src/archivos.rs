@@ -9,6 +9,7 @@ use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
 use rede_core::incoming::{clean_name, mark_downloaded, place};
+use rede_core::path::safe_open;
 use rede_core::protocol::{self, DeviceView};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
@@ -605,6 +606,8 @@ pub struct Resumen {
 enum Origen {
     /// Un archivo de este equipo.
     Local(PathBuf),
+    /// Uno de dentro de una carpeta que se envía: (carpeta, ruta dentro).
+    Carpeta(PathBuf, String),
     /// La dirección de descarga en el hub.
     Hub(String),
 }
@@ -699,11 +702,19 @@ async fn traer(
     progress: impl FnMut(u64),
 ) -> io::Result<u64> {
     let (target, cookie) = (&entrada.target, &entrada.cookie);
-    if size < DIRECT_FROM {
+    if size < DIRECT_FROM || !cuenta.probar_directo() {
         return web::download(target, cookie, url, to, progress).await;
     }
-    let mut told = move || cuenta.directa();
-    web::download_direct(target, cookie, url, to, progress, &mut told).await
+    let mut reached = false;
+    let mut told = || {
+        reached = true;
+        cuenta.directa();
+    };
+    let done = web::download_direct(target, cookie, url, to, progress, &mut told).await;
+    if !reached {
+        cuenta.no_hay_directo();
+    }
+    done
 }
 
 /// Baja un archivo a su sitio sin pisar nada. `false`: ya estaba.
@@ -854,13 +865,16 @@ fn locales(paths: Vec<PathBuf>) -> (Vec<Pieza>, usize) {
                 size: m.len(),
                 origen: Origen::Local(path),
             }),
-            Ok(m) if m.is_dir() => match rede_agent::list_folder(&path) {
-                Ok(files) => {
+            Ok(m) if m.is_dir() => match path
+                .canonicalize()
+                .and_then(|root| Ok((rede_agent::list_folder(&root)?, root)))
+            {
+                Ok((files, root)) => {
                     let folder = name_of(&path);
                     piezas.extend(files.into_iter().map(|(rel, size)| Pieza {
                         rel: flat(&format!("{folder}/{rel}")),
                         size,
-                        origen: Origen::Local(path.join(rel)),
+                        origen: Origen::Carpeta(root.clone(), rel),
                     }));
                 }
                 Err(_) => skipped += 1,
@@ -901,6 +915,12 @@ async fn mandar(
                 match &p.origen {
                     Origen::Local(from) => {
                         web::send_file_as(target, cookie, &equipo, from, &p.rel, report).await?
+                    }
+                    Origen::Carpeta(root, rel) => {
+                        // Entre listarla y enviarla pueden haber cambiado un archivo por un enlace.
+                        let (file, _) =
+                            safe_open(root, rel).map_err(|e| io::Error::other(e.to_string()))?;
+                        web::send_open(target, cookie, &equipo, file, &p.rel, report).await?
                     }
                     Origen::Hub(url) => {
                         web::forward(target, cookie, url, &equipo, &p.rel, report).await?

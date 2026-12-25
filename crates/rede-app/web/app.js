@@ -777,6 +777,10 @@ function selectable(tr, key, open) {
 
 // Pone las casillas y el color de las filas como dice `marked`.
 function syncMarks() {
+  // Lo que ha desaparecido de la lista deja de estar marcado: si no, la casilla de arriba podría
+  // creer que está todo marcado y llevarse archivos que nadie ha elegido.
+  const shown = new Set(rowList().map((tr) => tr.dataset.key));
+  for (const key of Array.from(marked)) if (!shown.has(key)) marked.delete(key);
   for (const tr of rowList()) {
     const on = marked.has(tr.dataset.key);
     tr.classList.toggle("elegida", on);
