@@ -29,6 +29,8 @@ The Raspberry Pi 4B is the intended hub. Build each package on its own system (s
 
 ## Install
 
+Packages for Linux, Raspberry Pi, Windows and macOS are on the [releases page](https://github.com/ykantguillecode/Rede/releases). To build them yourself:
+
 ```sh
 ./scripts/instalar.sh            # Linux: .deb with app and CLI. macOS: installs Rede.app and links `rede`
 scripts\instalar.ps1             # Windows
