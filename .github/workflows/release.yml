@@ -13,7 +13,7 @@ jobs:
   version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: La etiqueta coincide con la versión
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
@@ -31,7 +31,7 @@ jobs:
           - { name: macos-arm, os: macos-latest, target: aarch64-apple-darwin, bundles: dmg }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Dependencias de sistema
         if: runner.os == 'Linux'
         run: |
@@ -56,7 +56,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/rede$ext" "crates/rede-app/binaries/rede-${{ matrix.target }}$ext"
           cd crates/rede-app
           npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.bundle.conf.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
@@ -71,12 +71,12 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
       - run: sh scripts/paquete-rpi.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: raspberry
           path: target/rpi/*.deb
@@ -89,9 +89,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Cada artefacto lleva subcarpetas por tipo de paquete: se aplanan.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: descargas
       - name: Crear la release
