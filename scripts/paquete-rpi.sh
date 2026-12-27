@@ -18,7 +18,9 @@ if ! docker run --rm -v rede-rpi-sysroot:/s debian:bookworm-slim test -f /s/.lis
   docker rm rede-sysroot >/dev/null
 fi
 
-docker run --rm -i -v rede-rpi-sysroot:/sysroot:ro -v "$PWD":/src:ro -v "$PWD/target/rpi":/out \
+# tauri-build escribe en gen/, que no existe en un clon recién hecho; el resto va en solo lectura.
+mkdir -p crates/rede-app/gen
+docker run --rm -i -v rede-rpi-sysroot:/sysroot:ro -v "$PWD":/src:ro -v "$PWD/target/rpi":/out --tmpfs /src/crates/rede-app/gen \
   -v rede-rpi-cargo:/usr/local/cargo/registry -e OWNER="$(id -u):$(id -g)" \
   rust:1-bookworm bash -s <<'CONTAINER'
 set -euo pipefail
