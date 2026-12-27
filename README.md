@@ -1,5 +1,11 @@
 # Rede
 
+> **Browse and download the files on all your computers from one web page, through a hub you run yourself (a Raspberry Pi is enough): no cloud.**
+
+**[⬇ Download the latest release](https://github.com/ykantguillecode/Rede/releases/latest)** · Linux, Raspberry Pi, Windows and macOS.
+
+<p align="center"><img src="docs/screenshot.png" alt="Rede listing the files shared by a laptop" width="800"></p>
+
 See and download, from one web page, the files shared by your own computers.
 
 Each computer runs an **agent** that shares the folders you choose. One always-on machine (a Raspberry Pi, for
