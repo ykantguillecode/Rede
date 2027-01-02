@@ -616,9 +616,14 @@ pub fn hostname() -> io::Result<String> {
     })
 }
 
-/// Direcciones IPv4 de este equipo (sin loopback): las que se pueden dar a otros equipos.
+/// Dirección y máscara IPv4 de cada interfaz de este equipo (sin loopback).
 #[cfg(unix)]
-pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    let read = |a: *const libc::sockaddr| {
+        // SAFETY: solo se llama con direcciones de familia AF_INET o su máscara.
+        let sin = unsafe { &*(a as *const libc::sockaddr_in) };
+        std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
+    };
     let mut out = Vec::new();
     // SAFETY: getifaddrs rellena una lista enlazada que se recorre sin modificarla y se libera al final.
     unsafe {
@@ -630,10 +635,14 @@ pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
         while !cur.is_null() {
             let a = &*cur;
             if !a.ifa_addr.is_null() && i32::from((*a.ifa_addr).sa_family) == libc::AF_INET {
-                let sin = &*(a.ifa_addr as *const libc::sockaddr_in);
-                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let ip = read(a.ifa_addr);
                 if !ip.is_loopback() {
-                    out.push(ip);
+                    let mask = if a.ifa_netmask.is_null() {
+                        std::net::Ipv4Addr::BROADCAST
+                    } else {
+                        read(a.ifa_netmask)
+                    };
+                    out.push((ip, mask));
                 }
             }
             cur = a.ifa_next;
@@ -645,8 +654,22 @@ pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
 
 /// En Windows el hub no se ejecuta, así que no hace falta listar las direcciones.
 #[cfg(not(unix))]
-pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
     Vec::new()
+}
+
+/// Direcciones IPv4 de este equipo (sin loopback): las que se pueden dar a otros equipos.
+pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    ipv4_nets().into_iter().map(|(ip, _)| ip).collect()
+}
+
+/// La dirección de difusión de cada red local. Las de un solo equipo (Tailscale) no tienen.
+pub fn ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
+    ipv4_nets()
+        .into_iter()
+        .filter(|(_, mask)| u32::from(*mask) != u32::MAX)
+        .map(|(ip, mask)| std::net::Ipv4Addr::from(u32::from(ip) | !u32::from(mask)))
+        .collect()
 }
 
 #[cfg(all(test, unix))]

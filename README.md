@@ -16,6 +16,11 @@ or from your phone. Files never leave the computers that own them; the hub only 
 - **Download** files, whole folders or a selection, several at once, with progress, speed and time left.
   Interrupted downloads resume where they stopped. Large ones go straight from the owning computer when possible.
 - **Send files and folders** from one device to another's inbox (off by default; the receiver picks the folder).
+  Large files go straight to the receiving computer when possible, through the hub otherwise.
+- **From your phone**: add the web page to the home screen, download a whole folder as a `.zip`, and browse
+  photos as thumbnails (JPEG, PNG, WebP; not HEIC).
+- **Text and links** shared between devices through the hub, kept in memory for 24 hours.
+- **Wake-on-LAN**: wake a sleeping computer from the web page (Linux hub, same network, wired works best).
 - **Safe by design**: the hub only speaks HTTPS with a certificate the agents pin, devices pair with a short
   code plus the hub password (PAKE), and shared files are never executed or trusted by the browser.
 - **Direct downloads**: for files of 16 MiB or more, the app tries to fetch from the owning computer, which opens a

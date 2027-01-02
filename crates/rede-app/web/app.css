@@ -355,3 +355,8 @@ body.panel { display: block; height: auto; min-height: 100vh; overflow: auto; pa
 .panel h2 { margin: .75rem 0 .25rem; }
 .panel progress { width: 100%; }
 .panel .zona { border: 1px dashed var(--borde); border-radius: var(--r); padding: .75rem; text-align: center; }
+#tablon { margin-bottom: 12px; }
+#tablon textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: transparent; border: 1px solid #8888; border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+#t-lista { list-style: none; margin: 0; padding: 0; max-height: 40vh; overflow: auto; }
+#t-lista li { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; border-top: 1px solid #8884; }
+.nota-texto { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

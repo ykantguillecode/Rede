@@ -4,13 +4,17 @@
 mod ask;
 pub mod auth;
 mod briefcase;
+mod copy;
 #[doc(hidden)]
 pub mod direct;
 mod download;
+mod folder;
+mod notes;
 mod pair;
 mod queue;
 mod send;
 pub mod tls;
+mod wake;
 
 use auth::{AuthFile, now};
 use auth::{devices_dir, index_file};
@@ -174,6 +178,11 @@ struct Hub {
     /// Bajadas directas esperando a que el agente diga en qué puerto.
     direct: HashMap<String, direct::Pending>,
     slots: Arc<Semaphore>,
+    zip_slots: Arc<Semaphore>,
+    thumb_gate: Arc<Semaphore>,
+    thumb_slots: Arc<Semaphore>,
+    board: notes::Board,
+    wake: wake::Wake,
     /// Envíos en curso hacia un equipo, por `req_id`.
     sending: HashMap<String, send::Sending>,
     send_slots: Arc<Semaphore>,
@@ -250,11 +259,17 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         next_id: 0,
         started: Instant::now(),
         history: HashMap::new(),
+        wake: wake::Wake::load(&home),
         home,
         dir,
         pending: HashMap::new(),
         direct: HashMap::new(),
         slots: Arc::new(Semaphore::new(download::MAX_DOWNLOADS)),
+        zip_slots: Arc::new(Semaphore::new(folder::MAX_ZIPS)),
+        thumb_gate: Arc::new(Semaphore::new(4)),
+        // Más que turnos: la plaza se suelta un pelo después que el turno.
+        thumb_slots: Arc::new(Semaphore::new(8)),
+        board: Default::default(),
         sending: HashMap::new(),
         send_slots: Arc::new(Semaphore::new(send::MAX_SENDS)),
         asking: HashMap::new(),
@@ -295,6 +310,7 @@ fn apply(hub: &mut Hub, new: AuthFile) -> bool {
         hub.tunnels.retain(|_, t| t.device != *name);
         hub.devices.remove(name);
         hub.history.remove(name);
+        hub.wake.forget(name);
         let _ = std::fs::remove_file(index_file(&hub.dir, name));
     }
     if hub.auth.password != new.password {
@@ -716,7 +732,11 @@ async fn agent_ws(
     upgrade
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |ws| conn(state, ws, name, token, peer.ip().to_canonical()))
+        .on_upgrade(move |ws| async move {
+            let ip = peer.ip().to_canonical();
+            state.lock().await.wake.learn(&name, ip);
+            conn(state, ws, name, token, ip).await
+        })
 }
 
 #[derive(Deserialize)]
@@ -831,7 +851,7 @@ fn login_html(status: StatusCode, msg: &str) -> Response {
         [
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'self'; img-src 'self'; manifest-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             ),
             (header::CACHE_CONTROL, "no-store"),
         ],
@@ -977,6 +997,7 @@ async fn status(State(state): State<Shared>) -> Response {
                     info: conn.and_then(|c| c.info.clone()),
                     stats: conn.and_then(|c| c.stats.clone()),
                     latency_ms: conn.and_then(|c| c.latency_ms),
+                    wake: conn.is_none() && hub.wake.macs.contains_key(name),
                     history: hub.history.get(name).map_or_else(Vec::new, |h| {
                         h.iter().copied().filter(|h| h.0 >= since).collect()
                     }),
@@ -1034,7 +1055,7 @@ fn asset(body: impl IntoResponse, kind: &'static str, csp: Option<&'static str>)
 }
 
 /// Ni scripts ni estilos en línea, nada externo, y solo se habla con este mismo hub.
-const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 /// ¿Este `Host` es una dirección por la que de verdad se llega al hub?
 /// Una IP escrita tal cual no puede ser un dominio del atacante apuntado aquí (DNS rebinding);
@@ -1091,6 +1112,9 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DOWNLOAD_PATH),
             get(download::download),
         )
+        .route("/thumb/{device}/{share}/{*path}", get(download::thumbnail))
+        .route("/zip/{device}/{share}", get(folder::share))
+        .route("/zip/{device}/{share}/{*path}", get(folder::folder))
         .route(
             &format!("{}/{{device}}/{{name}}", protocol::SEND_PATH),
             post(send::send),
@@ -1108,6 +1132,10 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             post(direct::direct),
         )
         .route(
+            &format!("{}/{{device}}/{{name}}", protocol::DIRECT_SEND_PATH),
+            post(direct::receive),
+        )
+        .route(
             &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::HASH_PATH),
             get(ask::hash),
         )
@@ -1116,6 +1144,21 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             post(ask::offer).layer(DefaultBodyLimit::max(4096)),
         )
         .route(protocol::SEARCH_PATH, get(ask::search))
+        .route(
+            &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::COPY_PATH),
+            post(copy::copy),
+        )
+        .route("/api/wake/{device}", post(wake::wake))
+        .route(
+            protocol::NOTES_PATH,
+            get(notes::list)
+                .post(notes::add)
+                .layer(DefaultBodyLimit::max(notes::MAX_NOTE)),
+        )
+        .route(
+            &format!("{}/{{id}}", protocol::NOTES_PATH),
+            delete(notes::remove),
+        )
         .route(
             &format!("{}/{{device}}", protocol::BRIEFCASE_PATH),
             post(briefcase::open),
@@ -1158,6 +1201,36 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
                 asset(
                     include_bytes!("../../rede-app/web/logo.svg").as_slice(),
                     "image/svg+xml",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/manifest.webmanifest",
+            get(|| async {
+                asset(
+                    include_bytes!("../web/manifest.webmanifest").as_slice(),
+                    "application/manifest+json",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/icon-180.png",
+            get(|| async {
+                asset(
+                    include_bytes!("../web/icon-180.png").as_slice(),
+                    "image/png",
+                    None,
+                )
+            }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| async {
+                asset(
+                    include_bytes!("../web/icon-512.png").as_slice(),
+                    "image/png",
                     None,
                 )
             }),
@@ -2157,6 +2230,9 @@ mod tests {
             );
             for (path, kind) in [
                 ("/logo.svg", "image/svg+xml"),
+                ("/manifest.webmanifest", "application/manifest+json"),
+                ("/icon-180.png", "image/png"),
+                ("/icon-512.png", "image/png"),
                 ("/fonts/Inter-Regular.woff2", "font/woff2"),
             ] {
                 let res = http(port, "GET", path, "", "").await;

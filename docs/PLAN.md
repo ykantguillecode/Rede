@@ -348,3 +348,25 @@ Plasma.
 Revisión de seguridad de la cola (0.5.0), corregido: el identificador deja de valer aunque quien envía corte tras el
 último byte; quitar, olvidar o cambiar la contraseña cortan el envío en curso; se autoriza también el nombre; tres
 huellas distintas seguidas dejan el envío como fallido.
+
+## 0.11 (hecho)
+
+En este orden; compilar de una en una. Ningún `AgentMsg` nuevo (un hub antiguo cortaría); actualizar primero el hub.
+
+- [x] 0. Reutilizar conexiones: `close` en la subida solo si se paró a medias (`download.rs`), `pool::send` en
+      `inbox::pick_up`; `rede send` imprime MB/s.
+- [x] 1. Icono y manifest de la web (rutas públicas, `manifest-src 'self'` en las CSP).
+- [x] 2. Carpeta en `.zip` desde la web (`rede-hub/src/zip.rs`, sin comprimir, en streaming, máx. 2 a la vez,
+      cada archivo validado al momento, corte = error; lo que no entra, en `NOT-INCLUDED.txt`).
+- [x] 3. Tablón de texto y enlaces en el hub (memoria, 50 × 16 KiB, 24 h; `textContent`; solo http/https son enlace).
+- [x] 4. Wake-on-LAN desde el hub (MAC por `/proc/net/arp`, no sale del hub).
+- [x] 5. «Enviar al equipo» copiado por el hub (`POST /api/copy/...`), sin pasar por la app.
+- [x] 6. Miniaturas: `HubMsg::Thumb` (PROTO 8), proceso hijo de `rede-index` con `image`; web sin `loading=lazy`
+      ni `aspect-ratio` (Safari de Big Sur).
+- [x] 7. Envío directo a la bandeja (aprobado): `POST /api/direct-send/...` y `HubMsg::Accept` (hub ≥ 0.11);
+      el receptor abre el puerto solo con la bandeja encendida y guarda con el mismo código que por el hub. Solo
+      archivos de más de 8 MiB enviados desde la app o `rede send`; un intento y, si falla, por el hub. La cola
+      (`--queue` y reintentos) sigue por el hub.
+
+Sin probar en equipos reales: el icono y las descargas en el iPhone con el certificado propio, Wake-on-LAN,
+`.zip` de más de 4 GB y la ganancia de velocidad entre dos máquinas.

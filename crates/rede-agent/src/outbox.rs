@@ -379,6 +379,7 @@ async fn attempt(target: &Target, token: &str, item: &Item, file: File) -> io::R
         &offered,
         offset,
         &file,
+        &mut false,
         &mut |_| {},
     )
     .await?;

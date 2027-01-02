@@ -64,9 +64,10 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
 - **Streaming siempre**: nunca cargar un archivo entero en memoria.
 - **Auth en hub y agentes**: un pase por equipo (el hub solo guarda su hash; el nombre del equipo sale del pase, nunca del JSON). Un `req_id` de subida solo lo puede usar el equipo al que se le pidió. La web va con contraseña (Argon2) y cookie `HttpOnly; SameSite=Strict`.
 - **El hub solo habla HTTPS** (certificado propio; los agentes fijan su huella) y por defecto escucha en `127.0.0.1`; `--bind 0.0.0.0` lo abre a la LAN. Nunca abrir puertos en el router: para salir de casa, Tailscale (fase 6b).
-- **El agente no escucha en la red**, con una excepción: la bajada directa. Abre un puerto unos segundos, solo si se
-  lo pide el hub, en la IP con la que habla con él, por TLS con huella que la app fija y un pedido de un solo uso.
-  La sesión de la web nunca va al agente, y `unshare` también la corta.
+- **El agente no escucha en la red**, con dos excepciones: la bajada directa y el envío directo a la bandeja (solo
+  con la bandeja encendida). Abre un puerto unos segundos, solo si se lo pide el hub, en la IP con la que habla con
+  él, por TLS con huella que la app fija y un pedido de un solo uso. La sesión de la web nunca va al agente;
+  `unshare` corta la bajada y apagar la bandeja corta el envío.
 - **Los archivos compartidos no son de fiar en el navegador**: servirlos con `X-Content-Type-Options: nosniff` y sin ejecutar HTML/SVG en el origen del hub.
 - **Un hub encontrado por mDNS no es de fiar**: se empareja con PAKE (`rede_core::pake`): el código no viaja nunca y
   la contraseña solo sale cuando el hub demuestra el código con la clave TLS que se está viendo. La vía sin

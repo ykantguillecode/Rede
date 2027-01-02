@@ -1287,6 +1287,35 @@ $("q").addEventListener("input", () => {
   clearTimeout(typing);
   typing = setTimeout(explore, 200);
 });
+// Tablón del hub: textos y enlaces entre equipos. Siempre como texto.
+async function paintBoard() {
+  const notes = await invoke("notas");
+  $("t-lista").replaceChildren(...notes.map((note) => {
+    const row = element("li");
+    row.append(element("span", "nota-texto", note.text));
+    const copy = element("button", "plano", t("boardCopy"));
+    copy.addEventListener("click", () => navigator.clipboard.writeText(note.text).then(() => say(t("boardCopied")), (e) => say(String(e), true)));
+    const gone = element("button", "plano", t("boardDelete"));
+    gone.addEventListener("click", () => act(gone, "", async () => { await invoke("nota_borrar", { id: note.id }); await paintBoard(); }));
+    row.append(copy, gone);
+    return row;
+  }));
+}
+$("tablon-boton").addEventListener("click", () => {
+  const open = $("tablon").hidden;
+  $("tablon").hidden = !open;
+  $("tablon-boton").setAttribute("aria-expanded", String(open));
+  if (open) paintBoard().catch((e) => say(String(e), true));
+});
+$("t-enviar").addEventListener("click", () => {
+  const texto = $("t-nota").value;
+  if (!texto.trim()) return;
+  act($("t-enviar"), "", async () => {
+    await invoke("nota_enviar", { texto });
+    $("t-nota").value = "";
+    await paintBoard();
+  });
+});
 $("salir").addEventListener("click", async () => {
   await invoke("salir");
   at = { equipo: null, carpeta: null, ruta: "" };

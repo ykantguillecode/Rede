@@ -2,15 +2,16 @@
 //! hub dice dónde está (la IP desde la que ve al agente, nunca una que este cuente), qué clave
 //! tiene y con qué pedido entrar.
 
-use crate::Shared;
+use crate::{Shared, send};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rede_core::auth::{from_hex32, hex, random_bytes};
 use rede_core::config::{validate_name, validate_share_name};
 use rede_core::path::rel_ok;
-use rede_core::protocol::{Fetch, HubMsg};
+use rede_core::protocol::{Fetch, HubMsg, Push, SEND_HEADER};
+use rede_core::protocol::{HASH_TAIL, OFFSET_HEADER, TOTAL_HEADER};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -35,10 +36,61 @@ pub(crate) async fn direct(
     State(state): State<Shared>,
     Path((device, share, path)): Path<(String, String, String)>,
 ) -> Response {
-    let no = || StatusCode::NOT_FOUND.into_response();
     if validate_name(&device).is_err() || validate_share_name(&share).is_err() || !rel_ok(&path) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    introduce(state, device, false, |req_id| {
+        HubMsg::Direct(Fetch {
+            req_id,
+            share,
+            path,
+            range: None,
+            if_range: None,
+        })
+    })
+    .await
+}
+
+/// Lo mismo al revés: presenta a quien envía un archivo con el equipo que lo va a recibir. Solo
+/// para envíos reanudables: si se corta, sigue por el hub donde iba.
+pub(crate) async fn receive(
+    State(state): State<Shared>,
+    Path((device, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    // Un formulario de otra web no puede poner cabeceras propias (además de `request_ok`).
+    if !headers.contains_key(SEND_HEADER) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let number = |name| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    let size = number(TOTAL_HEADER)
+        .zip(number(OFFSET_HEADER))
+        .and_then(|(total, offset)| total.checked_sub(offset)?.checked_add(HASH_TAIL));
+    let Some((size, Ok(resume @ Some(_)))) = size.map(|s| (s, send::resume_of(&headers, s))) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if validate_name(&device).is_err() || !send::name_ok(&name) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    introduce(state, device, true, |req_id| {
+        HubMsg::Accept(Push {
+            req_id,
+            name,
+            size,
+            resume,
+        })
+    })
+    .await
+}
+
+/// Manda el pedido al agente y contesta con dónde espera.
+async fn introduce(
+    state: Shared,
+    device: String,
+    sending: bool,
+    message: impl FnOnce(String) -> HubMsg,
+) -> Response {
+    let no = || StatusCode::NOT_FOUND.into_response();
     let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -49,6 +101,7 @@ pub(crate) async fn direct(
         let Some((orders, conn_id, Some(ip))) = hub
             .conns
             .get(&device)
+            .filter(|c| !sending || (c.inbox && c.proto >= 8))
             .map(|c| (c.orders.clone(), c.id, c.direct))
         else {
             return no();
@@ -63,14 +116,7 @@ pub(crate) async fn direct(
             reply,
         };
         hub.direct.insert(req_id.clone(), pending);
-        let fetch = Fetch {
-            req_id: req_id.clone(),
-            share,
-            path,
-            range: None,
-            if_range: None,
-        };
-        if orders.try_send(HubMsg::Direct(fetch)).is_err() {
+        if orders.try_send(message(req_id.clone())).is_err() {
             hub.direct.remove(&req_id);
             return no();
         }
