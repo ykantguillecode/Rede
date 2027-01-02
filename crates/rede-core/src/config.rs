@@ -1,5 +1,8 @@
 //! Qué carpetas comparte este equipo. Vive en `~/.rede/config.toml`.
 
+use crate::auth::{hex, random_bytes};
+use crate::briefcase;
+use crate::protocol::transfer_id_ok;
 use crate::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +19,38 @@ pub struct Config {
     /// Carpeta donde caen los archivos que envían otros equipos. `None` (por defecto): no se admiten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox: Option<PathBuf>,
+    /// Indexar el contenido de lo compartido para poder buscar en él. Apagado por defecto.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index: bool,
+    /// Carpetas que se mantienen iguales con las de otro equipo, por su código. Es lo único en lo
+    /// que otro equipo puede escribir, aparte de la bandeja.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub briefcases: BTreeMap<String, Briefcase>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Briefcase {
+    pub dir: PathBuf,
+    /// El único equipo que puede tocarla.
+    pub peer: String,
+    /// `true` aquí: en un conflicto, la versión de este lado se queda con el nombre.
+    pub original: bool,
+}
+
+/// Dos carpetas se solapan si una está dentro de la otra.
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn overlaps_briefcase() -> io::Error {
+    invalid(tr!(
+        "that folder overlaps a briefcase",
+        "esa carpeta se solapa con un maletín"
+    ))
+}
+
+/// Dónde guarda el índice este equipo, dentro de `~/.rede`.
+pub const INDEX_DIR: &str = "index";
 
 fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, why.into())
@@ -229,6 +263,30 @@ impl Config {
                 }
             }
         }
+        let mut taken: Vec<PathBuf> = cfg.shares.values().chain(&cfg.inbox).cloned().collect();
+        cfg.briefcases.retain(|id, b| {
+            let real = b.dir.canonicalize().unwrap_or_else(|_| b.dir.clone());
+            let checked = if !transfer_id_ok(id) || validate_name(&b.peer).is_err() {
+                Err(invalid(tr!("invalid briefcase", "maletín no válido")))
+            } else if taken.iter().any(|other| overlap(other, &real)) {
+                Err(overlaps_briefcase())
+            } else {
+                check_dir(&home, user_home, &real)
+            };
+            match &checked {
+                Ok(()) => taken.push(real),
+                Err(e) if first_time(format!("{id}: {e}")) => eprintln!(
+                    "{}",
+                    tr!(
+                        "warning: ignoring the briefcase in {}: {e}",
+                        "aviso: ignoro el maletín de {}: {e}",
+                        b.dir.display()
+                    )
+                ),
+                Err(_) => {}
+            }
+            checked.is_ok()
+        });
         Ok(cfg)
     }
 
@@ -260,6 +318,9 @@ impl Config {
         }
         create_home(home)?;
         check_dir(&home.canonicalize()?, user_home, &dir)?;
+        if self.briefcases.values().any(|b| overlap(&b.dir, &dir)) {
+            return Err(overlaps_briefcase());
+        }
         if let Some((other, _)) = self.shares.iter().find(|(_, p)| **p == dir) {
             return Err(invalid(tr!(
                 "that folder is already shared as {other}",
@@ -331,31 +392,156 @@ impl Config {
             .collect()
     }
 
-    /// Enciende la recepción de archivos en `dir`, o la apaga con `None`.
+    /// Enciende la recepción de archivos en `dir`, o la apaga con `None`. Devuelve la carpeta que
+    /// deja de serlo: tras `save`, hay que borrar sus restos con `forget_transfers`.
     pub fn set_inbox(
         &mut self,
         home: &Path,
         user_home: &Path,
         dir: Option<&Path>,
-    ) -> io::Result<()> {
-        self.inbox = match dir {
+    ) -> io::Result<Option<PathBuf>> {
+        let old = self.inbox.take();
+        let new = match dir {
             None => None,
             Some(dir) => {
-                let dir = dir
-                    .canonicalize()
-                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+                let dir = match dir.canonicalize() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        self.inbox = old;
+                        let msg = format!("{}: {e}", dir.display());
+                        return Err(io::Error::new(e.kind(), msg));
+                    }
+                };
                 if !dir.is_dir() || dir.to_str().is_none() {
+                    self.inbox = old;
                     return Err(invalid(tr!(
                         "{} is not a folder",
                         "{} no es una carpeta",
                         dir.display()
                     )));
                 }
-                create_home(home)?;
-                check_dir(&home.canonicalize()?, user_home, &dir)?;
+                let checked = create_home(home)
+                    .and_then(|()| check_dir(&home.canonicalize()?, user_home, &dir))
+                    .and_then(|()| {
+                        if self.briefcases.values().any(|b| overlap(&b.dir, &dir)) {
+                            return Err(overlaps_briefcase());
+                        }
+                        Ok(())
+                    });
+                if let Err(e) = checked {
+                    self.inbox = old;
+                    return Err(e);
+                }
                 Some(dir)
             }
         };
+        // Lo que hubiera a medias en la anterior ya no se va a terminar. Si la han cambiado por un
+        // enlace, no se entra.
+        let old = old
+            .filter(|old| new.as_ref() != Some(old))
+            .filter(|old| old.canonicalize().is_ok_and(|real| real == *old));
+        self.inbox = new;
+        Ok(old)
+    }
+
+    /// Activa un maletín en `dir` con el equipo `peer`. Sin `id` se crea uno nuevo y este lado es
+    /// el original; con el de otro equipo, la copia. Deja el marcador en la carpeta.
+    pub fn add_briefcase(
+        &mut self,
+        home: &Path,
+        user_home: &Path,
+        dir: &Path,
+        peer: &str,
+        id: Option<&str>,
+    ) -> io::Result<(String, PathBuf)> {
+        validate_name(peer)?;
+        let dir = dir
+            .canonicalize()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+        if !dir.is_dir() || dir.to_str().is_none() {
+            return Err(invalid(tr!(
+                "{} is not a folder",
+                "{} no es una carpeta",
+                dir.display()
+            )));
+        }
+        create_home(home)?;
+        check_dir(&home.canonicalize()?, user_home, &dir)?;
+        let mut used = (self.shares.values())
+            .chain(&self.inbox)
+            .chain(self.briefcases.values().map(|b| &b.dir));
+        if used.any(|other| overlap(other, &dir)) {
+            return Err(invalid(tr!(
+                "that folder overlaps a shared folder, the inbox or another briefcase",
+                "esa carpeta se solapa con una compartida, la bandeja u otro maletín"
+            )));
+        }
+        let original = id.is_none();
+        let id = match id {
+            Some(id) => id.to_owned(),
+            None => hex(&random_bytes::<16>()?),
+        };
+        if !transfer_id_ok(&id) || self.briefcases.contains_key(&id) {
+            return Err(invalid(tr!(
+                "that briefcase code is not valid or is already in use here",
+                "ese código de maletín no vale o ya se usa aquí"
+            )));
+        }
+        let marker = dir.join(briefcase::MARKER);
+        let mut options = private_file();
+        match options.write(true).create_new(true).open(&marker) {
+            Ok(mut f) => f.write_all(id.as_bytes())?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // Quedó de otro maletín: no se pisa, se dice cuál borrar.
+                briefcase::check_marker(&dir, &id).map_err(|_| {
+                    invalid(tr!(
+                        "that folder has the mark of another briefcase. If it is no longer used, delete {} and try again",
+                        "esa carpeta tiene la marca de otro maletín. Si ya no se usa, borra {} y vuelve a intentarlo",
+                        display_path(&marker)
+                    ))
+                })?;
+            }
+            Err(e) => return Err(e),
+        }
+        // Un manifiesto de antes haría pasar por borrado lo que aquí nunca ha estado.
+        match fs::remove_file(briefcase::manifest_file(home, &id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let added = Briefcase {
+            dir: dir.clone(),
+            peer: peer.to_owned(),
+            original,
+        };
+        self.briefcases.insert(id.clone(), added);
+        Ok((id, dir))
+    }
+
+    /// Deja de sincronizar. No borra ningún archivo tuyo: solo el marcador y el manifiesto.
+    pub fn remove_briefcase(&mut self, home: &Path, id: &str) -> io::Result<()> {
+        let old = self.briefcases.remove(id).ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::NotFound,
+                tr!("there is no such briefcase", "no hay ningún maletín así"),
+            )
+        })?;
+        if briefcase::check_marker(&old.dir, id).is_ok() {
+            fs::remove_file(old.dir.join(briefcase::MARKER))?;
+        }
+        let _ = fs::remove_file(briefcase::manifest_file(home, id));
+        Ok(())
+    }
+
+    /// Enciende o apaga la búsqueda en el contenido y guarda. Al apagarla se borra el índice.
+    pub fn set_index(&mut self, home: &Path, on: bool) -> io::Result<()> {
+        self.index = on;
+        self.save(home)?;
+        if !on {
+            match fs::remove_dir_all(home.join(INDEX_DIR)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -589,8 +775,8 @@ mod tests {
         let mut c = Config::default();
         add(&mut c, &e, &e.user.join("docs"), None).unwrap();
         let mut editada = Config {
-            inbox: None,
             shares: c.shares.clone(),
+            ..Config::default()
         };
         editada.shares.insert("casa".into(), e.user.clone());
         editada.shares.insert("claves".into(), e.user.join(".ssh"));
@@ -615,6 +801,55 @@ mod tests {
         for good in ["Música", "apuntes_2026", "a-b"] {
             validate_name(good).unwrap();
         }
+    }
+
+    #[test]
+    fn un_maletin_no_se_solapa_con_nada() {
+        let e = env();
+        for d in ["docs/dentro", "bandeja", "maleta/sub", ".ssh"] {
+            fs::create_dir_all(e.user.join(d)).unwrap();
+        }
+        let mut c = Config::default();
+        add(&mut c, &e, &e.user.join("docs"), None).unwrap();
+        c.set_inbox(&e.home, &e.user, Some(&e.user.join("bandeja")))
+            .unwrap();
+        let brief = |c: &mut Config, d: &str| {
+            c.add_briefcase(&e.home, &e.user, &e.user.join(d), "otro", None)
+        };
+        for bad in ["docs", "docs/dentro", "bandeja", "", ".ssh", ".rede"] {
+            assert!(brief(&mut c, bad).is_err(), "{bad}");
+        }
+        // Marca de un maletín que ya no está en la config: no se pisa y se dice cuál borrar.
+        let orphan = e.user.join("maleta/.rede-briefcase");
+        fs::write(&orphan, "cd".repeat(16)).unwrap();
+        let why = brief(&mut c, "maleta").unwrap_err().to_string();
+        assert!(why.contains(".rede-briefcase"), "{why}");
+        assert_eq!(fs::read_to_string(&orphan).unwrap(), "cd".repeat(16));
+        fs::remove_file(&orphan).unwrap();
+        let (id, dir) = brief(&mut c, "maleta").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(".rede-briefcase")).unwrap(), id);
+        for bad in ["maleta", "maleta/sub"] {
+            assert!(brief(&mut c, bad).is_err(), "{bad}");
+            assert!(add(&mut c, &e, &e.user.join(bad), Some("x")).is_err());
+            assert!(
+                c.set_inbox(&e.home, &e.user, Some(&e.user.join(bad)))
+                    .is_err()
+            );
+        }
+        c.save(&e.home).unwrap();
+        assert_eq!(Config::load(&e.home, &e.user).unwrap(), c);
+        // Editada a mano para solaparse con un share: se ignora.
+        c.briefcases.get_mut(&id).unwrap().dir = e.user.join("docs");
+        c.save(&e.home).unwrap();
+        assert!(
+            Config::load(&e.home, &e.user)
+                .unwrap()
+                .briefcases
+                .is_empty()
+        );
+        c.briefcases.get_mut(&id).unwrap().dir = dir.clone();
+        c.remove_briefcase(&e.home, &id).unwrap();
+        assert!(dir.join("sub").is_dir() && !dir.join(".rede-briefcase").exists());
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! Hub: acepta el WebSocket de cada agente, recuerda qué comparte y sabe quién está conectado.
 //! Nadie entra sin pase: los agentes con el suyo, la web con contraseña y cookie.
 
+mod ask;
 pub mod auth;
+mod briefcase;
 #[doc(hidden)]
 pub mod direct;
 mod download;
 mod pair;
+mod queue;
 mod send;
 pub mod tls;
 
@@ -19,7 +22,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Form, Json, Router};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -29,11 +32,14 @@ use rede_core::auth::{from_hex32, hex, random_hex32, same, sha256};
 use rede_core::config::{self, validate_name, validate_share_name, write_atomic};
 use rede_core::discover::{self, Kind};
 use rede_core::path::rel_ok;
-use rede_core::protocol::{self, AgentMsg, DEAD_AFTER, DeviceView, HubMsg, MAX_MESSAGE, Shares};
+use rede_core::protocol::{
+    self, AgentInfo, AgentMsg, AgentStats, DEAD_AFTER, DeviceStatus, DeviceView, HubMsg, HubStatus,
+    MAX_MESSAGE, Presence, Shares, Status,
+};
 use rede_core::service::HubArgs;
 use rede_core::tr;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -61,12 +67,22 @@ const MAX_THROTTLED: usize = 1024;
 const MAX_CONNS_PER_IP: usize = 16;
 /// Tiempo máximo de `/login` y `/api/join` completos, cuerpo incluido (cuerpo lento = Slowloris).
 const FORM_WAIT: Duration = Duration::from_secs(15);
+/// Un agente late cada 10 s: sin nada durante este tiempo, se ha perdido algún latido.
+const SILENT_AFTER: Duration = Duration::from_secs(25);
+/// Cambios de estado que se recuerdan por equipo, y durante cuánto.
+const MAX_HISTORY: usize = 100;
+const HISTORY_LIFE: u64 = 24 * 3600;
+/// Lo más largo que se guarda de un texto que manda un agente.
+const MAX_TEXT: usize = 32;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Device {
     hash: String,
     last_seen: u64,
     shares: Arc<Shares>,
+    /// De su última conexión.
+    #[serde(default)]
+    on_hub: bool,
 }
 
 struct Conn {
@@ -75,8 +91,17 @@ struct Conn {
     orders: mpsc::Sender<HubMsg>,
     /// ¿Admite archivos de otros equipos?
     inbox: bool,
+    /// Versión del protocolo que habla.
+    proto: u16,
     /// Sabe atender bajadas directas, en esta dirección.
     direct: Option<IpAddr>,
+    /// Llega desde este mismo equipo.
+    on_hub: bool,
+    /// Lo último que se ha oído de él.
+    heard: Instant,
+    latency_ms: Option<u32>,
+    info: Option<AgentInfo>,
+    stats: Option<AgentStats>,
 }
 
 #[derive(Default)]
@@ -139,6 +164,9 @@ struct Hub {
     /// Quién está conectado ahora mismo. Solo en memoria.
     conns: HashMap<String, Conn>,
     next_id: u64,
+    started: Instant,
+    /// Cuándo se ha conectado o desconectado cada equipo. Solo en memoria.
+    history: HashMap<String, VecDeque<(u64, bool)>>,
     home: PathBuf,
     dir: PathBuf,
     /// Descargas pedidas a un agente que todavía no ha empezado a subirlas, por `req_id`.
@@ -149,6 +177,15 @@ struct Hub {
     /// Envíos en curso hacia un equipo, por `req_id`.
     sending: HashMap<String, send::Sending>,
     send_slots: Arc<Semaphore>,
+    /// Preguntas a un agente esperando respuesta, por `req_id`.
+    asking: HashMap<String, ask::Asking>,
+    ask_slots: Arc<Semaphore>,
+    /// Maletines: peticiones de un equipo a otro que están pasando, por `req_id`.
+    tunnels: HashMap<String, briefcase::Tunnel>,
+    tunnel_slots: Arc<Semaphore>,
+    /// Envíos que esperan a que su destino se encienda (en disco, `queue.json`).
+    queue: queue::Queue,
+    queue_gate: Arc<Mutex<()>>,
     /// Lo último leído de `hub-auth.json`.
     auth: AuthFile,
     /// Huella del pase de cada equipo emparejado.
@@ -204,10 +241,15 @@ fn load(home: PathBuf) -> io::Result<Shared> {
             ),
         }
     }
+    let queue = queue::load(&home, &auth);
     Ok(Arc::new(Mutex::new(Hub {
+        queue,
+        queue_gate: Arc::default(),
         devices,
         conns: HashMap::new(),
         next_id: 0,
+        started: Instant::now(),
+        history: HashMap::new(),
         home,
         dir,
         pending: HashMap::new(),
@@ -215,6 +257,10 @@ fn load(home: PathBuf) -> io::Result<Shared> {
         slots: Arc::new(Semaphore::new(download::MAX_DOWNLOADS)),
         sending: HashMap::new(),
         send_slots: Arc::new(Semaphore::new(send::MAX_SENDS)),
+        asking: HashMap::new(),
+        ask_slots: Arc::new(Semaphore::new(ask::MAX_ASKS)),
+        tunnels: HashMap::new(),
+        tunnel_slots: Arc::new(Semaphore::new(briefcase::MAX_TUNNELS)),
         tokens: tokens_of(&auth),
         auth,
         sessions: HashMap::new(),
@@ -227,7 +273,8 @@ fn load(home: PathBuf) -> io::Result<Shared> {
 }
 
 /// Aplica un cambio de `hub-auth.json`: lo que se ha olvidado, se corta en el acto.
-fn apply(hub: &mut Hub, new: AuthFile) {
+/// `true`: la cola ha cambiado y hay que guardarla.
+fn apply(hub: &mut Hub, new: AuthFile) -> bool {
     // Olvidado = ya no está, o está con otro pase (se olvidó y se volvió a emparejar enseguida).
     let forgotten: Vec<String> = hub
         .auth
@@ -244,14 +291,23 @@ fn apply(hub: &mut Hub, new: AuthFile) {
         hub.conns.remove(name); // soltar `orders` cierra su WebSocket
         hub.pending.retain(|_, p| p.device != *name);
         hub.sending.retain(|_, s| s.device != *name);
+        hub.asking.retain(|_, a| a.device != *name);
+        hub.tunnels.retain(|_, t| t.device != *name);
         hub.devices.remove(name);
+        hub.history.remove(name);
         let _ = std::fs::remove_file(index_file(&hub.dir, name));
     }
     if hub.auth.password != new.password {
         hub.sessions.clear();
     }
     hub.tokens = tokens_of(&new);
+    // Olvidar un equipo o cambiar la contraseña también retira lo que estaba autorizado.
+    let pruned = queue::prune(&mut hub.queue, &new);
+    // Y lo que ya se estuviera mandando con ello.
+    hub.sending
+        .retain(|_, s| s.queue.as_ref().is_none_or(|id| hub.queue.contains_key(id)));
     hub.auth = new;
+    pruned
 }
 
 async fn refresh(state: &Shared) {
@@ -262,9 +318,12 @@ async fn refresh(state: &Shared) {
     let _in_turn = gate.lock().await;
     match tokio::task::spawn_blocking(move || auth::read(&home)).await {
         Ok(Ok(new)) => {
-            let mut hub = state.lock().await;
-            if hub.auth != new {
-                apply(&mut hub, new);
+            let pruned = {
+                let mut hub = state.lock().await;
+                hub.auth != new && apply(&mut hub, new)
+            };
+            if pruned && let Err(e) = queue::persist(state).await {
+                eprintln!("queue.json: {e}");
             }
         }
         Ok(Err(e)) => eprintln!(
@@ -308,7 +367,33 @@ async fn order(ws: &mut WebSocket, msg: &HubMsg) -> bool {
     }
 }
 
-async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool, bool)> {
+/// Un texto de un agente, sin caracteres de control y con tope.
+fn short(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TEXT)
+        .collect()
+}
+
+/// Apunta que `name` se ha conectado o desconectado.
+fn note(hub: &mut Hub, name: &str, online: bool) {
+    let t = now();
+    let history = hub.history.entry(name.to_owned()).or_default();
+    history.push_back((t, online));
+    while history.len() > MAX_HISTORY || history.front().is_some_and(|h| h.0 + HISTORY_LIFE < t) {
+        history.pop_front();
+    }
+}
+
+struct Hello {
+    hash: String,
+    inbox: bool,
+    direct: bool,
+    proto: u16,
+    info: Option<AgentInfo>,
+}
+
+async fn read_hello(ws: &mut WebSocket) -> Option<Hello> {
     let first = async {
         loop {
             match ws.recv().await?.ok()? {
@@ -323,15 +408,35 @@ async fn read_hello(ws: &mut WebSocket) -> Option<(String, bool, bool)> {
             hash,
             inbox,
             direct,
-        } if hash.len() <= 64 => Some((hash, inbox, direct)),
+            proto,
+            info,
+        } if hash.len() <= 64 => Some(Hello {
+            hash,
+            inbox,
+            direct,
+            proto,
+            info: info.map(|i| AgentInfo {
+                version: short(&i.version),
+                os: short(&i.os),
+                arch: short(&i.arch),
+            }),
+        }),
         _ => None,
     }
 }
 
 async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], ip: IpAddr) {
-    let Some((hash, inbox, direct)) = read_hello(&mut ws).await else {
+    let Some(Hello {
+        hash,
+        inbox,
+        direct,
+        proto,
+        info,
+    }) = read_hello(&mut ws).await
+    else {
         return;
     };
+    let on_hub = same_machine(ip);
     let (tx, mut orders) = mpsc::channel(16);
     let (id, mut need) = {
         let mut hub = state.lock().await;
@@ -341,6 +446,9 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
         }
         let id = hub.next_id;
         hub.next_id += 1;
+        if !hub.conns.contains_key(&name) {
+            note(&mut hub, &name, true);
+        }
         // Si ya había una conexión con este nombre, esto suelta su `orders` y la cierra.
         hub.conns.insert(
             name.clone(),
@@ -348,12 +456,23 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
                 id,
                 orders: tx,
                 inbox,
+                proto,
                 direct: direct.then_some(ip),
+                on_hub,
+                heard: Instant::now(),
+                latency_ms: None,
+                info,
+                stats: None,
             },
         );
+        queue::ready(&hub, Some(&name), None);
+        if inbox {
+            queue::ready(&hub, None, Some(&name));
+        }
         let need = match hub.devices.get_mut(&name) {
             Some(d) => {
                 d.last_seen = now();
+                d.on_hub = on_hub;
                 d.hash != hash
             }
             None => true,
@@ -362,6 +481,8 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
     };
     // La huella que ya hemos pedido, para no pedir el mismo índice en cada latido.
     let mut asked = hash;
+    // Cuándo salió el último ping, para medir lo que tarda en volver.
+    let mut pinged: Option<Instant> = None;
     // shortcut: un índice de 30 MB por una wifi muy lenta puede tardar más que este plazo.
     let mut deadline = Instant::now() + DEAD_AFTER;
     loop {
@@ -390,6 +511,20 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
             _ = tokio::time::sleep_until(deadline) => break,
         };
         deadline = Instant::now() + DEAD_AFTER;
+        if let Some(c) = state
+            .lock()
+            .await
+            .conns
+            .get_mut(&name)
+            .filter(|c| c.id == id)
+        {
+            c.heard = Instant::now();
+            if matches!(incoming, Some(Ok(Message::Pong(_))))
+                && let Some(sent) = pinged.take()
+            {
+                c.latency_ms = Some(sent.elapsed().as_millis().try_into().unwrap_or(u32::MAX));
+            }
+        }
         let text = match incoming {
             Some(Ok(Message::Text(t))) => t,
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -412,6 +547,9 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
                     sending.finish(status, saved);
                 }
             }
+            Ok(AgentMsg::Answer { req_id, answer }) => {
+                ask::answered(&mut *state.lock().await, &req_id, &name, id, answer);
+            }
             Ok(AgentMsg::Direct { req_id, port, pin }) if pin.len() <= 64 => {
                 let mut hub = state.lock().await;
                 // Solo a quien se le preguntó, por la misma conexión.
@@ -424,10 +562,15 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
                     let _ = pending.reply.send((port, pin));
                 }
             }
-            Ok(AgentMsg::Beat { hash, inbox }) if hash.len() <= 64 => {
+            Ok(AgentMsg::Beat { hash, inbox, stats }) if hash.len() <= 64 => {
                 let mut hub = state.lock().await;
                 if let Some(c) = hub.conns.get_mut(&name).filter(|c| c.id == id) {
+                    let turned_on = inbox && !c.inbox;
                     c.inbox = inbox;
+                    c.stats = stats;
+                    if turned_on {
+                        queue::ready(&hub, None, Some(&name));
+                    }
                 }
                 let stale = match hub.devices.get_mut(&name) {
                     Some(d) => {
@@ -438,6 +581,14 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
                 };
                 need = stale && asked != hash;
                 asked = hash;
+                drop(hub);
+                // Con un índice por pedir no se mide: primero va la orden.
+                if !need {
+                    pinged = Some(Instant::now());
+                    if !send(&mut ws, Message::Ping(Default::default())).await {
+                        break;
+                    }
+                }
             }
             Ok(AgentMsg::Index { hash, shares }) if hash.len() <= 64 && valid(&shares) => {
                 let (gate, dir) = {
@@ -453,6 +604,7 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
                     hash,
                     last_seen: now(),
                     shares: Arc::new(shares),
+                    on_hub,
                 };
                 let n = name.clone();
                 let saved = tokio::task::spawn_blocking(move || {
@@ -494,9 +646,30 @@ async fn conn(state: Shared, mut ws: WebSocket, name: String, token: [u8; 32], i
     let mut hub = state.lock().await;
     // Lo que se le estaba mandando por esta conexión ya no va a llegar.
     hub.sending.retain(|_, s| s.conn_id != id);
+    hub.asking.retain(|_, a| a.conn_id != id);
+    hub.tunnels.retain(|_, t| t.conn_id != id);
     // Solo si seguimos siendo nosotros: una conexión vieja no debe apagar a la nueva.
-    if hub.conns.get(&name).is_some_and(|c| c.id == id) {
-        hub.conns.remove(&name);
+    if hub.conns.get(&name).is_none_or(|c| c.id != id) {
+        return;
+    }
+    hub.conns.remove(&name);
+    note(&mut hub, &name, false);
+    let (gate, dir) = (hub.save_gate.clone(), hub.dir.clone());
+    drop(hub);
+    // Para que tras reiniciar el hub se sepa cuándo se le vio por última vez.
+    let _saving = gate.lock().await;
+    let device = {
+        let mut hub = state.lock().await;
+        hub.devices.get_mut(&name).map(|d| {
+            d.last_seen = now();
+            d.clone()
+        })
+    };
+    if let Some(device) = device {
+        let saved = tokio::task::spawn_blocking(move || save(&dir, &name, &device)).await;
+        if let Ok(Err(e)) = saved {
+            eprintln!("last_seen: {e}");
+        }
     }
 }
 
@@ -640,6 +813,7 @@ fn page(template: &str) -> String {
     [
         ("{{lang}}", tr!("en", "es-ES")),
         ("{{search}}", tr!("Search files…", "Buscar archivos…")),
+        ("{{contents}}", tr!("In contents", "En el contenido")),
         ("{{logout}}", tr!("Sign out", "Salir")),
         ("{{password}}", tr!("Password", "Contraseña")),
         ("{{enter}}", tr!("Sign in", "Entrar")),
@@ -755,21 +929,75 @@ fn no_store<T: IntoResponse>(body: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
+fn view(hub: &Hub, name: &str, d: &Device) -> DeviceView {
+    let conn = hub.conns.get(name);
+    DeviceView {
+        name: name.to_owned(),
+        online: conn.is_some(),
+        inbox: conn.is_some_and(|c| c.inbox),
+        proto: conn.map_or(0, |c| c.proto),
+        last_seen: d.last_seen,
+        hash: d.hash.clone(),
+        shares: d.shares.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
+        on_hub: conn.map_or(d.on_hub, |c| c.on_hub),
+    }
+}
+
 async fn devices(State(state): State<Shared>) -> Response {
     let hub = state.lock().await;
     no_store(Json(
         hub.devices
             .iter()
-            .map(|(name, d)| DeviceView {
-                name: name.clone(),
-                online: hub.conns.contains_key(name),
-                inbox: hub.conns.get(name).is_some_and(|c| c.inbox),
-                last_seen: d.last_seen,
-                hash: d.hash.clone(),
-                shares: d.shares.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
-            })
+            .map(|(name, d)| view(&hub, name, d))
             .collect::<Vec<_>>(),
     ))
+}
+
+fn presence(conn: Option<&Conn>) -> Presence {
+    match conn {
+        None => Presence::Off,
+        Some(c) if c.heard.elapsed() > SILENT_AFTER => Presence::Silent,
+        Some(c) if c.info.is_none() => Presence::Old,
+        Some(_) => Presence::Online,
+    }
+}
+
+async fn status(State(state): State<Shared>) -> Response {
+    let (home, mut status) = {
+        let hub = state.lock().await;
+        let since = now().saturating_sub(HISTORY_LIFE);
+        let devices = hub
+            .devices
+            .iter()
+            .map(|(name, d)| {
+                let conn = hub.conns.get(name);
+                DeviceStatus {
+                    device: view(&hub, name, d),
+                    state: presence(conn),
+                    info: conn.and_then(|c| c.info.clone()),
+                    stats: conn.and_then(|c| c.stats.clone()),
+                    latency_ms: conn.and_then(|c| c.latency_ms),
+                    history: hub.history.get(name).map_or_else(Vec::new, |h| {
+                        h.iter().copied().filter(|h| h.0 >= since).collect()
+                    }),
+                }
+            })
+            .collect();
+        let this = HubStatus {
+            version: env!("CARGO_PKG_VERSION").into(),
+            uptime: hub.started.elapsed().as_secs(),
+            free: None,
+            transfers: download::MAX_DOWNLOADS - hub.slots.available_permits()
+                + (send::MAX_SENDS - hub.send_slots.available_permits()),
+        };
+        (hub.home.clone(), Status { hub: this, devices })
+    };
+    status.hub.free =
+        tokio::task::spawn_blocking(move || rede_core::incoming::free_space(&home).ok())
+            .await
+            .ok()
+            .flatten();
+    no_store(Json(status))
 }
 
 async fn files(State(state): State<Shared>, UrlPath(device): UrlPath<String>) -> Response {
@@ -857,6 +1085,7 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
     // Lo que ve el usuario va detrás de la contraseña.
     let web = Router::new()
         .route(protocol::DEVICES_PATH, get(devices))
+        .route(protocol::STATUS_PATH, get(status))
         .route(&format!("{}/{{device}}", protocol::FILES_PATH), get(files))
         .route(
             &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DOWNLOAD_PATH),
@@ -867,8 +1096,29 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
             post(send::send),
         )
         .route(
+            &format!("{}/{{device}}/{{name}}", protocol::RESUME_PATH),
+            post(send::resume),
+        )
+        .route(
+            &format!("{}/{{key}}", protocol::QUEUE_PATH),
+            post(queue::add).layer(DefaultBodyLimit::max(2 << 20)),
+        )
+        .route(
             &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::DIRECT_PATH),
             post(direct::direct),
+        )
+        .route(
+            &format!("{}/{{device}}/{{share}}/{{*path}}", protocol::HASH_PATH),
+            get(ask::hash),
+        )
+        .route(
+            &format!("{}/{{device}}", protocol::OFFER_PATH),
+            post(ask::offer).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(protocol::SEARCH_PATH, get(ask::search))
+        .route(
+            &format!("{}/{{device}}", protocol::BRIEFCASE_PATH),
+            post(briefcase::open),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
     Router::new()
@@ -935,12 +1185,28 @@ fn router(state: Shared, port: u16, names: Vec<String>) -> Router {
         .route(protocol::AGENT_PATH, get(agent_ws))
         .route(protocol::PAIR_PATH, get(pair::pair))
         .route(
+            &format!("{}/{{req_id}}", protocol::AGENT_BRIEFCASE_PATH),
+            get(briefcase::take).post(briefcase::answer),
+        )
+        .route(
             &format!("{}/{{req_id}}", protocol::INBOX_PATH),
             get(send::inbox),
         )
         .route(
             &format!("{}/{{req_id}}", protocol::UPLOAD_PATH),
             post(download::upload),
+        )
+        .route(
+            &format!("{}/{{key}}", protocol::QUEUE_PATH),
+            delete(queue::remove),
+        )
+        .route(
+            &format!("{}/{{device}}", protocol::AGENT_OFFER_PATH),
+            post(queue::offer).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            &format!("{}/{{device}}/{{name}}", protocol::AGENT_SEND_PATH),
+            post(queue::send),
         )
         .route(
             protocol::JOIN_PATH,
@@ -1355,6 +1621,8 @@ pub(crate) mod testutil {
                 hash: hash.into(),
                 inbox: false,
                 direct: false,
+                proto: 0,
+                info: None,
             },
         )
         .await;
@@ -1423,6 +1691,7 @@ mod tests {
                 &AgentMsg::Beat {
                     hash: "h2".into(),
                     inbox: false,
+                    stats: None,
                 },
             )
             .await;
@@ -1537,6 +1806,7 @@ mod tests {
                 hash: "h1".into(),
                 last_seen: 1,
                 shares: Shares::new().into(),
+                on_hub: false,
             };
             let dir = t.path().join("devices");
             std::fs::create_dir_all(&dir).unwrap();
@@ -1969,6 +2239,81 @@ mod tests {
     }
 
     #[test]
+    fn estado_del_monitor() {
+        run(async {
+            let t = tempfile::tempdir().unwrap();
+            let (state, port) = start(t.path()).await;
+            let cookie = cookie(&state, port).await;
+            let token = pair(&state, "mac").await;
+            let mut c = ws(port, Some(&token)).await.unwrap();
+            hello(&mut c, "h1").await;
+            expect_need_index(&mut c).await;
+            say(&mut c, &index("a.txt")).await;
+            until(&state, |h| h.devices.contains_key("mac")).await;
+            let res = http(port, "GET", "/api/status", &cookie, "").await;
+            assert!(res.contains(r#""on_hub":true"#), "{res}");
+            assert!(res.contains(r#""state":"old""#), "{res}");
+            drop(c);
+            until(&state, |h| h.conns.is_empty()).await;
+
+            let mut c = ws(port, Some(&token)).await.unwrap();
+            let info = AgentInfo {
+                version: "x".repeat(500),
+                os: "li\u{1b}nux".into(),
+                arch: "arm".into(),
+            };
+            say(
+                &mut c,
+                &AgentMsg::Hello {
+                    hash: "h1".into(),
+                    inbox: false,
+                    direct: false,
+                    proto: 0,
+                    info: Some(info),
+                },
+            )
+            .await;
+            until(&state, |h| h.conns.contains_key("mac")).await;
+            {
+                let hub = state.lock().await;
+                let info = hub.conns["mac"].info.as_ref().unwrap();
+                assert_eq!(info.version.len(), MAX_TEXT);
+                assert_eq!(info.os, "linux");
+                let seen: Vec<bool> = hub.history["mac"].iter().map(|h| h.1).collect();
+                assert_eq!(seen, [true, false, true]);
+            }
+            let res = http(port, "GET", "/api/status", &cookie, "").await;
+            assert!(res.contains(r#""state":"online""#), "{res}");
+            // Desconectar deja `last_seen` en disco, no solo al cambiar el índice.
+            let saved = t.path().join("devices/mac.json");
+            let mut old: Device = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+            old.last_seen = 1;
+            save(&t.path().join("devices"), "mac", &old).unwrap();
+            drop(c);
+            until(&state, |h| h.conns.is_empty()).await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let d: Device =
+                        serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+                    if d.last_seen > 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("no ha guardado last_seen");
+            let res = http(port, "GET", "/api/status", &cookie, "").await;
+            assert!(res.contains(r#""state":"off""#), "{res}");
+            assert!(
+                http(port, "GET", "/api/status", "", "")
+                    .await
+                    .starts_with("http/1.1 401")
+            );
+        });
+    }
+
+    #[test]
     fn una_direccion_no_llena_el_hub() {
         run(async {
             let t = tempfile::tempdir().unwrap();
@@ -2019,5 +2364,9 @@ mod same_machine_tests {
             assert!(super::same_machine(own.parse().unwrap()), "{own}");
         }
         assert!(!super::same_machine("203.0.113.7".parse().unwrap()));
+        // La IP de este equipo en la red local también es este equipo.
+        for ip in rede_core::config::local_ipv4s() {
+            assert!(super::same_machine(ip.into()), "{ip}");
+        }
     }
 }

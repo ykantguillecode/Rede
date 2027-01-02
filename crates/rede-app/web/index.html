@@ -70,6 +70,7 @@
     <div id="navegacion" hidden>
       <div class="herramientas">
         <div class="buscador"><input id="q" type="search" autocomplete="off" spellcheck="false"></div>
+        <label class="casilla"><input type="checkbox" id="en-contenido"> <span data-i18n="inContents">In contents</span></label>
         <div class="acciones">
           <button id="enviar" class="primario" data-i18n="sendFiles" hidden>Send files…</button>
           <button id="enviar-carpeta" data-i18n="sendFolder" hidden>Send folder…</button>
@@ -208,6 +209,8 @@
         <label class="casilla"><input type="radio" name="idioma" value="es"> <span lang="es-ES">Español (España)</span></label>
       </fieldset>
       <p class="ayuda" data-i18n="languageHint"></p>
+      <label class="casilla"><input type="checkbox" id="trozos"> <span data-i18n="parts"></span></label>
+      <p class="ayuda" data-i18n="partsHint"></p>
       <fieldset>
         <legend data-i18n="appearance">Appearance</legend>
         <label class="casilla"><input type="radio" name="tema" value="system"> <span data-i18n="themeSystem"></span></label>
@@ -248,6 +251,16 @@
         <pre id="ts-orden"></pre>
       </details>
     </section>
+
+    <section>
+      <div class="cabecera">
+        <h2 data-i18n="desktopTitle">Desktop integration</h2>
+        <button id="abrir-panel" class="plano" data-i18n="openPanel">Open panel</button>
+      </div>
+      <p class="ayuda" data-i18n="desktopHint"></p>
+      <ul id="integraciones" class="filas"></ul>
+      <p id="integraciones-nota" class="ayuda"></p>
+    </section>
   </main>
 
   <main id="principal" class="pagina" hidden>
@@ -265,6 +278,37 @@
       </div>
       <p id="bandeja-estado" class="ayuda"></p>
       <button id="bandeja-abrir" class="plano" data-i18n="openFolder" hidden>Open folder</button>
+
+      <div class="cabecera">
+        <h2 data-i18n="indexTitle">Search inside files</h2>
+        <button id="indice-boton" data-i18n="turnOn">Turn on</button>
+      </div>
+      <p class="ayuda" data-i18n="indexHint"></p>
+
+      <div class="cabecera">
+        <h2 data-i18n="bcTitle">Briefcases</h2>
+      </div>
+      <p class="ayuda" data-i18n="bcHint"></p>
+      <ul id="maletines" class="filas"></ul>
+      <div id="maletin-plan" hidden>
+        <ul id="maletin-lineas" class="filas"></ul>
+        <label id="maletin-muchos-caja" class="casilla" hidden><input type="checkbox" id="maletin-muchos"> <span data-i18n="bcMass"></span></label>
+        <div class="acciones-fila">
+          <button id="maletin-si" class="primario" data-i18n="bcApply">Apply</button>
+          <button id="maletin-no" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+      <details>
+        <summary data-i18n="bcNew">New briefcase</summary>
+        <form id="maletin-nuevo">
+          <label for="m-equipo" data-i18n="bcDevice">Other device</label>
+          <input id="m-equipo" name="equipo" required autocomplete="off" spellcheck="false">
+          <label for="m-codigo" data-i18n="bcCode">Code (only on the second device)</label>
+          <input id="m-codigo" name="codigo" autocomplete="off" spellcheck="false" pattern="[0-9a-f]{32}">
+          <button type="submit" data-i18n="bcChoose">Choose folder…</button>
+        </form>
+        <p id="maletin-codigo" class="codigo" hidden></p>
+      </details>
     </section>
 
     <section>
@@ -333,6 +377,31 @@
   </div>
 
   <section id="traslados" data-i18n-label="transfers" hidden></section>
+
+  <div id="pedido" role="dialog" aria-modal="true" hidden>
+    <div class="pedido-caja">
+      <section id="pedido-enviar" hidden>
+        <h2 data-i18n="askSend">Send with Rede</h2>
+        <ul id="pedido-enviar-lista" class="filas"></ul>
+        <label for="pedido-equipo" data-i18n="sendTarget">Send to</label>
+        <select id="pedido-equipo"></select>
+        <p id="pedido-sesion" class="ayuda" data-i18n="askSignIn" hidden></p>
+        <div class="acciones-fila">
+          <button id="pedido-si" class="primario" data-i18n="confirm">Confirm</button>
+          <button id="pedido-no" data-i18n="cancel">Cancel</button>
+        </div>
+      </section>
+      <section id="pedido-compartir" hidden>
+        <h2 data-i18n="askShare">Share in Rede</h2>
+        <p class="ayuda" data-i18n="askShareHint"></p>
+        <ul id="pedido-compartir-lista" class="filas"></ul>
+        <div class="acciones-fila">
+          <button id="pedido-compartir-si" class="primario" data-i18n="confirm">Confirm</button>
+          <button id="pedido-compartir-no" data-i18n="cancel">Cancel</button>
+        </div>
+      </section>
+    </div>
+  </div>
 
   <div id="visor" role="dialog" aria-modal="true" aria-labelledby="visor-nombre" hidden>
     <div class="visor-barra">

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Rede</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body class="panel">
+  <p id="aviso-panel" class="ayuda" role="status" aria-live="polite"></p>
+
+  <h2 data-i18n="devicesTitle">Devices</h2>
+  <p id="sin-sesion" class="ayuda" hidden><span data-i18n="panelSignIn"></span></p>
+  <p class="ayuda" data-i18n="panelDrop"></p>
+  <ul id="equipos" class="filas"></ul>
+
+  <h2 data-i18n="transfers">Transfers</h2>
+  <div id="transferencias"></div>
+  <ul id="cola" class="filas"></ul>
+
+  <p id="zona-compartir" class="zona" data-i18n="panelShare"></p>
+  <button id="abrir" class="primario" data-i18n="openRede">Open Rede</button>
+
+  <script src="i18n.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>

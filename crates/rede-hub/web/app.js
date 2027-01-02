@@ -6,7 +6,10 @@
   var player = document.getElementById('player');
   var msg = document.getElementById('msg');
   var box = document.getElementById('q');
+  var contents = document.getElementById('contents');
+  var asked = 0; // la última búsqueda pedida: una respuesta vieja no pisa a una nueva
   var devices = [];
+  var hubInfo = null;
   var files = Object.create(null); // equipo -> { carpeta: [ {path,size,mtime} ] }
   var MEDIA = /\.(mp4|m4v|mov|webm|mp3|m4a|aac|wav|ogg|oga|opus|flac|jpe?g|png|gif|webp)$/i;
   var SHOW_MAX = 200;
@@ -39,8 +42,23 @@
     return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
   }
   function when(d) {
+    if (d.state === 'silent') return tr('no recent contact', 'sin contacto reciente');
+    if (d.state === 'old') return tr('online (old agent)', 'conectado (agente antiguo)');
     if (d.online) return tr('online', 'conectado');
     return d.last_seen ? tr('seen ', 'visto ') + new Date(d.last_seen * 1000).toLocaleString(ES ? 'es-ES' : 'en') : tr('no data', 'sin datos');
+  }
+  function span(s) { var m = Math.floor(s / 60); return Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; }
+  // Las cifras del monitor de un equipo; los textos del agente entran como texto, igual que todo.
+  function figures(d) {
+    var out = [], i = d.info, s = d.stats;
+    if (i) out.push(i.version + ' · ' + i.os + ' ' + i.arch);
+    if (d.latency_ms !== null) out.push(d.latency_ms + ' ms');
+    if (s) {
+      if (s.free_inbox !== null) out.push(size(s.free_inbox) + tr(' free in inbox', ' libres en la bandeja'));
+      out.push(tr('running for ', 'en marcha ') + span(s.uptime));
+      if (s.queued) out.push(s.queued + tr(' queued', ' en cola'));
+    }
+    return out.join(' · ');
   }
   // Para buscar: sin tildes ni mayúsculas, y NFC y NFD (macOS) quedan iguales.
   function fold(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
@@ -55,7 +73,9 @@
     return api('/api/files/' + enc(dev)).then(function (f) { files[dev] = f; return f; });
   }
   function loadDevices() {
-    return api('/api/devices').then(function (list) {
+    return api('/api/status').then(function (status) {
+      var list = status.devices;
+      hubInfo = status.hub;
       list.forEach(function (d) {
         var old = devices.filter(function (o) { return o.name === d.name; })[0];
         if (old && old.hash !== d.hash) delete files[d.name];
@@ -112,12 +132,19 @@
     crumbsFor([]);
     clear(main);
     if (!devices.length) main.appendChild(el('p', '', tr('No devices yet. On the hub: rede invite', 'Aún no hay equipos. En el hub: rede invite')));
-    devices.forEach(function (d) {
+    if (hubInfo) {
+      var free = hubInfo.free === null ? '' : ' · ' + size(hubInfo.free) + tr(' free', ' libres');
+      main.appendChild(el('p', 'meta', 'Hub ' + hubInfo.version + ' · ' + tr('running for ', 'en marcha ') + span(hubInfo.uptime) + free + ' · ' + hubInfo.transfers + tr(' transfers', ' traslados')));
+    }
+    // El equipo que además es el hub va el primero, como uno solo.
+    var central = devices.filter(function (d) { return d.on_hub; })[0];
+    var ordered = central ? [central].concat(devices.filter(function (d) { return d !== central; })) : devices;
+    ordered.forEach(function (d) {
       var n = Object.keys(d.shares).reduce(function (t, k) { return t + d.shares[k]; }, 0);
       var row = el('a', 'row' + (d.online ? '' : ' off'));
       row.href = hash([d.name]);
       row.appendChild(el('span', 'dot'));
-      row.appendChild(el('span', 'name', d.name));
+      row.appendChild(el('span', 'name', d.name + (d === central ? ' (hub)' : '')));
       row.appendChild(el('span', 'meta', n + tr(' files · ', ' archivos · ') + when(d)));
       main.appendChild(row);
     });
@@ -173,6 +200,13 @@
     crumbsFor([dev]);
     clear(main);
     if (!d) { main.appendChild(el('p', '', tr('That device does not exist.', 'Ese equipo no existe.'))); return; }
+    var text = figures(d);
+    if (text) main.appendChild(el('p', 'meta', text));
+    if (d.history.length) {
+      main.appendChild(el('p', 'meta', tr('Last 24 hours: ', 'Últimas 24 horas: ') + d.history.slice(-6).map(function (h) {
+        return new Date(h[0] * 1000).toLocaleTimeString(ES ? 'es-ES' : 'en') + ' ' + (h[1] ? tr('online', 'conectado') : tr('offline', 'apagado'));
+      }).join(', ')));
+    }
     if (d.inbox) main.appendChild(sendBox(dev));
     Object.keys(d.shares).sort().forEach(function (share) {
       var row = el('a', 'row' + (d.online ? '' : ' off'));
@@ -236,11 +270,29 @@
     });
   }
 
+  function searchContents(q) {
+    crumbsFor([]);
+    var mine = ++asked;
+    return api('/api/search?q=' + enc(q)).then(function (found) {
+      if (mine !== asked) return;
+      clear(main);
+      found.hits.forEach(function (h) {
+        var row = fileRow(h.device, h.share, h.path, h.path, h.size);
+        row.insertBefore(el('span', 'meta', h.device + ' · ' + h.share), row.children[1]);
+        main.appendChild(row);
+      });
+      if (!found.hits.length) main.appendChild(el('p', '', tr('Nothing found.', 'Nada encontrado.')));
+      if (found.skipped.length) main.appendChild(el('p', 'meta', tr('Not searched (off, old or not indexing): ', 'Sin mirar (apagados, antiguos o sin índice): ') + found.skipped.join(', ')));
+    });
+  }
+
   function route() {
     say('');
     var q = box.value.trim();
     var work;
-    if (q.length >= 2) work = search(q);
+    asked++;
+    if (q.length >= 2 && contents.checked) work = searchContents(q);
+    else if (q.length >= 2) work = search(q);
     else {
       var p = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
       if (!p.length) work = Promise.resolve(viewDevices());
@@ -252,6 +304,7 @@
 
   var timer;
   box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(route, 200); });
+  contents.addEventListener('change', route);
   window.addEventListener('hashchange', function () { box.value = ''; route(); });
   // Cada 30 s se refresca quién está conectado, sin tocar lo que se está mirando si hay búsqueda.
   setInterval(function () {

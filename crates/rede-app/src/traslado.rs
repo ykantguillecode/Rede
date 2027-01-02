@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tauri::ipc::Channel;
 
@@ -23,6 +23,8 @@ pub struct Cuenta {
     conexiones: AtomicUsize,
     /// Cuántos han venido sin pasar por el hub.
     directas: AtomicUsize,
+    /// Bajados sin poder comparar la huella.
+    sin_comprobar: AtomicUsize,
     /// No se ha podido llegar al otro equipo: el resto de la operación va por el hub.
     sin_directo: AtomicBool,
     nombre: Mutex<String>,
@@ -41,13 +43,33 @@ pub struct Avance {
     nombre: String,
 }
 
+/// Las que están en marcha, para el panel: no recibe los avisos de la ventana que las lanzó.
+static ACTIVAS: Mutex<Vec<Weak<Cuenta>>> = Mutex::new(Vec::new());
+
+#[tauri::command]
+pub fn transferencias() -> Vec<Avance> {
+    let Ok(mut list) = ACTIVAS.lock() else {
+        return Vec::new();
+    };
+    list.retain(|c| c.strong_count() > 0);
+    list.iter()
+        .filter_map(Weak::upgrade)
+        .map(|c| c.foto())
+        .collect()
+}
+
 impl Cuenta {
     pub fn new(archivos: usize, total: u64) -> Arc<Self> {
-        Arc::new(Cuenta {
+        let cuenta = Arc::new(Cuenta {
             archivos,
             total: total.into(),
             ..Cuenta::default()
-        })
+        });
+        if let Ok(mut list) = ACTIVAS.lock() {
+            list.retain(|c| c.strong_count() > 0);
+            list.push(Arc::downgrade(&cuenta));
+        }
+        cuenta
     }
 
     fn foto(&self) -> Avance {
@@ -82,6 +104,14 @@ impl Cuenta {
 
     pub fn directa(&self) {
         self.directas.fetch_add(1, Relaxed);
+    }
+
+    pub fn sin_comprobar(&self) {
+        self.sin_comprobar.fetch_add(1, Relaxed);
+    }
+
+    pub fn cuantos_sin_comprobar(&self) -> usize {
+        self.sin_comprobar.load(Relaxed)
     }
 
     /// Un archivo que ya estaba: cuenta como hecho sin haber movido nada.

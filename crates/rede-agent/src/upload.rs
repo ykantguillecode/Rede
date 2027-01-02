@@ -1,15 +1,15 @@
 //! Atiende un "mándame este archivo" del hub: comprueba que se puede y lo sube en streaming.
 
+use crate::hash;
 use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::body::Frame;
-use hyper_util::rt::TokioIo;
 use rede_core::config::Config;
 use rede_core::path::safe_open;
 use rede_core::protocol::Fetch;
-use rede_core::protocol::{STATUS_HEADER, UPLOAD_PATH};
+use rede_core::protocol::{HASH_HEADER, STATUS_HEADER, UPLOAD_PATH};
 use rede_core::tr;
 use std::error::Error;
 use std::fs::File;
@@ -59,7 +59,7 @@ fn parse_range(header: Option<&str>, size: u64) -> Range {
 }
 
 /// Etiqueta de esta versión del archivo: cambia si se reescribe o se sustituye por otro.
-fn etag(meta: &std::fs::Metadata) -> String {
+pub(crate) fn etag(meta: &std::fs::Metadata) -> String {
     let modified = meta
         .modified()
         .ok()
@@ -72,6 +72,35 @@ fn etag(meta: &std::fs::Metadata) -> String {
     #[cfg(windows)]
     let file = std::os::windows::fs::MetadataExt::creation_time(meta);
     format!("\"{:x}-{modified:x}-{file:x}\"", meta.len())
+}
+
+/// Hasta este tamaño la huella viaja con el propio archivo.
+const INLINE_HASH: u64 = 1 << 20;
+
+/// La huella de un archivo pequeño que se va a mandar entero. Se lee dos veces (aquí y al
+/// mandarlo), a trozos; si cambia entre medias, quien lo baja ve que no cuadra y repite.
+fn small_hash(answer: &mut Answer) -> Option<String> {
+    let whole = answer.status == 200;
+    let (file, len) = answer.file.as_mut()?;
+    if !whole || *len > INLINE_HASH {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let read = hash::feed(&mut hasher, file, *len, || true);
+    // En Windows leer por posición mueve el cursor.
+    file.seek(SeekFrom::Start(0)).ok()?;
+    read.ok()?;
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// La huella, y después se vuelve a mirar: si mientras se leía ha dejado de compartirse, 404.
+pub(crate) fn hashed(answer: &mut Answer, still_shared: &StillShared) -> Option<String> {
+    let hash = small_hash(answer);
+    if answer.file.is_some() && !still_shared() {
+        *answer = Answer::refused(404, None);
+        return None;
+    }
+    hash
 }
 
 pub(crate) struct Answer {
@@ -92,7 +121,12 @@ pub(crate) fn ready(home: PathBuf, user_home: PathBuf, fetch: &Fetch) -> (Answer
 }
 
 /// La misma carpeta con el mismo nombre: reutilizar el nombre para otra también corta.
-fn watcher(home: PathBuf, user_home: PathBuf, share: String, root: Option<PathBuf>) -> StillShared {
+pub(crate) fn watcher(
+    home: PathBuf,
+    user_home: PathBuf,
+    share: String,
+    root: Option<PathBuf>,
+) -> StillShared {
     Arc::new(move || {
         Config::load(&home, &user_home).is_ok_and(|c| c.shares.get(&share) == root.as_ref())
     })
@@ -110,7 +144,7 @@ impl Answer {
 }
 
 /// La respuesta al pedido y la carpeta de la que sale, para vigilar que siga compartida.
-fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<PathBuf>) {
+pub(crate) fn prepare(home: &Path, user_home: &Path, fetch: &Fetch) -> (Answer, Option<PathBuf>) {
     let refuse = |status, content_range| (Answer::refused(status, content_range), None);
     // Se lee la config de ahora, no el índice: así `unshare` corta al momento.
     let config = match Config::load(home, user_home) {
@@ -229,16 +263,18 @@ async fn send(
     let uri = format!("{UPLOAD_PATH}/{}", fetch.req_id);
     let share = fetch.share.clone();
     let (h, u) = (home.clone(), user_home.clone());
-    let (answer, root) = tokio::task::spawn_blocking(move || {
+    let (answer, still_shared, hash) = tokio::task::spawn_blocking(move || {
         // Si ya hay demasiadas subidas, ni se abre el archivo: el hub recibe un 503.
-        if has_room {
+        let (mut answer, root) = if has_room {
             prepare(&h, &u, &fetch)
         } else {
             (Answer::refused(503, None), None)
-        }
+        };
+        let still_shared = watcher(h, u, share, root);
+        let hash = hashed(&mut answer, &still_shared);
+        (answer, still_shared, hash)
     })
     .await?;
-    let still_shared = watcher(home, user_home, share, root);
     let length = answer.file.as_ref().map_or(0, |(_, len)| *len);
     let mut request = hyper::Request::post(uri)
         .header("host", host)
@@ -251,14 +287,14 @@ async fn send(
     if let Some(range) = &answer.content_range {
         request = request.header("content-range", range);
     }
-    let request = request.body(body_of(answer.file, still_shared))?;
-    // shortcut: si el hub desaparece sin cerrar, la escritura espera al timeout de TCP.
-    let (tcp, _) = crate::tls::connect(host, Some(pin)).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    tokio::select! {
-        response = sender.send_request(request) => { response?; }
-        closed = connection => { closed?; }
+    if let Some(hash) = &hash {
+        request = request.header(HASH_HEADER, hash);
     }
+    let body = body_of(answer.file, still_shared).map_err(Into::into);
+    let request = request.body(body.boxed_unsync())?;
+    // shortcut: si el hub desaparece sin cerrar, la escritura espera al timeout de TCP.
+    // La respuesta (204, sin cuerpo) llega cuando el hub ya no quiere más.
+    crate::pool::send(host, pin, request).await?;
     Ok(())
 }
 

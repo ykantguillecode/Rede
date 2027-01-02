@@ -1,0 +1,19 @@
+[package]
+name = "rede-index"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+
+[dependencies]
+rede-core = { path = "../rede-core" }
+sha2 = "0.10.9"
+# Solo en el proceso hijo: docx y odt (zip + XML) y PDF.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = "0.43"
+pdf-extract = "0.12"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

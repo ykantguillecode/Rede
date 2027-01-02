@@ -2,10 +2,10 @@
 resolver = "3"
 members = ["crates/*"]
 # La app gráfica (rede-app) queda fuera de `cargo build`/`test` a secas: tarda bastante más en compilar.
-default-members = ["crates/rede", "crates/rede-agent", "crates/rede-core", "crates/rede-hub"]
+default-members = ["crates/rede", "crates/rede-agent", "crates/rede-core", "crates/rede-hub", "crates/rede-index"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.10.0"
 license = "GPL-3.0-or-later"
 
 # Sin esto, los tests que comprueban contraseñas tardarían segundos cada uno.

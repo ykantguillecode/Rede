@@ -124,7 +124,7 @@ Se desarrolla en el Linux y el hub se muda a la Pi más adelante.
 
 ## Notas para fases futuras (de las revisiones de seguridad)
 
-- `last_seen` solo se persiste cuando cambia el índice. El índice vive en `~/.rede/devices/<equipo>.json`
+- `last_seen` se persiste cuando cambia el índice y, desde 0.6.0, al desconectar el agente. El índice vive en `~/.rede/devices/<equipo>.json`
   (el `hub.json` de la fase 1 ya no se usa).
 - El `POST /upload` del agente usa `hyper` directamente (ya venía con axum), no `reqwest`.
 - Fase 6 hecha: el hub solo habla HTTPS (sin HTTP en claro). `hub-key.pem` (0600) y `hub-cert.pem` se crean al primer
@@ -262,11 +262,73 @@ Medido en localhost con `cargo test --release -p rede --test descarga banco -- -
 - **Bajada directa** (desde 16 MiB, solo la app): `POST /api/direct/…` → el agente abre unos segundos un puerto
   en la IP con la que habla con el hub, con TLS y huella que la app fija y un pedido de un solo uso. Es el único
   momento en que un agente escucha. Si falla, va por el hub. No la ofrece el agente de Windows.
-- Descartado con motivo: varios rangos por archivo (un flujo ya llena una LAN; en el banco casi no mejora),
+- Descartado con motivo: varios rangos por archivo por defecto (ver 0.8.0, abajo: están, pero apagados),
   HTTP/2 (todo por una sola conexión TCP) y QUIC (entre redes ya está Tailscale).
 - Asistente paso a paso en el primer arranque.
 - Sin probar: la bajada directa y el rendimiento entre dos máquinas reales, la Raspberry, Wi-Fi, Tailscale,
   Big Sur, Windows y los diálogos de elegir carpetas.
+
+## Integridad y subidas reanudables (0.4.0, hecho)
+
+Detalle en `PLAN-0.4.md`. Un envío cortado sigue por donde iba y cada archivo enviado o bajado desde la app se
+comprueba con su huella BLAKE3 (un resumen de 32 bytes: si cambia un byte, cambia entera). Para verlo:
+`cargo test -p rede --test reanuda`.
+
+Dos diferencias con el plan:
+
+- Al reanudar, quien recibe calcula la huella al final, leyendo el archivo del disco, y no antes de seguir:
+  antes pararía el envío más de lo que el hub aguarda.
+- Una bajada solo se repite una vez: si el archivo sigue cambiando, se queda «sin comprobar».
+
+Para que los archivos pequeños no vayan más lentos que en 0.3.0 (medido con `banco`):
+
+- Hasta 1 MiB, la huella viaja con el propio archivo (`x-rede-blake3`) y no se pregunta aparte.
+- Hasta 8 MiB, si quien recibe ya contestó a una oferta, se envía sin preguntar antes; tras un corte sí.
+- Las conexiones TLS reanudan la sesión anterior (se ahorran el certificado). Hay una configuración por huella,
+  nunca compartida: al reanudar no se vuelve a mirar la huella.
+
+Sin comprobar: el flujo de CI en GitHub y la compilación en Windows y macOS.
+
+## Cola de envío (0.5.0, hecho)
+
+Detalle en `PLAN-0.4.md`. Si el otro equipo está apagado, `rede send` y la app apuntan el envío y el agente de
+este equipo lo manda cuando aquel aparece (`rede outbox` para verlos o cancelarlos). Se guarda la ruta, no una
+copia. Los dos tienen que coincidir encendidos alguna vez. Desde el navegador no hay cola. Para verlo:
+`cargo test -p rede --test cola`. Sin probar entre dos máquinas reales ni la lista «En espera» en la ventana.
+
+## Monitor de estado (0.6.0, hecho)
+
+Detalle en `PLAN-0.4.md`. El mapa de la app y la web muestran versión, sistema, latencia, espacio libre, cola y
+los cambios de las últimas 24 h de cada equipo; el equipo que además es el hub sale una sola vez, en el centro
+(se sabe por la IP de su conexión, nunca por el nombre). `GET /api/status` da lo mismo en JSON y `rede status`
+(o `--json`) el estado del agente de este equipo. Para verlo: `cargo run -p rede -- status` con el agente en marcha. Sin probar a ojo en la
+ventana ni en el navegador, ni entre dos máquinas reales.
+
+## Velocidad (0.8.0, hecho)
+
+Detalle y tablas en `PLAN-0.4.md`. Las conexiones se reutilizan (500 archivos pequeños: de 2,22 s a 1,29 s) y los
+archivos grandes pueden bajar en varios trozos a la vez, apagado de fábrica porque en localhost no gana
+(512 MiB a disco: 983 MB/s con 1 trozo, 901 con 4). Para medirlo entre tus dos equipos:
+
+```bash
+rede bench <equipo> <carpeta/archivo>
+```
+
+## Búsqueda en el contenido (0.9.0, hecho)
+
+Detalle en `PLAN-0.4.md`. Con `rede index on` (o en los ajustes de la app) el agente indexa en segundo plano el texto
+de lo que comparte; `rede search <palabras>`, la casilla «En el contenido» de la app y de la web preguntan a los
+equipos encendidos. Apagado de fábrica; al apagarlo se borra el índice. Para verlo:
+
+```bash
+cargo test -p rede --test busca
+```
+
+## Maletines (0.10.0, hecho)
+
+Original en un equipo y copia en otro, igualadas al pulsar «Actualizar», que enseña antes qué va a pasar. Tres
+bandas por huella BLAKE3 contra el último manifiesto; conflicto: se guardan los dos; lo sustituido y lo borrado, a
+`~/.rede/trash` 30 días. Detalle en `docs/PLAN-0.4.md`. Sin probar entre dos máquinas, en Mac ni en Windows.
 
 ## Comparado con otros proyectos
 
@@ -274,5 +336,15 @@ Medido en localhost con `cargo test --release -p rede --test descarga banco -- -
   lado, uso desde el móvil sin instalar nada, contraseña más huella fijada, solo lectura con bandeja opcional.
   LocalSend, croc y magic-wormhole son para envíos puntuales; Syncthing copia carpetas en cada equipo; dufs,
   miniserve y copyparty sirven un solo ordenador.
-- **Lo que no tiene**: apps móviles, sincronización, envío con el receptor apagado, comprobación por hash,
+- **Lo que no tiene**: apps móviles, sincronización,
   conexión entre redes sin Tailscale.
+
+## Escritorio (0.7.0, hecho)
+
+Detalle en `PLAN-0.4.md`. «Enviar con Rede» y «Compartir en Rede» en el menú del gestor de archivos (se instalan
+desde Ajustes o con `rede integrate kde`), siempre confirmando en la ventana; panel pequeño en la bandeja y widget de
+Plasma.
+
+Revisión de seguridad de la cola (0.5.0), corregido: el identificador deja de valer aunque quien envía corte tras el
+último byte; quitar, olvidar o cambiar la contraseña cortan el envío en curso; se autoriza también el nombre; tres
+huellas distintas seguidas dejan el envío como fallido.

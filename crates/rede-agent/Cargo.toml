@@ -6,6 +6,8 @@ edition = "2024"
 
 [dependencies]
 rede-core = { path = "../rede-core" }
+rede-index = { path = "../rede-index" }
+blake3 = "1"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }

@@ -118,6 +118,47 @@ fn walk(root: &Path, rel: &str) -> io::Result<(PathBuf, Metadata)> {
     Ok((path, meta.expect("split siempre da al menos un trozo")))
 }
 
+/// La versión para escribir de `safe_open`, con sus mismos rechazos: devuelve el destino real de
+/// `rel` y crea las carpetas que falten. No crea el archivo: quien escribe lo hace en un temporal
+/// y lo renombra, así un enlace puesto después se sustituye y no se sigue.
+pub fn safe_create(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    let not_allowed = || {
+        denied(&tr!(
+            "symlink or file type not allowed",
+            "symlink o tipo de archivo no permitido"
+        ))
+    };
+    if !rel_ok(rel) || fs::canonicalize(root)? != root {
+        return Err(not_allowed());
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let last = parts.peek().is_none();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound && last => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(&path) {
+                    Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+                    _ => {}
+                }
+                fs::symlink_metadata(&path)?
+            }
+            Err(e) => return Err(e),
+        };
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) || hidden_or_link(&meta) {
+            return Err(not_allowed());
+        }
+        #[cfg(windows)]
+        if fs::canonicalize(&path)? != path {
+            return Err(not_allowed());
+        }
+    }
+    Ok(path)
+}
+
 /// Valida y abre. Devuelve el archivo ya abierto para no volver a resolver la ruta después.
 #[cfg(unix)]
 pub fn safe_open(root: &Path, rel: &str) -> io::Result<(File, Metadata)> {
@@ -226,6 +267,33 @@ mod tests {
         ] {
             assert_eq!(kind(&root, rel), ErrorKind::PermissionDenied, "{rel}");
         }
+    }
+
+    #[test]
+    fn safe_create_rechaza_lo_mismo_que_safe_open() {
+        let (t, root) = root();
+        let outside = t.path().canonicalize().unwrap().join("fuera");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("dir-fuera")).unwrap();
+        symlink(outside.join("x"), root.join("link")).unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        for rel in [
+            "",
+            "/etc/x",
+            "../x",
+            "a/../../x",
+            ".x",
+            "a/.x",
+            "a\\b",
+            "dir-fuera/x",
+            "link",
+            "dir",
+        ] {
+            assert!(safe_create(&root, rel).is_err(), "{rel:?}");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let new = safe_create(&root, "a/b/c.txt").unwrap();
+        assert!(new == root.join("a/b/c.txt") && root.join("a/b").is_dir() && !new.exists());
     }
 
     #[test]

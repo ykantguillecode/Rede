@@ -206,8 +206,12 @@ async fn answer(
     fetch.range = text(header::RANGE)
         .filter(|_| fetch.if_range.is_some() || !request.headers().contains_key(header::IF_RANGE));
     let (home, user_home) = (order.home.clone(), order.user_home.clone());
-    let Ok((ready, still_shared)) =
-        tokio::task::spawn_blocking(move || upload::ready(home, user_home, &fetch)).await
+    let Ok((ready, still_shared, hash)) = tokio::task::spawn_blocking(move || {
+        let (mut ready, still_shared) = upload::ready(home, user_home, &fetch);
+        let hash = upload::hashed(&mut ready, &still_shared);
+        (ready, still_shared, hash)
+    })
+    .await
     else {
         return nothing(StatusCode::INTERNAL_SERVER_ERROR);
     };
@@ -220,6 +224,9 @@ async fn answer(
     }
     if let Some(range) = &ready.content_range {
         response = response.header(header::CONTENT_RANGE, range);
+    }
+    if let Some(hash) = &hash {
+        response = response.header(rede_core::protocol::HASH_HEADER, hash);
     }
     let moved = order.moved.clone();
     let body = upload::body_of(ready.file, still_shared).map_frame(move |frame| {

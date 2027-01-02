@@ -68,3 +68,22 @@ impl Key {
 pub fn status_file(home: &Path) -> PathBuf {
     home.join("agent-status.txt")
 }
+
+/// Lo que el agente deja escrito para `rede status` (0600): así no hace falta abrir ningún puerto.
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+pub struct Report {
+    pub version: String,
+    pub hub: String,
+    pub connected: bool,
+    /// Cuándo arrancó el agente (segundos Unix).
+    pub started: u64,
+    pub shares: usize,
+    pub files: usize,
+    pub inbox: bool,
+    pub free_inbox: Option<u64>,
+    pub queued: u32,
+}
+
+pub fn report_file(home: &Path) -> PathBuf {
+    home.join("agent-status.json")
+}

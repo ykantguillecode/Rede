@@ -1,185 +1,16 @@
 //! Descargas de extremo a extremo: hub y agente de verdad, emparejados y con sesión de verdad.
 #![cfg(unix)]
 
+mod comun;
+
+use comun::*;
 use rede_core::config::Config;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
-
-struct World {
-    _t: tempfile::TempDir,
-    home: PathBuf,
-    user: PathBuf,
-    docs: PathBuf,
-    port: u16,
-    cookie: String,
-    stop: Option<oneshot::Sender<()>>,
-    hub: tokio::task::JoinHandle<()>,
-    agent: tokio::task::JoinHandle<std::io::Result<()>>,
-}
-
-/// Conexión TLS como la de un cliente que ya conoce la huella del hub.
-async fn tls(port: u16, home: &std::path::Path) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let pin = rede_hub::tls::pin(home).unwrap();
-    rede_agent::tls::connect(&format!("127.0.0.1:{port}"), Some(pin))
-        .await
-        .unwrap()
-        .0
-}
-
-async fn raw(port: u16, home: &std::path::Path, request: &str) -> Vec<u8> {
-    let mut s = tls(port, home).await;
-    s.write_all(request.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    timeout(Duration::from_secs(30), s.read_to_end(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
-    out
-}
-
-async fn open(
-    port: u16,
-    home: &std::path::Path,
-    method: &str,
-    path: &str,
-    extra: &str,
-) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let mut s = tls(port, home).await;
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
-    );
-    s.write_all(req.as_bytes()).await.unwrap();
-    s
-}
-
-/// (código, cabeceras en minúsculas, cuerpo)
-fn parse(out: Vec<u8>) -> (u16, String, Vec<u8>) {
-    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&out[..split]).to_lowercase();
-    (
-        head.split(' ').nth(1).unwrap().parse().unwrap(),
-        head,
-        out[split + 4..].to_vec(),
-    )
-}
-
-async fn world() -> World {
-    let t = tempfile::tempdir().unwrap();
-    let user = t.path().canonicalize().unwrap().join("user");
-    let docs = user.join("docs");
-    fs::create_dir_all(&docs).unwrap();
-    // El hub y el agente comparten carpeta, como cuando corren en el mismo equipo.
-    let home = user.join(".rede");
-    let mut cfg = Config::default();
-    cfg.add_share(&home, &user, &docs, None).unwrap();
-    cfg.save(&home).unwrap();
-
-    // Antes de arrancar el hub, que así lo lee al empezar.
-    rede_hub::auth::set_password(&home, "correcta-123").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let hub_home = home.clone();
-    let hub = tokio::spawn(async move {
-        rede_hub::serve_on(listener, hub_home, vec![], async {
-            let _ = stopped.await;
-        })
-        .await
-        .unwrap();
-    });
-
-    let code = rede_hub::auth::issue_code(&home).unwrap();
-    rede_agent::join(
-        &home,
-        &format!("127.0.0.1:{port}"),
-        Some("pc".into()),
-        &code,
-        |_| true,
-    )
-    .await
-    .unwrap();
-    let agent = tokio::spawn(rede_agent::run_in(home.clone(), user.clone()));
-
-    let body = "password=correcta-123";
-    let login = format!(
-        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
-         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let reply = String::from_utf8_lossy(&raw(port, &home, &login).await).to_lowercase();
-    let value = reply
-        .split("set-cookie: ")
-        .nth(1)
-        .expect("sin cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let cookie = format!("Cookie: {value}\r\n");
-
-    timeout(Duration::from_secs(10), async {
-        while !String::from_utf8_lossy(&raw_get(port, &home, "/api/devices", &cookie).await.2)
-            .contains(r#""online":true"#)
-        {
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("el agente no conectó");
-    World {
-        _t: t,
-        home,
-        user,
-        docs,
-        port,
-        cookie,
-        stop: Some(stop),
-        hub,
-        agent,
-    }
-}
-
-async fn raw_get(
-    port: u16,
-    home: &std::path::Path,
-    path: &str,
-    extra: &str,
-) -> (u16, String, Vec<u8>) {
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}\r\n"
-    );
-    parse(raw(port, home, &req).await)
-}
-
-impl World {
-    /// Una petición del navegador, ya con sesión.
-    async fn http(&self, method: &str, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
-        let extra = format!("{}{extra}", self.cookie);
-        let mut s = open(self.port, &self.home, method, path, &extra).await;
-        let mut out = Vec::new();
-        timeout(Duration::from_secs(30), s.read_to_end(&mut out))
-            .await
-            .unwrap()
-            .unwrap();
-        parse(out)
-    }
-
-    async fn start(&self, path: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
-        open(self.port, &self.home, "GET", path, &self.cookie).await
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        self.agent.abort();
-        self.hub.abort();
-    }
-}
 
 #[tokio::test]
 async fn descarga_entera_y_por_trozos() {
@@ -451,7 +282,7 @@ async fn la_app_entra_lista_y_descarga() {
     let got = web::download(&target, &cookie, &path, &to, |_| {})
         .await
         .unwrap();
-    assert_eq!(got, data.len() as u64);
+    assert_eq!((got.bytes, got.verified), (data.len() as u64, true));
     assert_eq!(fs::read(&to).unwrap(), data);
 
     // Al dejar de compartir, ni archivo ni restos.
@@ -569,7 +400,8 @@ async fn una_descarga_a_medias_sigue_por_donde_iba() {
     fs::write(&part, &data[..1_000_000]).unwrap();
     fs::write(&note, &etag).unwrap();
     let (got, started, copy) = fetch().await;
-    assert_eq!((got, started), (3_000_000, 1_000_000));
+    assert_eq!((got.bytes, started), (3_000_000, 1_000_000));
+    assert!(got.verified);
     assert_eq!(copy, data);
 
     // De otra versión: desde cero, sin mezclar.
@@ -685,6 +517,29 @@ async fn measure(threads: usize) {
         p.await.unwrap();
     }
     report("bajar 1 grande en 4 rangos (sin guardar)", BIG, 1, t);
+
+    // Como la app: escribiendo a disco y comprobando la huella, alternando 1, 2 y 4 trozos.
+    let url = "/dl/pc/docs/grande.bin";
+    web::same_file(&target, &cookie, url, &[], BIG)
+        .await
+        .unwrap();
+    let mut times = [const { Vec::new() }; 3];
+    for run in 0..5 {
+        for i in 0..3 {
+            let i = if run % 2 == 0 { i } else { 2 - i };
+            let to = out.path().join("trozos.bin");
+            let took = web::bench(&target, &cookie, url, BIG, [1, 2, 4][i], false, Some(&to));
+            times[i].push(took.await.unwrap());
+        }
+    }
+    for (ways, times) in [1, 2, 4].into_iter().zip(&mut times) {
+        times.sort();
+        let s = times[2].as_secs_f64();
+        println!(
+            "[{threads} hilos] a disco con huella, {ways} trozos, mediana: {s:.2} s · {:.0} MB/s",
+            BIG as f64 / 1e6 / s
+        );
+    }
 
     let small = (SMALL as u64) * (64 << 10);
     for width in [1usize, 3] {
@@ -935,4 +790,63 @@ async fn bajada_directa_del_agente_sin_pasar_por_el_hub() {
     assert!(read_all(s).await.len() < 256 << 20);
     let (status, ..) = parse(read_all(ask_agent(&late_addr, late_pin, &late_token).await).await);
     assert_eq!(status, 404);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn el_monitor_ve_al_agente_y_rede_status_tambien() {
+    use rede_core::protocol::{Presence, Status};
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    let path = rede_core::device::report_file(&w.home);
+    let report = timeout(Duration::from_secs(20), async {
+        loop {
+            let read: Option<rede_core::device::Report> = fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            if let Some(r) = read.filter(|r| r.connected) {
+                break r;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("el agente no deja su informe");
+    assert_eq!(report.shares, 1);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // El primer latido trae las cifras y provoca el ping que mide la latencia.
+    let device = timeout(Duration::from_secs(40), async {
+        loop {
+            let body = w.http("GET", "/api/status", "").await.2;
+            let mut status: Status = serde_json::from_slice(&body).unwrap();
+            if let Some(d) = status.devices.pop()
+                && d.stats.is_some()
+                && d.latency_ms.is_some()
+            {
+                break d;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("sin cifras del agente");
+    assert_eq!(device.state, Presence::Online);
+    assert!(device.device.on_hub);
+    assert_eq!(device.info.unwrap().os, std::env::consts::OS);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rede"))
+        .args(["status", "--json"])
+        .env("HOME", &w.user)
+        .env_remove("REDE_HOME")
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["paired"], true, "{json}");
+    assert_eq!(json["agent"]["connected"], true, "{json}");
+    // El agente de las pruebas no tiene el cerrojo hasta su primera vuelta de la cola.
+    assert_eq!(json["running"], true, "{json}");
 }

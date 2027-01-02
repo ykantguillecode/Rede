@@ -2,15 +2,22 @@
 //! y le manda la lista de archivos cuando el hub no la tiene.
 
 pub mod batch;
+pub mod briefcase;
 mod direct;
+mod hash;
 mod inbox;
+pub mod outbox;
 mod pair;
+mod pool;
 mod scan;
+mod search;
 pub mod tls;
 mod upload;
 pub mod web;
 
 pub use pair::{pair, pair_found};
+/// La orden oculta con la que el binario abre documentos para indexarlos.
+pub use rede_index::extract::{COMMAND as EXTRACT, child as extract};
 pub use scan::list_folder;
 
 use bytes::Bytes;
@@ -19,14 +26,14 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rede_core::auth::hex;
 use rede_core::config::{self, Config, validate_name, write_atomic};
-use rede_core::device::{self, Key};
+use rede_core::device::{self, Key, Report};
 use rede_core::discover::{self, Found, Kind};
-use rede_core::protocol::{self, AgentMsg, DEAD_AFTER, HubMsg, Shares};
+use rede_core::protocol::{self, AgentInfo, AgentMsg, AgentStats, DEAD_AFTER, HubMsg, Shares};
 use rede_core::tr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -53,16 +60,41 @@ struct Snapshot {
     shares: Arc<Shares>,
     /// ¿Se admiten archivos ahora mismo?
     inbox: bool,
+    free_inbox: Option<u64>,
+    /// Envíos en la cola de este equipo.
+    queued: u32,
 }
 
 impl Snapshot {
-    fn new(shares: Shares, inbox: bool) -> Self {
+    fn new(home: &Path, cfg: &Config) -> Self {
+        let shares = scan::scan(&cfg.shares);
+        let waiting = outbox::list(home)
+            .into_iter()
+            .filter(|i| i.state != outbox::State::Failed);
         Snapshot {
             hash: scan::index_hash(&shares),
             shares: Arc::new(shares),
-            inbox,
+            inbox: cfg.inbox.is_some(),
+            // En MiB enteros: el informe local no se reescribe por cada byte que cambie.
+            free_inbox: cfg
+                .inbox
+                .as_deref()
+                .and_then(|dir| rede_core::incoming::free_space(dir).ok())
+                .map(|free| free >> 20 << 20),
+            queued: waiting.count().try_into().unwrap_or(u32::MAX),
         }
     }
+}
+
+/// Cuándo arrancó el agente.
+fn started() -> (Instant, u64) {
+    static STARTED: OnceLock<(Instant, u64)> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        (Instant::now(), unix)
+    })
 }
 
 fn host_port(addr: &str) -> &str {
@@ -186,7 +218,7 @@ async fn request_token(host: &str, pin: [u8; 32], name: &str, code: &str) -> io:
 
 fn snapshot(home: &Path, user_home: &Path) -> io::Result<Snapshot> {
     let cfg = Config::load(home, user_home)?;
-    Ok(Snapshot::new(scan::scan(&cfg.shares), cfg.inbox.is_some()))
+    Ok(Snapshot::new(home, &cfg))
 }
 
 /// Vigila las carpetas compartidas con los avisos del sistema (inotify en Linux, FSEvents en macOS).
@@ -245,7 +277,7 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
         match tokio::task::spawn_blocking(move || {
             let cfg = Config::load(&h, &u)?;
             Ok::<_, io::Error>((
-                Snapshot::new(scan::scan(&cfg.shares), cfg.inbox.is_some()),
+                Snapshot::new(&h, &cfg),
                 cfg.shares.into_values().collect::<Vec<_>>(),
             ))
         })
@@ -257,9 +289,8 @@ async fn scanner(home: PathBuf, user_home: PathBuf, tx: watch::Sender<Snapshot>)
                 }
                 tx.send_if_modified(|old| {
                     let changed = old.hash != new.hash || old.inbox != new.inbox;
-                    if changed {
-                        *old = new;
-                    }
+                    // Lo demás se guarda sin avisar: va con el siguiente latido.
+                    *old = new;
                     changed
                 });
             }
@@ -292,22 +323,112 @@ pub async fn run_in(home: PathBuf, user_home: PathBuf) -> io::Result<()> {
         )
     );
 
+    let (_, since) = started();
     let work = async {
         let (h, u) = (home.clone(), user_home.clone());
         let first = tokio::task::spawn_blocking(move || snapshot(&h, &u))
             .await
             .map_err(io::Error::other)??;
-        if let Some(dir) = Config::load(&home, &user_home)?.inbox {
-            inbox::sweep(&dir);
-        }
         let (tx, rx) = watch::channel(first);
         tokio::spawn(scanner(home.clone(), user_home.clone(), tx));
-        connect_loop(key.hub, key.token, pin, home, user_home, rx).await;
+        let found = search::Slot::default();
+        // Vive lo que esta función: al soltarlo, el hilo que indexa termina.
+        let _indexer = search::start(home.clone(), user_home.clone(), rx.clone(), found.clone());
+        // La cola sale por la misma dirección que el WebSocket, que puede cambiar.
+        let (address, at) = watch::channel(key.hub.clone());
+        let (wake, ready) = mpsc::channel(32);
+        let (link, linked) = watch::channel(false);
+        let report = Report {
+            version: env!("CARGO_PKG_VERSION").into(),
+            hub: String::new(),
+            connected: false,
+            started: since,
+            shares: 0,
+            files: 0,
+            inbox: false,
+            free_inbox: None,
+            queued: 0,
+        };
+        tokio::join!(
+            sweeper(home.clone(), user_home.clone()),
+            reporter(
+                home.clone(),
+                report,
+                rx.clone(),
+                address.subscribe(),
+                linked
+            ),
+            outbox::run(home.clone(), key.token.clone(), pin, at, ready),
+            connect_loop(
+                key.hub,
+                key.token,
+                pin,
+                home,
+                user_home,
+                (rx, found),
+                (address, wake, link)
+            )
+        );
         Ok(())
     };
     tokio::select! {
         r = tokio::signal::ctrl_c() => r,
         r = work => r,
+    }
+}
+
+/// Deja en disco lo que enseña `rede status`, solo cuando cambia.
+async fn reporter(
+    home: PathBuf,
+    mut report: Report,
+    snap: watch::Receiver<Snapshot>,
+    address: watch::Receiver<String>,
+    mut linked: watch::Receiver<bool>,
+) {
+    let path = device::report_file(&home);
+    let mut written = None;
+    let mut tick = tokio::time::interval(EVERY);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            Ok(()) = linked.changed() => {}
+        }
+        {
+            let now = snap.borrow();
+            report.shares = now.shares.len();
+            report.files = now.shares.values().map(Vec::len).sum();
+            (report.inbox, report.free_inbox, report.queued) =
+                (now.inbox, now.free_inbox, now.queued);
+        }
+        report.hub = address.borrow().clone();
+        report.connected = *linked.borrow();
+        if written.as_ref() != Some(&report)
+            && let Ok(json) = serde_json::to_vec(&report)
+            && write_atomic(&path, &json).is_ok()
+        {
+            written = Some(report.clone());
+        }
+    }
+}
+
+/// Limpia los restos de la bandeja al arrancar y cada hora.
+async fn sweeper(home: PathBuf, user_home: PathBuf) {
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    // El primer tic es al arrancar: no cuenta como hora para la papelera.
+    let mut hourly = false;
+    loop {
+        tick.tick().await;
+        let (h, u) = (home.clone(), user_home.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(dir) = Config::load(&h, &u).ok().and_then(|c| c.inbox) {
+                inbox::sweep(&dir);
+            }
+            if hourly {
+                briefcase::sweep_trash(&h);
+            }
+        })
+        .await;
+        hourly = true;
     }
 }
 
@@ -318,7 +439,12 @@ async fn connect_loop(
     pin: [u8; 32],
     home: PathBuf,
     user_home: PathBuf,
-    mut snap: watch::Receiver<Snapshot>,
+    (mut snap, found): (watch::Receiver<Snapshot>, search::Slot),
+    (address, wake, link): (
+        watch::Sender<String>,
+        mpsc::Sender<String>,
+        watch::Sender<bool>,
+    ),
 ) {
     let mut wait = 1;
     let mut last_status = String::new();
@@ -369,7 +495,9 @@ async fn connect_loop(
         match timeout(Duration::from_secs(10), connected).await {
             Ok(Ok((ws, _))) => {
                 failures = 0;
+                address.send_replace(hub.clone());
                 say(tr!("connected to {url}", "conectado a {url}"));
+                link.send_replace(true);
                 let started = Instant::now();
                 let reason = session(
                     ws,
@@ -377,9 +505,11 @@ async fn connect_loop(
                     (&token, pin),
                     (&home, &user_home),
                     (&uploads, &receiving, &offers),
-                    &mut snap,
+                    (&mut snap, &found),
+                    &wake,
                 )
                 .await;
+                link.send_replace(false);
                 say(tr!(
                     "connection closed: {reason}",
                     "conexión cerrada: {reason}"
@@ -478,7 +608,8 @@ async fn session(
     (token, pin): (&str, [u8; 32]),
     (home, user_home): (&Path, &Path),
     (uploads, receiving, offers): (&Arc<Semaphore>, &Arc<Semaphore>, &Arc<Semaphore>),
-    snap: &mut watch::Receiver<Snapshot>,
+    (snap, found): (&mut watch::Receiver<Snapshot>, &search::Slot),
+    wake: &mpsc::Sender<String>,
 ) -> String {
     let hello = {
         let now = snap.borrow();
@@ -487,6 +618,12 @@ async fn session(
             inbox: now.inbox,
             // En Windows el cortafuegos sacaría un aviso al abrir un puerto.
             direct: !cfg!(windows),
+            proto: protocol::PROTO,
+            info: Some(AgentInfo {
+                version: env!("CARGO_PKG_VERSION").into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            }),
         }
     };
     // Las bajadas directas se ofrecen en la IP con la que se habla con el hub.
@@ -538,6 +675,11 @@ async fn session(
                     AgentMsg::Beat {
                         hash: now.hash.clone(),
                         inbox: now.inbox,
+                        stats: Some(AgentStats {
+                            free_inbox: now.free_inbox,
+                            uptime: started().0.elapsed().as_secs(),
+                            queued: now.queued,
+                        }),
                     }
                 };
                 match say_to(&mut ws, &beat).await {
@@ -600,6 +742,60 @@ async fn session(
                                 push,
                                 receiving.clone().try_acquire_owned().ok(),
                             ));
+                            Ok(())
+                        }
+                        Ok(HubMsg::Hash(fetch)) => {
+                            let (home, user_home) = (home.to_owned(), user_home.to_owned());
+                            let replies = replies.clone();
+                            sending.spawn(async move {
+                                let req_id = fetch.req_id.clone();
+                                let answer = hash::answer(home, user_home, fetch).await;
+                                let _ = replies.send(AgentMsg::Answer { req_id, answer }).await;
+                            });
+                            Ok(())
+                        }
+                        Ok(HubMsg::Offer { req_id, offer }) => {
+                            let (home, user_home) = (home.to_owned(), user_home.to_owned());
+                            let replies = replies.clone();
+                            sending.spawn(async move {
+                                let answer = tokio::task::spawn_blocking(move || {
+                                    inbox::offer(&home, &user_home, &offer)
+                                })
+                                .await;
+                                if let Ok(answer) = answer {
+                                    let _ = replies.send(AgentMsg::Answer { req_id, answer }).await;
+                                }
+                            });
+                            Ok(())
+                        }
+                        Ok(HubMsg::Search { req_id, query }) => {
+                            let (home, user_home) = (home.to_owned(), user_home.to_owned());
+                            let (found, replies) = (found.clone(), replies.clone());
+                            sending.spawn(async move {
+                                let answer = search::answer(home, user_home, found, query).await;
+                                let _ = replies.send(AgentMsg::Answer { req_id, answer }).await;
+                            });
+                            Ok(())
+                        }
+                        Ok(HubMsg::Briefcase { req_id, from }) => {
+                            let link = inbox::Link {
+                                host: host_port(hub).to_owned(),
+                                token: token.to_owned(),
+                                pin,
+                            };
+                            let (home, user_home) = (home.to_owned(), user_home.to_owned());
+                            sending.spawn(async move {
+                                let served =
+                                    briefcase::serve(link, home, user_home, req_id, from).await;
+                                if let Err(e) = served {
+                                    eprintln!("briefcase: {e}");
+                                }
+                            });
+                            Ok(())
+                        }
+                        Ok(HubMsg::Ready { device }) => {
+                            // Si no cabe, ya se reintentará solo.
+                            let _ = wake.try_send(device);
                             Ok(())
                         }
                         Err(e) => {

@@ -6,9 +6,10 @@ use rede_core::tr;
 use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as TlsError};
+use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError};
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -51,10 +52,9 @@ impl ServerCertVerifier for Pin {
         let pin = cert_pin(end_entity).map_err(|e| TlsError::General(e.to_string()))?;
         let _ = self.seen.set(pin);
         match self.want {
-            Some(want) if want != pin => Err(TlsError::General(tr!(
-                "the hub fingerprint does not match",
-                "la huella del hub no coincide"
-            ))),
+            Some(want) if want != pin => Err(TlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            )),
             _ => Ok(rustls::client::danger::ServerCertVerified::assertion()),
         }
     }
@@ -104,6 +104,29 @@ fn config(verifier: Pin) -> io::Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+/// Una configuración por huella, para reanudar sesiones TLS: la segunda conexión se ahorra el
+/// certificado y su firma. Al reanudar no se llama a `verify_server_cert`, así que **nunca** se
+/// comparte entre huellas: lo guardado aquí solo puede venir de quien ya demostró tener esa clave.
+fn pinned(want: [u8; 32]) -> io::Result<Arc<rustls::ClientConfig>> {
+    static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<rustls::ClientConfig>>>> =
+        LazyLock::new(Default::default);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(config) = cache.get(&want) {
+        return Ok(config.clone());
+    }
+    // Las bajadas directas traen una huella nueva cada vez que el agente arranca: con tope.
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    let new = config(Pin {
+        want: Some(want),
+        seen: Arc::default(),
+        provider: provider(),
+    })?;
+    cache.insert(want, new.clone());
+    Ok(new)
+}
+
 /// Abre TCP + TLS con el hub (`host:puerto`). Con `want`, solo acepta esa clave; sin él, acepta
 /// cualquiera y devuelve su huella (solo para emparejar, donde se comprueba antes de enviar nada).
 pub async fn connect(
@@ -149,15 +172,21 @@ pub async fn connect(
     // Sin esto, cada petición pequeña espera decenas de milisegundos (algoritmo de Nagle).
     tcp.set_nodelay(true)?;
     let seen = Arc::new(OnceLock::new());
-    let connector = TlsConnector::from(config(Pin {
-        want,
-        seen: seen.clone(),
-        provider: provider(),
-    })?);
+    let connector = TlsConnector::from(match want {
+        Some(want) => pinned(want)?,
+        // Sin huella (emparejar) no se guarda ni se reanuda nada.
+        None => config(Pin {
+            want,
+            seen: seen.clone(),
+            provider: provider(),
+        })?,
+    });
     let stream = timeout(Duration::from_secs(10), connector.connect(name, tcp)).await;
     match stream {
         Ok(Ok(s)) => {
-            let pin = seen.get().copied().ok_or_else(|| {
+            // Con huella pedida, haber llegado aquí es haberla demostrado (ahora o al abrir la
+            // sesión que se reanuda).
+            let pin = want.or_else(|| seen.get().copied()).ok_or_else(|| {
                 io::Error::other(tr!(
                     "the hub sent no certificate",
                     "el hub no mandó certificado"
@@ -165,8 +194,10 @@ pub async fn connect(
             })?;
             Ok((s, pin))
         }
-        Ok(Err(e)) => match (want, seen.get()) {
-            (Some(want), Some(got)) if *got != want => Err(io::Error::new(
+        Ok(Err(e)) => match e.get_ref().and_then(|e| e.downcast_ref::<TlsError>()) {
+            Some(TlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            )) => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 tr!(
                     "the hub identity has changed (it does not match the saved fingerprint). Either you reinstalled the hub or deleted its ~/.rede, or someone is impersonating it. To pair again: on the hub run `rede forget` and `rede invite`, and here `rede join <hub> --fingerprint <the fingerprint `rede invite` prints ON THE HUB>`. Do not accept a fingerprint you have not read on the hub itself. The access token was not sent.",

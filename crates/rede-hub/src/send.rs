@@ -2,14 +2,16 @@
 //! recibe lo recoge con `GET /inbox` y aquí solo pasan los trozos. El hub no guarda nada.
 
 use crate::download::AGENT_WAIT;
-use crate::{AgentName, Shared};
+use crate::{AgentName, Shared, queue};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use rede_core::auth::{hex, random_bytes};
-use rede_core::protocol::{HubMsg, INBOX_STATUSES, Push, SEND_HEADER, STATUS_HEADER};
+use rede_core::protocol::{HASH_TAIL, HubMsg, INBOX_STATUSES, Push, Resume, transfer_id_ok};
+use rede_core::protocol::{OFFSET_HEADER, TOTAL_HEADER, TRANSFER_HEADER};
+use rede_core::protocol::{SEND_HEADER, STATUS_HEADER};
 use rede_core::tr;
 use std::io;
 use std::sync::Arc;
@@ -17,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
+/// Con qué nombre quedó, para quien apunta lo entregado sin tener que releer el cuerpo.
+#[derive(Clone)]
+pub(crate) struct SavedAs(pub String);
 
 /// Envíos a la vez.
 pub(crate) const MAX_SENDS: usize = 4;
@@ -29,8 +35,12 @@ pub(crate) struct Sending {
     pub device: String,
     pub conn_id: u64,
     size: u64,
-    /// El cuerpo de quien envía, hasta que el equipo lo recoge (una sola vez).
-    body: Option<Body>,
+    /// El cuerpo de quien envía y el aviso de corte, hasta que el equipo lo recoge (una sola vez).
+    body: Option<(Body, oneshot::Receiver<()>)>,
+    /// El identificador de la cola; `None` si envía la web.
+    pub queue: Option<String>,
+    /// Quitar este envío de `sending` corta lo que se esté pasando.
+    _cut: oneshot::Sender<()>,
     /// Lo que ha pasado ya, para notar un envío parado.
     moved: Arc<AtomicU64>,
     done: oneshot::Sender<(u16, String)>,
@@ -47,6 +57,24 @@ fn fail(status: StatusCode, message: String) -> Response {
     (status, message).into_response()
 }
 
+/// Un envío reanudable, según las cabeceras. `Err`: vienen mal.
+fn resume_of(headers: &HeaderMap, size: u64) -> Result<Option<Resume>, ()> {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok()).ok_or(());
+    if !headers.contains_key(TRANSFER_HEADER) {
+        return Ok(None);
+    }
+    let id = text(TRANSFER_HEADER)?.to_owned();
+    let offset: u64 = text(OFFSET_HEADER)?.parse().map_err(drop)?;
+    let total: u64 = text(TOTAL_HEADER)?.parse().map_err(drop)?;
+    let left = total
+        .checked_sub(offset)
+        .and_then(|n| n.checked_add(HASH_TAIL));
+    if !transfer_id_ok(&id) || left != Some(size) {
+        return Err(());
+    }
+    Ok(Some(Resume { id, offset, total }))
+}
+
 pub(crate) async fn send(
     State(state): State<Shared>,
     Path((device, name)): Path<(String, String)>,
@@ -57,15 +85,65 @@ pub(crate) async fn send(
     if !headers.contains_key(SEND_HEADER) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    match checked(&name, &headers) {
+        Ok((size, None)) => deliver(state, device, name, size, None, None, body).await,
+        Ok(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// Como `send`, pero reanudable.
+pub(crate) async fn resume(
+    State(state): State<Shared>,
+    Path((device, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !headers.contains_key(SEND_HEADER) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match checked(&name, &headers) {
+        Ok((size, resume @ Some(_))) => {
+            deliver(state, device, name, size, resume, None, body).await
+        }
+        Ok(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(crate) fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(['/', '\0'])
+}
+
+/// El tamaño y, si es reanudable, por dónde sigue.
+pub(crate) fn checked(
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<(u64, Option<Resume>), StatusCode> {
     let Some(size) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
     else {
-        return StatusCode::LENGTH_REQUIRED.into_response();
+        return Err(StatusCode::LENGTH_REQUIRED);
     };
-    if name.is_empty() || name.len() > 255 || name.contains(['/', '\0']) {
-        return StatusCode::BAD_REQUEST.into_response();
+    if !name_ok(name) {
+        return Err(StatusCode::BAD_REQUEST);
     }
+    let resume = resume_of(headers, size).map_err(|()| StatusCode::BAD_REQUEST)?;
+    Ok((size, resume))
+}
+
+/// Pide al equipo que recoja el archivo y espera a saber en qué quedó.
+pub(crate) async fn deliver(
+    state: Shared,
+    device: String,
+    name: String,
+    size: u64,
+    resume: Option<Resume>,
+    // Quién lo encoló, si es de la cola.
+    from: Option<String>,
+    body: Body,
+) -> Response {
     let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -75,10 +153,20 @@ pub(crate) async fn send(
     let _slot = {
         let mut hub = state.lock().await;
         hub.sending.retain(|_, s| !s.done.is_closed());
-        let Some((orders, conn_id, inbox)) = hub
+        // Con el mismo cerrojo que lo apunta: lo que se invalide después ya lo encuentra.
+        let queued = match (&from, &resume) {
+            (Some(from), Some(r)) => {
+                if !queue::authorised(&hub, &r.id, from, &device, &name) {
+                    return queue::gone();
+                }
+                Some(r.id.clone())
+            }
+            _ => None,
+        };
+        let Some((orders, conn_id, inbox, proto)) = hub
             .conns
             .get(&device)
-            .map(|c| (c.orders.clone(), c.id, c.inbox))
+            .map(|c| (c.orders.clone(), c.id, c.inbox, c.proto))
         else {
             return if hub.devices.contains_key(&device) {
                 fail(
@@ -98,17 +186,24 @@ pub(crate) async fn send(
                 ),
             );
         }
+        // Un agente anterior guardaría la huella del final como parte del archivo.
+        if resume.is_some() && proto < 4 {
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        }
         let Ok(slot) = hub.send_slots.clone().try_acquire_owned() else {
             return fail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 tr!("too many uploads at once", "demasiados envíos a la vez"),
             );
         };
+        let (cut, cut_rx) = oneshot::channel();
         let sending = Sending {
             device,
             conn_id,
             size,
-            body: Some(body),
+            body: Some((body, cut_rx)),
+            queue: queued,
+            _cut: cut,
             moved: moved.clone(),
             done,
         };
@@ -117,6 +212,7 @@ pub(crate) async fn send(
             req_id: req_id.clone(),
             name,
             size,
+            resume,
         };
         if orders.try_send(HubMsg::Push(push)).is_err() {
             hub.sending.remove(&req_id);
@@ -152,10 +248,11 @@ pub(crate) async fn send(
     match outcome {
         Some((201, name)) => (
             StatusCode::CREATED,
+            Extension(SavedAs(name.clone())),
             axum::Json(serde_json::json!({ "name": name })),
         )
             .into_response(),
-        Some((status @ (403 | 429 | 507), _)) => StatusCode::from_u16(status)
+        Some((status @ (403 | 422 | 429 | 507), _)) => StatusCode::from_u16(status)
             .unwrap_or(StatusCode::BAD_GATEWAY)
             .into_response(),
         _ => fail(
@@ -196,16 +293,22 @@ pub(crate) async fn inbox(
     if status != 200 {
         return StatusCode::OK.into_response();
     }
-    let chunks = stream::unfold(Some(body.into_data_stream()), move |data| {
+    let (body, cut) = body;
+    let chunks = stream::unfold(Some((body.into_data_stream(), cut)), move |data| {
         let moved = moved.clone();
         async move {
-            let mut data = data?;
-            match timeout(STALL, data.next()).await {
-                Ok(Some(Ok(chunk))) => {
+            let (mut data, mut cut) = data?;
+            let next = tokio::select! {
+                biased;
+                _ = &mut cut => None,
+                next = timeout(STALL, data.next()) => Some(next),
+            };
+            match next {
+                Some(Ok(Some(Ok(chunk)))) => {
                     moved.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    Some((Ok(chunk), Some(data)))
+                    Some((Ok(chunk), Some((data, cut))))
                 }
-                Ok(None) => None,
+                Some(Ok(None)) => None,
                 // Cortado o parado: el error llega a quien recibe, que borra lo que tenía.
                 _ => Some((Err(io::Error::from(io::ErrorKind::UnexpectedEof)), None)),
             }
@@ -252,6 +355,8 @@ mod tests {
                 hash,
                 inbox,
                 direct,
+                proto: 0,
+                info: None,
             },
         )
         .await;

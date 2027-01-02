@@ -2,6 +2,7 @@
 //! y el selector de carpetas se atasca si se llama desde él en macOS).
 
 use rede_core::config::{self, Config};
+use rede_core::desktop::{self, Desktop};
 use rede_core::device::{self, Key};
 use rede_core::discover::{self, Kind};
 use rede_core::i18n::{self, Settings};
@@ -48,6 +49,7 @@ fn role(name: service::Role) -> RoleState {
 #[derive(Serialize)]
 pub struct State {
     idioma: String,
+    trozos: bool,
     tema: String,
     windows: bool,
     mac: bool,
@@ -63,6 +65,9 @@ pub struct State {
     carpetas: Vec<(String, String)>,
     /// Dónde caen los archivos que mandan otros equipos; `None`: no se reciben.
     bandeja: Option<String>,
+    /// Se indexa el contenido de lo compartido, para poder buscar en él.
+    indice: bool,
+    maletines: Vec<crate::maletines::Maletin>,
     direcciones: Vec<String>,
     equipos: Vec<String>,
 }
@@ -71,6 +76,12 @@ fn inbox() -> io::Result<Option<PathBuf>> {
     let (home, user) = (config::rede_home()?, config::user_home()?);
     let _lock = config::lock(&home)?;
     Ok(Config::load(&home, &user)?.inbox)
+}
+
+fn indexing() -> io::Result<bool> {
+    let (home, user) = (config::rede_home()?, config::user_home()?);
+    let _lock = config::lock(&home)?;
+    Ok(Config::load(&home, &user)?.index)
 }
 
 fn shares() -> io::Result<Vec<(String, String)>> {
@@ -130,6 +141,7 @@ pub async fn estado() -> Answer<State> {
         let hub_emparejado = Key::load(&home).ok().map(|k| k.hub);
         Ok(State {
             idioma: settings.lang,
+            trozos: settings.parts,
             tema: settings.theme,
             windows: cfg!(windows),
             mac: cfg!(target_os = "macos"),
@@ -145,6 +157,8 @@ pub async fn estado() -> Answer<State> {
             mensaje_agente: std::fs::read_to_string(device::status_file(&home)).unwrap_or_default(),
             carpetas: shares()?,
             bandeja: inbox()?.map(|dir| config::display_path(&dir)),
+            indice: indexing()?,
+            maletines: crate::maletines::lista()?,
             direcciones: addresses(),
             equipos: rede_hub::auth::paired(&home)
                 .unwrap_or_default()
@@ -157,13 +171,20 @@ pub async fn estado() -> Answer<State> {
 }
 
 #[tauri::command]
-pub async fn ajustes(app: AppHandle, idioma: String, tema: String) -> Answer<()> {
-    blocking(|| {
+pub async fn ajustes(
+    app: AppHandle,
+    idioma: String,
+    tema: String,
+    trozos: Option<bool>,
+) -> Answer<()> {
+    blocking(move || {
+        let home = config::rede_home()?;
         let settings = Settings {
             lang: idioma,
             theme: tema,
+            parts: trozos.unwrap_or_else(|| i18n::load(&home).parts),
         };
-        i18n::save(&config::rede_home()?, &settings)
+        i18n::save(&home, &settings)
     })
     .await?;
     crate::retranslate_tray(&app).map_err(|e| e.to_string())
@@ -423,6 +444,63 @@ pub async fn anadir_soltado(sesion: tauri::State<'_, crate::archivos::Sesion>) -
     blocking(move || share_dirs(dirs)).await
 }
 
+/// Confirmado en la ventana: comparte las `n` primeras carpetas pedidas desde un menú.
+#[tauri::command]
+pub async fn pedido_compartir(
+    sesion: tauri::State<'_, crate::archivos::Sesion>,
+    n: usize,
+) -> Answer<String> {
+    let dirs = sesion.confirmado(true, n);
+    blocking(move || share_dirs(dirs)).await
+}
+
+#[derive(Serialize)]
+pub struct Integracion {
+    id: &'static str,
+    nombre: String,
+    instalada: bool,
+}
+
+#[derive(Serialize)]
+pub struct Integraciones {
+    lista: Vec<Integracion>,
+    nota: Option<String>,
+}
+
+#[tauri::command]
+pub async fn integraciones() -> Answer<Integraciones> {
+    blocking(|| {
+        let home = config::user_home()?;
+        let exe = std::env::current_exe()?;
+        Ok(Integraciones {
+            lista: Desktop::here()
+                .iter()
+                .map(|&d| Integracion {
+                    id: d.id(),
+                    nombre: d.name(),
+                    instalada: desktop::installed(d, &home),
+                })
+                .collect(),
+            nota: cfg!(target_os = "linux").then(|| desktop::thunar(&exe)),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn integrar(id: String, poner: bool) -> Answer<()> {
+    blocking(move || {
+        let home = config::user_home()?;
+        let which = Desktop::from_id(&id).ok_or(io::ErrorKind::InvalidInput)?;
+        if poner {
+            desktop::install(which, &home, &std::env::current_exe()?)
+        } else {
+            desktop::uninstall(which, &home)
+        }
+    })
+    .await
+}
+
 /// Enciende (eligiendo la carpeta) o apaga la recepción de archivos.
 #[tauri::command]
 pub async fn bandeja(app: AppHandle, encender: bool) -> Answer<()> {
@@ -438,8 +516,23 @@ pub async fn bandeja(app: AppHandle, encender: bool) -> Answer<()> {
         let (home, user) = (config::rede_home()?, config::user_home()?);
         let _lock = config::lock(&home)?;
         let mut cfg = Config::load(&home, &user)?;
-        cfg.set_inbox(&home, &user, dir.as_deref())?;
-        cfg.save(&home)
+        let old = cfg.set_inbox(&home, &user, dir.as_deref())?;
+        cfg.save(&home)?;
+        if let Some(old) = old {
+            rede_core::incoming::forget_transfers(&old);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Enciende o apaga la búsqueda en el contenido de lo que comparte este equipo.
+#[tauri::command]
+pub async fn indexar(encender: bool) -> Answer<()> {
+    blocking(move || {
+        let (home, user) = (config::rede_home()?, config::user_home()?);
+        let _lock = config::lock(&home)?;
+        Config::load(&home, &user)?.set_index(&home, encender)
     })
     .await
 }
