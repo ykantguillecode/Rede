@@ -7,7 +7,7 @@ model: opus
 
 Revisas Rede, un programa que expone por red archivos personales del usuario. No edites nada; informa.
 
-Lee `CLAUDE.md` (reglas que no se negocian) y el código cambiado. Busca, por orden:
+Lee `AGENTS.md` (reglas de seguridad que no se negocian) y el código cambiado. Busca, por orden:
 1. Leer un archivo fuera de una carpeta compartida: `..`, rutas absolutas, symlinks, TOCTOU, dotfiles, `~/.rede`.
 2. Acceder sin token, con el token de otro equipo o con un `req_id` ajeno. Escuchar en la LAN antes de tener auth.
 3. Que `unshare` no corte al momento.

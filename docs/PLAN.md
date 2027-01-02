@@ -270,7 +270,7 @@ Medido en localhost con `cargo test --release -p rede --test descarga banco -- -
 
 ## Integridad y subidas reanudables (0.4.0, hecho)
 
-Detalle en `PLAN-0.4.md`. Un envío cortado sigue por donde iba y cada archivo enviado o bajado desde la app se
+Un envío cortado sigue por donde iba y cada archivo enviado o bajado desde la app se
 comprueba con su huella BLAKE3 (un resumen de 32 bytes: si cambia un byte, cambia entera). Para verlo:
 `cargo test -p rede --test reanuda`.
 
@@ -291,14 +291,14 @@ Sin comprobar: el flujo de CI en GitHub y la compilación en Windows y macOS.
 
 ## Cola de envío (0.5.0, hecho)
 
-Detalle en `PLAN-0.4.md`. Si el otro equipo está apagado, `rede send` y la app apuntan el envío y el agente de
+Si el otro equipo está apagado, `rede send` y la app apuntan el envío y el agente de
 este equipo lo manda cuando aquel aparece (`rede outbox` para verlos o cancelarlos). Se guarda la ruta, no una
 copia. Los dos tienen que coincidir encendidos alguna vez. Desde el navegador no hay cola. Para verlo:
 `cargo test -p rede --test cola`. Sin probar entre dos máquinas reales ni la lista «En espera» en la ventana.
 
 ## Monitor de estado (0.6.0, hecho)
 
-Detalle en `PLAN-0.4.md`. El mapa de la app y la web muestran versión, sistema, latencia, espacio libre, cola y
+El mapa de la app y la web muestran versión, sistema, latencia, espacio libre, cola y
 los cambios de las últimas 24 h de cada equipo; el equipo que además es el hub sale una sola vez, en el centro
 (se sabe por la IP de su conexión, nunca por el nombre). `GET /api/status` da lo mismo en JSON y `rede status`
 (o `--json`) el estado del agente de este equipo. Para verlo: `cargo run -p rede -- status` con el agente en marcha. Sin probar a ojo en la
@@ -306,7 +306,7 @@ ventana ni en el navegador, ni entre dos máquinas reales.
 
 ## Velocidad (0.8.0, hecho)
 
-Detalle y tablas en `PLAN-0.4.md`. Las conexiones se reutilizan (500 archivos pequeños: de 2,22 s a 1,29 s) y los
+Las conexiones se reutilizan (500 archivos pequeños: de 2,22 s a 1,29 s) y los
 archivos grandes pueden bajar en varios trozos a la vez, apagado de fábrica porque en localhost no gana
 (512 MiB a disco: 983 MB/s con 1 trozo, 901 con 4). Para medirlo entre tus dos equipos:
 
@@ -316,7 +316,7 @@ rede bench <equipo> <carpeta/archivo>
 
 ## Búsqueda en el contenido (0.9.0, hecho)
 
-Detalle en `PLAN-0.4.md`. Con `rede index on` (o en los ajustes de la app) el agente indexa en segundo plano el texto
+Con `rede index on` (o en los ajustes de la app) el agente indexa en segundo plano el texto
 de lo que comparte; `rede search <palabras>`, la casilla «En el contenido» de la app y de la web preguntan a los
 equipos encendidos. Apagado de fábrica; al apagarlo se borra el índice. Para verlo:
 
@@ -328,7 +328,7 @@ cargo test -p rede --test busca
 
 Original en un equipo y copia en otro, igualadas al pulsar «Actualizar», que enseña antes qué va a pasar. Tres
 bandas por huella BLAKE3 contra el último manifiesto; conflicto: se guardan los dos; lo sustituido y lo borrado, a
-`~/.rede/trash` 30 días. Detalle en `docs/PLAN-0.4.md`. Sin probar entre dos máquinas, en Mac ni en Windows.
+`~/.rede/trash` 30 días. Sin probar entre dos máquinas, en Mac ni en Windows.
 
 ## Comparado con otros proyectos
 
@@ -341,7 +341,7 @@ bandas por huella BLAKE3 contra el último manifiesto; conflicto: se guardan los
 
 ## Escritorio (0.7.0, hecho)
 
-Detalle en `PLAN-0.4.md`. «Enviar con Rede» y «Compartir en Rede» en el menú del gestor de archivos (se instalan
+«Enviar con Rede» y «Compartir en Rede» en el menú del gestor de archivos (se instalan
 desde Ajustes o con `rede integrate kde`), siempre confirmando en la ventana; panel pequeño en la bandeja y widget de
 Plasma.
 
