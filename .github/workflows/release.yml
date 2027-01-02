@@ -101,26 +101,13 @@ jobs:
   publish:
     if: github.ref_type == 'tag'
     needs: [app, raspberry]
-    runs-on: ubuntu-latest
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@v7
-      # Cada artefacto lleva subcarpetas por tipo de paquete: se aplanan.
-      - uses: actions/download-artifact@v8
-        with:
-          path: descargas
-      - name: Crear la release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir dist
-          find descargas -type f -exec mv -n -t dist {} +
-          (cd dist && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS dist/
-          cat > notas.md <<'NOTAS'
-          - Linux x86_64: `.deb`, `.rpm`, `.AppImage`.
-          - Raspberry Pi OS de 64 bits (Bookworm o posterior): `rede_*_arm64.deb`.
-          - Windows 10/11: `-setup.exe` (agente y app; el hub no). Sin firmar.
-          - macOS 11+: `.dmg` para Intel (`x64`) o Apple Silicon (`aarch64`). Sin notarizar.
-          NOTAS
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "Rede ${GITHUB_REF_NAME#v}" --notes-file notas.md --generate-notes
+    uses: ykantguillecode/workflows/.github/workflows/publish-release.yml@v1
+    with:
+      name: Rede
+      notes: |
+        - Linux x86_64: `.deb`, `.rpm`, `.AppImage`.
+        - Raspberry Pi OS 64-bit (Bookworm or later): `rede_*_arm64.deb`.
+        - Windows 10/11: `-setup.exe` (agent and app, no hub). Unsigned.
+        - macOS 11+: `.dmg` for Intel (`x64`) or Apple Silicon (`aarch64`). Not notarized.
