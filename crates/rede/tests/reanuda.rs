@@ -120,7 +120,9 @@ async fn cut(w: &World, all: &[u8], dir: &Path) -> (PathBuf, usize) {
     let s = push(w, all, 0, all.len() / 2).await;
     until(|| fs::metadata(&part).is_ok_and(|m| m.len() > 0)).await;
     drop(s);
-    let have = timeout(Duration::from_secs(20), async {
+    // En macOS el hub a veces no se entera de que se ha cerrado y lo suelta él a los 20 s sin
+    // avance: hay que esperar más que eso.
+    let have = timeout(Duration::from_secs(45), async {
         loop {
             let (status, body) = offer(w, all.len()).await;
             if status == 200 {
@@ -183,7 +185,8 @@ async fn el_mismo_envio_dos_veces_a_la_vez_no() {
     let first = push(&w, &all, 0, all.len() / 2).await;
     until(|| dir.join(format!(".rede-{ID}.part")).exists()).await;
     assert_eq!(offer(&w, all.len()).await.0, 429);
-    assert_eq!(answer(push(&w, &all, 0, 1000).await).await, 429);
+    // Sin contenido: el hub contesta sin leerlo, y en macOS escribirlo daría «Broken pipe».
+    assert_eq!(answer(push(&w, &all, 0, 0).await).await, 429);
     drop(first);
 }
 
@@ -394,8 +397,8 @@ async fn repetir_uno_que_ya_llego_no_lo_guarda_otra_vez() {
     let w = world().await;
     let dir = inbox(&w).await;
     let all = data(100_000);
-    for _ in 0..2 {
-        assert_eq!(answer(push(&w, &all, 0, all.len()).await).await, 201);
-    }
+    assert_eq!(answer(push(&w, &all, 0, all.len()).await).await, 201);
+    // La segunda vez, sin contenido: el hub contesta sin leerlo.
+    assert_eq!(answer(push(&w, &all, 0, 0).await).await, 201);
     assert_eq!(visible(&dir), 1);
 }
