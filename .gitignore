@@ -5,3 +5,6 @@
 .DS_Store
 /crates/rede-app/binaries/
 /crates/rede-app/gen/
+
+# Instalador de Xcode (de Apple, no se sube)
+*.xip
