@@ -1,16 +1,26 @@
-# Rede
+<div align="center">
 
-> **Browse and download the files on all your computers from one web page, through a hub you run yourself (a Raspberry Pi is enough): no cloud.**
+<img src="crates/rede-app/web/logo.svg" alt="Rede logo" width="128">
 
-**[⬇ Download the latest release](https://github.com/ykantguillecode/Rede/releases/latest)** · Linux, Raspberry Pi, Windows and macOS.
+<h1 align="center">Rede</h1>
+
+<p>Browse and download the files on all your computers from one web page, through a hub you run yourself (a Raspberry Pi is enough): no cloud.</p>
+
+<p>
+<a href="https://github.com/ykantguillecode/Rede/actions/workflows/ci.yml"><img src="https://github.com/ykantguillecode/Rede/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+<a href="https://github.com/ykantguillecode/Rede/releases"><img src="https://img.shields.io/github/v/release/ykantguillecode/Rede?include_prereleases" alt="Latest release"></a>
+<a href="LICENSE"><img src="https://img.shields.io/github/license/ykantguillecode/Rede" alt="License"></a>
+</p>
+
+</div>
 
 <p align="center"><img src="docs/screenshot.png" alt="Rede listing the files shared by a laptop" width="800"></p>
 
-See and download, from one web page, the files shared by your own computers.
+## Features
 
 Each computer runs an **agent** that shares the folders you choose. One always-on machine (a Raspberry Pi, for
 example) runs the **hub**: it knows which computers are on and shows their files on a web page, in the desktop app
-or from your phone. Files never leave the computers that own them; the hub only passes them through.
+or from your phone.
 
 - **Browse and search** every device's shared folders, in the desktop app or in any browser.
 - **Download** files, whole folders or a selection, several at once, with progress, speed and time left.
@@ -28,7 +38,7 @@ or from your phone. Files never leave the computers that own them; the hub only 
 - **No port forwarding, no cloud**: it works on your home network, and from outside with [Tailscale](docs/TAILSCALE.md).
 - English and Spanish (Spain).
 
-## Platforms
+### Platforms
 
 | System | Agent | Hub | App |
 |---|---|---|---|
@@ -55,7 +65,7 @@ run `sudo apt install ./rede_*_arm64.deb`. Update the hub and the agents togethe
 You need [Rust](https://rustup.rs) (the scripts install `tauri-cli` if it is missing). Open the app and follow
 the setup wizard.
 
-## Command line
+## Usage
 
 ```sh
 rede share ~/Music               # share a folder
@@ -67,7 +77,7 @@ rede send laptop photo.jpg       # send a file to another device
 rede --help                      # everything else
 ```
 
-## Develop
+## Build from source
 
 ```sh
 cargo build
@@ -78,8 +88,12 @@ cargo test --release -p rede --test descarga banco -- --ignored --nocapture   # 
 ```
 
 Layout: `rede-core` (protocol, config, path safety), `rede-agent`, `rede-hub`, `rede` (CLI), `rede-app` (Tauri).
-Architecture, phases and decisions are in [docs/PLAN.md](docs/PLAN.md); future ideas in [docs/ROADMAP.md](docs/ROADMAP.md).
+Architecture, phases and decisions are in [docs/PLAN.md](docs/PLAN.md); future ideas in [docs/ROADMAP.md](docs/ROADMAP.md) (the plan is in Spanish).
 Run `git config core.hooksPath .githooks` once after cloning (secret scanning with `gitleaks`).
+
+## Privacy
+
+Files never leave the computers that own them; the hub only passes them through. There is no cloud. Text and links shared through the hub are kept in memory for 24 hours.
 
 ## License
 
