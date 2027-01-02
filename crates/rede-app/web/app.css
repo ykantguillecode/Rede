@@ -342,3 +342,16 @@ tbody tr[data-key] { cursor: default; -webkit-user-select: none; user-select: no
 .pdf-barra .cuenta { margin: 0 .5rem; font: 400 .75rem/1 JetBrains, ui-monospace, monospace; color: var(--suave); }
 .pdf-hoja { flex: 1; min-height: 0; overflow: auto; text-align: center; padding: .75rem; }
 .pdf-hoja canvas { max-width: none; background: #fff; box-shadow: var(--sombra); }
+
+/* Pedido desde el menú de un archivo. Sin sesión se ve detrás el formulario para entrar. */
+#pedido { position: fixed; z-index: 7; top: 3rem; bottom: 2rem; right: 1rem; width: 24rem; max-width: calc(100vw - 2rem); overflow: auto; }
+.pedido-caja { padding: .875rem; border-radius: 8px; background: var(--panel); border: 1px solid var(--acento); box-shadow: var(--sombra); }
+.pedido-caja ul { max-height: 40vh; overflow: auto; }
+.pedido-caja li { overflow-wrap: anywhere; }
+.pedido-caja select { width: 100%; margin: .25rem 0 .5rem; }
+
+/* Ventana pequeña (panel.html): una columna, sin la rejilla de la principal. */
+body.panel { display: block; height: auto; min-height: 100vh; overflow: auto; padding: .75rem; }
+.panel h2 { margin: .75rem 0 .25rem; }
+.panel progress { width: 100%; }
+.panel .zona { border: 1px dashed var(--borde); border-radius: var(--r); padding: .75rem; text-align: center; }

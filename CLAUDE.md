@@ -30,6 +30,7 @@ Workspace de Cargo, edición 2024. Un solo binario, `rede`.
 - `crates/rede-core`: protocolo, config, seguridad de rutas. Lo usan hub y agente.
 - `crates/rede-agent`: escaneo y conexión con el hub.
 - `crates/rede-hub`: servidor axum y web.
+- `crates/rede-index`: búsqueda en el contenido (mini-LSM, TF-IDF y el proceso hijo que lee documentos). Lo usa el agente.
 - `crates/rede`: CLI.
 - `crates/rede-app`: app de escritorio (Tauri, web sin node). Fuera de `default-members`.
 
@@ -72,8 +73,12 @@ Tras clonar, una vez: instalar `gitleaks` y ejecutar `git config core.hooksPath 
   contraseña (`/api/join`, `--fingerprint`) solo se acepta desde el propio equipo del hub.
 - **Todo texto que vea el usuario va en inglés (por defecto) y español de España**: `tr!(en, es)` en Rust,
   `web/i18n.js` en la app. La ayuda de `--help` es solo en inglés.
-- **Solo lectura, salvo la bandeja de entrada** (enviar archivos entre equipos): apagada por defecto, la carpeta la
-  elige quien recibe, quien envía nunca elige ruta, y no se sobrescribe, borra ni ejecuta nada.
+- **Solo lectura, salvo la bandeja de entrada y los maletines**; los `shares` nunca se escriben desde fuera.
+  Bandeja (enviar archivos entre equipos): apagada por defecto, la carpeta la elige quien recibe, quien envía nunca
+  elige ruta, y no se sobrescribe, borra ni ejecuta nada.
+  Maletines (`briefcases`, carpeta igual en dos equipos): se activan en los dos, cada dueño elige la suya, solo el
+  equipo emparejado en ese maletín la toca (contraseña y pase), nada automático; lo sustituido o borrado va antes a
+  `~/.rede/trash` (30 días), sin manifiesto común no se borra, sin marcador en la carpeta no se toca nada.
 - **Nada de tokens ni claves en git.** Nada de abrir puertos en el router.
 
 ## Plataformas

@@ -4,18 +4,22 @@
 use crate::commands::local_addr;
 use crate::llavero;
 use crate::traslado::{Avance, Aviso, Cuenta, Parte};
+use percent_encoding::percent_decode_str;
 use rede_agent::batch;
+use rede_agent::outbox::{self, Source};
 use rede_agent::web::{self, Target};
 use rede_core::config;
 use rede_core::device::{self, Key};
-use rede_core::incoming::{clean_name, mark_downloaded, place};
+use rede_core::i18n;
+use rede_core::incoming::{clean_name, mark_downloaded, numbered, place};
 use rede_core::path::safe_open;
-use rede_core::protocol::{self, DeviceView};
+use rede_core::protocol::{self, DeviceStatus, DeviceView, HubStatus, Status};
 use rede_core::protocol::{FileEntry, Shares};
 use rede_core::service::{self, Role};
 use rede_core::tr;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -38,6 +42,8 @@ const SHOW_MAX: usize = 500;
 const FRESH: Duration = Duration::from_secs(5);
 /// Archivos que viajan a la vez. El agente admite cuatro subidas: queda una para el visor.
 const DOWNLOADS: usize = 3;
+/// Tramos a la vez de un archivo grande, si se ha pedido: queda una plaza del agente para otra cosa.
+const WAYS: usize = 3;
 /// A partir de este tamaño compensa intentar bajarlo del equipo que lo tiene sin pasar por el hub.
 const DIRECT_FROM: u64 = 16 << 20;
 /// Envíos a la vez: lo que admiten también los hubs y agentes anteriores.
@@ -52,6 +58,39 @@ pub struct Sesion {
     enmarcha: Mutex<HashMap<u32, tokio::task::AbortHandle>>,
     /// Lo último que se ha soltado sobre la ventana. Las rutas las da el sistema, nunca la ventana web.
     soltado: Mutex<Vec<PathBuf>>,
+    /// Lo pedido desde un menú (`send`/`share`), a la espera de que se confirme en la ventana.
+    pedido: Mutex<Pedido>,
+}
+
+#[derive(Default)]
+struct Pedido {
+    enviar: Vec<PathBuf>,
+    compartir: Vec<PathBuf>,
+}
+
+/// `send <rutas>` o `share <carpetas>`: `true` para compartir. Nada más es un pedido.
+pub fn argumentos(
+    args: impl IntoIterator<Item = OsString>,
+    cwd: &Path,
+) -> Option<(bool, Vec<PathBuf>)> {
+    let mut args = args.into_iter();
+    let share = match args.next()?.to_str()? {
+        "send" => false,
+        "share" => true,
+        _ => return None,
+    };
+    let mut args = args.peekable();
+    // Tras `--` todo son rutas, aunque empiecen por guion.
+    args.next_if(|a| a == "--");
+    let paths = args.map(|arg| {
+        // Nemo los da como URI.
+        let uri = arg.to_str().and_then(|a| a.strip_prefix("file://"));
+        match uri.and_then(|u| percent_decode_str(u).decode_utf8().ok()) {
+            Some(path) => PathBuf::from(path.into_owned()),
+            None => cwd.join(arg),
+        }
+    });
+    Some((share, paths.take(DROP_MAX).collect()))
 }
 
 /// Cuántos elementos se aceptan en un solo arrastre.
@@ -62,6 +101,36 @@ impl Sesion {
         if let Ok(mut slot) = self.soltado.lock() {
             *slot = paths;
         }
+    }
+
+    /// Se acumula: Windows abre un proceso por cada archivo marcado.
+    pub fn pedir(&self, compartir: bool, paths: Vec<PathBuf>) {
+        if let Ok(mut pedido) = self.pedido.lock() {
+            let list = if compartir {
+                &mut pedido.compartir
+            } else {
+                &mut pedido.enviar
+            };
+            for path in paths {
+                if list.len() < DROP_MAX && !list.contains(&path) {
+                    list.push(path);
+                }
+            }
+        }
+    }
+
+    /// Los `n` primeros, que son los que la ventana ha enseñado; lo llegado después se queda.
+    pub fn confirmado(&self, compartir: bool, n: usize) -> Vec<PathBuf> {
+        let Ok(mut pedido) = self.pedido.lock() else {
+            return Vec::new();
+        };
+        let list = if compartir {
+            &mut pedido.compartir
+        } else {
+            &mut pedido.enviar
+        };
+        let n = n.min(list.len());
+        list.drain(..n).collect()
     }
 
     /// Lo soltado, una sola vez.
@@ -82,10 +151,10 @@ struct Arrastre {
 }
 
 /// Cuenta a la ventana por dónde va un arrastre de archivos (en píxeles de la página).
-pub fn arrastre(app: &AppHandle, event: &tauri::DragDropEvent) {
+pub fn arrastre(app: &AppHandle, label: &str, event: &tauri::DragDropEvent) {
     use tauri::{Emitter, Manager};
     let scale = app
-        .get_webview_window("main")
+        .get_webview_window(label)
         .and_then(|w| w.scale_factor().ok())
         .unwrap_or(1.0);
     let (fase, position, n) = match event {
@@ -100,7 +169,8 @@ pub fn arrastre(app: &AppHandle, event: &tauri::DragDropEvent) {
         _ => return,
     };
     let (x, y) = position.map_or((0.0, 0.0), |p| (p.x / scale, p.y / scale));
-    let _ = app.emit("arrastre", Arrastre { fase, x, y, n });
+    // Cada ventana con su nombre de evento: un `listen` de la página oye los de todas.
+    let _ = app.emit(&format!("arrastre-{label}"), Arrastre { fase, x, y, n });
 }
 
 #[derive(Clone)]
@@ -253,11 +323,60 @@ pub struct EquipoVista {
     /// Conectado y aceptando archivos.
     recibe: bool,
     carpetas: BTreeMap<String, usize>,
+    /// Es el mismo equipo que el hub.
+    en_hub: bool,
+    /// `None` con un hub anterior a la 0.6.0, igual que lo de abajo.
+    detalle: Option<Detalle>,
+}
+
+#[derive(Serialize)]
+pub struct Detalle {
+    estado: protocol::Presence,
+    version: Option<String>,
+    sistema: Option<String>,
+    latencia: Option<u32>,
+    libre: Option<u64>,
+    encendido: Option<u64>,
+    cola: Option<u32>,
+    historial: Vec<(u64, bool)>,
+}
+
+#[derive(Serialize)]
+pub struct Red {
+    equipos: Vec<EquipoVista>,
+    hub: Option<HubStatus>,
+}
+
+fn vista(d: DeviceView, detalle: Option<Detalle>) -> EquipoVista {
+    EquipoVista {
+        nombre: d.name,
+        conectado: d.online,
+        visto: d.last_seen,
+        recibe: d.inbox,
+        carpetas: d.shares,
+        en_hub: d.on_hub,
+        detalle,
+    }
+}
+
+fn detallado(d: DeviceStatus) -> EquipoVista {
+    let (info, stats) = (d.info, d.stats);
+    let detalle = Detalle {
+        estado: d.state,
+        version: info.as_ref().map(|i| i.version.clone()),
+        sistema: info.map(|i| format!("{} {}", i.os, i.arch)),
+        latencia: d.latency_ms,
+        libre: stats.as_ref().and_then(|s| s.free_inbox),
+        encendido: stats.as_ref().map(|s| s.uptime),
+        cola: stats.map(|s| s.queued),
+        historial: d.history,
+    };
+    vista(d.device, Some(detalle))
 }
 
 /// `None`: no hay sesión y hay que pedir la contraseña.
 #[tauri::command]
-pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoVista>>> {
+pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Red>> {
     let Some(entrada) = sesion.current() else {
         return Ok(None);
     };
@@ -267,15 +386,31 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoV
         sesion.set(None);
         return Ok(None);
     }
-    let devices: Vec<DeviceView> = match web::get_json(
-        &entrada.target,
-        &entrada.cookie,
-        protocol::DEVICES_PATH,
-        MAX_JSON,
-    )
-    .await
-    {
-        Ok(d) => d,
+    let (target, cookie) = (&entrada.target, &entrada.cookie);
+    let status: io::Result<Status> =
+        web::get_json(target, cookie, protocol::STATUS_PATH, MAX_JSON).await;
+    let read = match status {
+        Ok(s) => Ok((s.devices, Some(s.hub))),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(e),
+        // Un hub anterior no tiene el monitor: la lista de siempre.
+        Err(_) => {
+            web::get_json::<Vec<DeviceView>>(target, cookie, protocol::DEVICES_PATH, MAX_JSON)
+                .await
+                .map(|list| {
+                    let list = list.into_iter().map(|device| DeviceStatus {
+                        state: protocol::Presence::Off,
+                        device,
+                        info: None,
+                        stats: None,
+                        latency_ms: None,
+                        history: Vec::new(),
+                    });
+                    (list.collect(), None)
+                })
+        }
+    };
+    let (devices, hub) = match read {
+        Ok(r) => r,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             sesion.set(None);
             return Ok(None);
@@ -287,21 +422,17 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Vec<EquipoV
     {
         e.huellas = devices
             .iter()
-            .map(|d| (d.name.clone(), d.hash.clone()))
+            .map(|d| (d.device.name.clone(), d.device.hash.clone()))
             .collect();
     }
-    Ok(Some(
-        devices
-            .into_iter()
-            .map(|d| EquipoVista {
-                nombre: d.name,
-                conectado: d.online,
-                visto: d.last_seen,
-                recibe: d.inbox,
-                carpetas: d.shares,
-            })
-            .collect(),
-    ))
+    let equipos = devices
+        .into_iter()
+        .map(|d| match hub {
+            Some(_) => detallado(d),
+            None => vista(d.device, None),
+        })
+        .collect();
+    Ok(Some(Red { equipos, hub }))
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -377,37 +508,24 @@ async fn shares_of(sesion: &Sesion, equipo: &str) -> Answer<Arc<Shares>> {
     Ok(shares)
 }
 
-/// Para comparar al buscar: sin mayúsculas ni tildes, y da igual cómo estén escritas (macOS las
-/// guarda descompuestas, NFD).
-// shortcut: solo letras latinas; las demás escrituras se comparan tal cual.
-fn fold(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .map(|c| match c {
-            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            'ç' => 'c',
-            c => c,
-        })
-        .collect()
-}
-
 #[derive(Serialize, Debug, PartialEq, Default)]
 pub struct Aciertos {
     /// (equipo, carpeta, ruta, tamaño, fecha)
     lista: Vec<(String, String, String, u64, i64)>,
     total: usize,
+    /// Al buscar en el contenido: equipos en los que no se ha podido mirar.
+    sin_mirar: Vec<String>,
+    /// La lista ya viene por relevancia: no reordenar.
+    ordenado: bool,
 }
 
 /// Añade a `found` los archivos de un equipo cuya ruta contiene `needle` (ya plegada).
 fn matches(found: &mut Aciertos, equipo: &str, shares: &Shares, needle: &str) {
     for (carpeta, files) in shares {
-        for f in files.iter().filter(|f| fold(&f.path).contains(needle)) {
+        for f in files
+            .iter()
+            .filter(|f| rede_core::text::fold(&f.path).contains(needle))
+        {
             found.total += 1;
             if found.lista.len() < SEARCH_MAX {
                 found.lista.push((
@@ -429,7 +547,7 @@ pub async fn buscar_archivos(
     equipos: Vec<String>,
     texto: String,
 ) -> Answer<Aciertos> {
-    let needle = fold(texto.trim());
+    let needle = rede_core::text::fold(texto.trim());
     let mut found = Aciertos::default();
     if needle.chars().count() < 2 {
         return Ok(found);
@@ -439,6 +557,31 @@ pub async fn buscar_archivos(
         matches(&mut found, &equipo, &shares, &needle);
     }
     Ok(found)
+}
+
+/// Busca dentro de los archivos: lo hace el hub, preguntando a cada equipo.
+#[tauri::command]
+pub async fn buscar_contenido(sesion: State<'_, Sesion>, texto: String) -> Answer<Aciertos> {
+    if rede_core::text::terms(&texto).is_empty() {
+        return Ok(Aciertos::default());
+    }
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    let path = format!("{}?q={}", protocol::SEARCH_PATH, web::encode(&texto));
+    let found: protocol::SearchResults =
+        web::get_json(&entrada.target, &entrada.cookie, &path, MAX_JSON)
+            .await
+            .map_err(|e| sesion.failed(e))?;
+    let lista: Vec<_> = found
+        .hits
+        .into_iter()
+        .map(|h| (h.device, h.share, h.path, h.size, h.mtime))
+        .collect();
+    Ok(Aciertos {
+        total: lista.len(),
+        lista,
+        sin_mirar: found.skipped,
+        ordenado: true,
+    })
 }
 
 #[tauri::command]
@@ -500,6 +643,8 @@ pub async fn descargar(
         size: tam,
         origen: Origen::Hub(url),
     };
+    let parts = config::rede_home().is_ok_and(|home| i18n::load(&home).parts);
+    let ways = if parts { WAYS } else { 1 };
     let done = transferir(
         &sesion,
         id,
@@ -514,7 +659,7 @@ pub async fn descargar(
                     return Err(io::Error::from(ErrorKind::InvalidInput));
                 };
                 let mut parte = Parte::new(c.clone(), &p.rel);
-                traer(&entrada, url, &to, p.size, c, |n| parte.lleva(n)).await?;
+                traer(&entrada, url, &to, p.size, ways, c, |n| parte.lleva(n)).await?;
                 parte.lista();
                 mark_downloaded(&to);
                 Ok(true)
@@ -594,10 +739,13 @@ pub struct Resumen {
     hechos: usize,
     saltados: usize,
     fallidos: usize,
+    sin_comprobar: usize,
     /// El primer fallo.
     error: String,
     carpeta: String,
     cancelado: bool,
+    /// Apuntados para cuando el otro equipo pueda recibirlos.
+    en_espera: usize,
     #[serde(skip)]
     sin_sesion: bool,
 }
@@ -648,6 +796,7 @@ where
     let cuenta = Cuenta::new(piezas.len(), total);
     let done = Arc::new(Mutex::new(summary));
     let tally = done.clone();
+    let counts = cuenta.clone();
     let task = tauri::async_runtime::spawn(async move {
         let _aviso = Aviso::new(cuenta.clone(), canal);
         let one = |p: Pieza| {
@@ -686,6 +835,7 @@ where
         .map(|mut r| std::mem::take(&mut *r))
         .unwrap_or_default();
     summary.cancelado = cancelled;
+    summary.sin_comprobar = counts.cuantos_sin_comprobar();
     if summary.sin_sesion {
         sesion.set(None);
     }
@@ -698,23 +848,32 @@ async fn traer(
     url: &str,
     to: &Path,
     size: u64,
+    ways: usize,
     cuenta: Arc<Cuenta>,
     progress: impl FnMut(u64),
-) -> io::Result<u64> {
+) -> io::Result<()> {
     let (target, cookie) = (&entrada.target, &entrada.cookie);
+    let note = |done: web::Downloaded| {
+        if !done.verified {
+            cuenta.sin_comprobar();
+        }
+    };
     if size < DIRECT_FROM || !cuenta.probar_directo() {
-        return web::download(target, cookie, url, to, progress).await;
+        return web::download_ranges(target, cookie, url, to, size, ways, progress, None)
+            .await
+            .map(note);
     }
     let mut reached = false;
     let mut told = || {
         reached = true;
         cuenta.directa();
     };
-    let done = web::download_direct(target, cookie, url, to, progress, &mut told).await;
+    let told: Option<&mut (dyn FnMut() + Send)> = Some(&mut told);
+    let done = web::download_ranges(target, cookie, url, to, size, ways, progress, told).await;
     if !reached {
         cuenta.no_hay_directo();
     }
-    done
+    done.map(note)
 }
 
 /// Baja un archivo a su sitio sin pisar nada. `false`: ya estaba.
@@ -727,9 +886,19 @@ async fn fetch_into(
     cuenta: Arc<Cuenta>,
 ) -> io::Result<bool> {
     let (dir, name) = local_dir(root, rel)?;
-    // shortcut: mismo nombre y tamaño se da por el mismo archivo; comparar contenidos pediría que
-    // el agente diera huellas.
-    if std::fs::symlink_metadata(dir.join(&name)).is_ok_and(|m| m.is_file() && m.len() == size) {
+    // Con el mismo nombre y tamaño se comparan las huellas, también con las copias «nombre (n)»
+    // de otras veces: si ninguna coincide, queda como una más. Si el otro equipo no sabe darlas, se
+    // da por el mismo.
+    let copies: Vec<PathBuf> = (1..1000)
+        .map(|n| dir.join(numbered(&name, n)))
+        .map_while(|path| Some((std::fs::symlink_metadata(&path).ok()?, path)))
+        .filter(|(m, _)| m.is_file() && m.len() == size)
+        .map(|(_, path)| path)
+        .collect();
+    if !copies.is_empty()
+        && web::same_file(&entrada.target, &entrada.cookie, url, &copies, size).await?
+            != Some(false)
+    {
         cuenta.estaba(size);
         return Ok(false);
     }
@@ -740,7 +909,7 @@ async fn fetch_into(
     url.hash(&mut hasher);
     let staging = dir.join(format!(".{short}-{:x}.rede", hasher.finish()));
     let mut parte = Parte::new(cuenta.clone(), rel);
-    traer(entrada, url, &staging, size, cuenta, |n| parte.lleva(n)).await?;
+    traer(entrada, url, &staging, size, 1, cuenta, |n| parte.lleva(n)).await?;
     mark_downloaded(&staging);
     place(&staging, &dir, &name)?;
     parte.lista();
@@ -901,10 +1070,28 @@ async fn mandar(
 ) -> Answer<Resumen> {
     let entrada = sesion.current().ok_or_else(not_signed_in)?;
     too_many(piezas.len())?;
-    let summary = Resumen {
+    let mut summary = Resumen {
         saltados: skipped,
         ..Resumen::default()
     };
+    let devices: Vec<DeviceView> = web::get_json(
+        &entrada.target,
+        &entrada.cookie,
+        protocol::DEVICES_PATH,
+        MAX_JSON,
+    )
+    .await
+    .map_err(|e| sesion.failed(e))?;
+    if devices
+        .iter()
+        .any(|d| d.name == equipo && !(d.online && d.inbox))
+    {
+        summary.en_espera = piezas.len();
+        encolar(&entrada, &equipo, piezas)
+            .await
+            .map_err(|e| sesion.failed(e))?;
+        return Ok(summary);
+    }
     Ok(
         transferir(sesion, id, piezas, SENDS, progreso, summary, move |p, c| {
             let (entrada, equipo) = (entrada.clone(), equipo.clone());
@@ -932,6 +1119,45 @@ async fn mandar(
         })
         .await,
     )
+}
+
+/// `equipo` no puede recibir ahora: el agente de este lo mandará cuando pueda.
+async fn encolar(entrada: &Entrada, equipo: &str, piezas: Vec<Pieza>) -> io::Result<()> {
+    let mut new = Vec::new();
+    for p in piezas {
+        let source = match p.origen {
+            Origen::Local(path) => Source::file(&path).map_err(local)?.0,
+            Origen::Carpeta(root, rel) => Source::Folder { root, rel },
+            Origen::Hub(_) => {
+                return Err(io::Error::other(tr!(
+                    "{equipo} is off or does not receive files: sending between other devices cannot wait, try again when it is on",
+                    "{equipo} está apagado o no recibe archivos: enviar entre otros equipos no puede esperar, prueba cuando esté encendido"
+                )));
+            }
+        };
+        new.push(outbox::New {
+            source,
+            name: p.rel,
+            size: p.size,
+        });
+    }
+    let home = config::rede_home()?;
+    outbox::queue(&home, &entrada.target, &entrada.cookie, equipo, new).await
+}
+
+/// Lo que este equipo tiene esperando.
+#[tauri::command]
+pub async fn en_espera() -> Answer<Vec<outbox::Item>> {
+    tauri::async_runtime::spawn_blocking(|| config::rede_home().map(|h| outbox::list(&h)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancelar_espera(id: String) -> Answer<()> {
+    let home = config::rede_home().map_err(|e| e.to_string())?;
+    outbox::cancel(&home, &id).await.map_err(|e| e.to_string())
 }
 
 /// Pregunta qué archivos (o carpetas) y los manda a `equipo`. `None`: no se eligió nada.
@@ -978,6 +1204,50 @@ pub async fn enviar_soltado(
         .await
         .map_err(|e| e.to_string())?;
     mandar(&sesion, equipo, piezas, skipped, id, progreso).await
+}
+
+#[derive(Serialize)]
+pub struct Pendiente {
+    enviar: Vec<String>,
+    compartir: Vec<String>,
+}
+
+#[tauri::command]
+pub fn pedido(sesion: State<'_, Sesion>) -> Pendiente {
+    let show = |list: &[PathBuf]| list.iter().map(|p| p.display().to_string()).collect();
+    sesion.pedido.lock().map_or_else(
+        |_| Pendiente {
+            enviar: Vec::new(),
+            compartir: Vec::new(),
+        },
+        |p| Pendiente {
+            enviar: show(&p.enviar),
+            compartir: show(&p.compartir),
+        },
+    )
+}
+
+/// Confirmado en la ventana: manda a `equipo` los `n` primeros.
+#[tauri::command]
+pub async fn pedido_enviar(
+    sesion: State<'_, Sesion>,
+    equipo: String,
+    n: usize,
+    id: u32,
+    progreso: Channel<Avance>,
+) -> Answer<Resumen> {
+    // Antes de sacar nada de la espera: sin sesión se puede volver a intentar.
+    sesion.current().ok_or_else(not_signed_in)?;
+    let paths = sesion.confirmado(false, n);
+    let (piezas, skipped) = tauri::async_runtime::spawn_blocking(move || locales(paths))
+        .await
+        .map_err(|e| e.to_string())?;
+    mandar(&sesion, equipo, piezas, skipped, id, progreso).await
+}
+
+#[tauri::command]
+pub fn pedido_descartar(sesion: State<'_, Sesion>, compartir: bool, n: usize) {
+    sesion.confirmado(compartir, n);
 }
 
 /// Manda a `destino` lo marcado en una carpeta de otro equipo.
@@ -1079,6 +1349,40 @@ pub async fn mostrar_descarga(sesion: State<'_, Sesion>, id: u32) -> Answer<()> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn los_argumentos_de_un_menu_son_rutas_tal_cual() {
+        let cwd = Path::new("/casa");
+        let parse = |a: &[&str]| argumentos(a.iter().map(OsString::from), cwd);
+        let odd = [
+            "a b",
+            "it's \"q\"",
+            "100%20",
+            "ñandú",
+            "-rf",
+            "--",
+            "$(x);y",
+        ];
+        let mut args = vec!["send", "--"];
+        args.extend(odd);
+        let (share, paths) = parse(&args).unwrap();
+        assert!(!share);
+        assert_eq!(paths, odd.map(|p| cwd.join(p)));
+        let (share, paths) = parse(&["share", "file:///x/a%20b%25%22", "/y"]).unwrap();
+        assert!(share);
+        assert_eq!(paths, [Path::new("/x/a b%\""), Path::new("/y")]);
+        assert!(parse(&["agent"]).is_none() && parse(&[]).is_none());
+    }
+
+    #[test]
+    fn confirmar_no_incluye_lo_que_llego_despues() {
+        let sesion = Sesion::default();
+        sesion.pedir(false, vec!["/a".into()]);
+        sesion.pedir(false, vec!["/a".into(), "/b".into()]);
+        assert_eq!(sesion.confirmado(false, 1), [PathBuf::from("/a")]);
+        assert_eq!(sesion.confirmado(false, 9), [PathBuf::from("/b")]);
+        assert!(sesion.confirmado(true, 9).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1108,7 +1412,7 @@ mod tests {
     #[test]
     fn busca_sin_tildes_ni_mayusculas_en_todos_los_equipos() {
         for text in ["Canción", "Cancio\u{301}n", "CANCIÓN"] {
-            assert_eq!(fold(text), "cancion");
+            assert_eq!(rede_core::text::fold(text), "cancion");
         }
         let file = |path: String| FileEntry {
             path,

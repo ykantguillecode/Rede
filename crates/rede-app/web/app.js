@@ -184,7 +184,10 @@ function go(name) {
   vista = name;
   showView(state);
   if (name === "archivos" || name === "mapa") explore();
-  if (name === "ajustes") loadTailscale();
+  if (name === "ajustes") {
+    loadTailscale();
+    loadIntegrations();
+  }
 }
 
 function render(s) {
@@ -196,7 +199,7 @@ function render(s) {
   showView(s);
   $("aj-hub").hidden = !s.hub.instalado;
   for (const input of document.querySelectorAll("#ajustes input"))
-    input.checked = input.value === (input.name === "idioma" ? lang : theme);
+    input.checked = input.id === "trozos" ? s.trozos : input.value === (input.name === "idioma" ? lang : theme);
   $("resumen").removeAttribute("data-i18n");
   $("resumen").textContent = summary(s);
   status("pie-agente", s.agente);
@@ -211,11 +214,24 @@ function render(s) {
       act(b, "", () => invoke("quitar_carpeta", { nombre: name }))),
   ]);
 
+  list("maletines", s.maletines, t("bcNone"), (m) => {
+    const look = element("button", "", t("bcUpdate"));
+    look.addEventListener("click", () => act(look, t("bcLooking"), () => lookAt(m.id)));
+    const remove = confirmButton(t("bcRemove"), t("confirm"), (b) =>
+      act(b, "", () => invoke("maletin_quitar", { id: m.id })));
+    const buttons = element("span");
+    buttons.appendChild(look);
+    buttons.appendChild(remove);
+    return [m.ruta, t(m.original ? "bcOriginal" : "bcCopy", { device: m.equipo }), buttons];
+  });
+
   status("agente-estado", s.agente);
   $("bandeja-boton").textContent = t(s.bandeja ? "turnOff" : "turnOn");
   $("bandeja-boton").setAttribute("aria-label", t(s.bandeja ? "turnOff" : "turnOn") + " " + t("receive"));
   $("bandeja-estado").textContent = s.bandeja ? t("receivingIn", { path: s.bandeja }) : t("receiveHint");
   $("bandeja-abrir").hidden = !s.bandeja;
+  $("indice-boton").textContent = t(s.indice ? "turnOff" : "turnOn");
+  $("indice-boton").setAttribute("aria-label", t(s.indice ? "turnOff" : "turnOn") + " " + t("indexTitle"));
   toggle("agente-boton", s.agente, t("theConnection"));
   $("agente-boton").disabled = !s.hub_emparejado && !s.agente.instalado;
   const detail = s.hub_emparejado
@@ -253,6 +269,8 @@ function render(s) {
 async function refresh() {
   // Escondida en la bandeja no hay nada que pintar (y en la Pi cada consulta cuesta).
   if (document.hidden) return;
+  paintQueue();
+  paintRequest();
   try {
     const s = await invoke("estado");
     const text = JSON.stringify(s);
@@ -453,6 +471,8 @@ $("aqui").addEventListener("click", (e) =>
 // ---- Explorador de archivos ----
 
 let devices = null; // null: sin sesión
+let hubInfo = null; // el monitor del hub (null si es anterior a la 0.6.0)
+let paintedNode = "";
 let at = { equipo: null, carpeta: null, ruta: "" };
 let painted = "";
 let visit = 0;
@@ -622,6 +642,33 @@ function transferRow(id, title) {
   };
 }
 
+// Lo que espera a que su destino pueda recibirlo, al final del panel de transferencias.
+let queuePainted = "";
+
+async function paintQueue() {
+  const items = await invoke("en_espera").catch(() => []);
+  const signature = JSON.stringify([lang, items]);
+  if (signature === queuePainted) return;
+  queuePainted = signature;
+  for (const row of document.querySelectorAll("#traslados .espera")) row.remove();
+  for (const item of items) {
+    const row = element("div", "traslado espera");
+    const head = element("div", "cabecera");
+    head.appendChild(element("strong", "", clean(item.name) + " → " + clean(item.device)));
+    const cancel = element("button", "plano", t("cancel"));
+    cancel.addEventListener("click", () => act(cancel, "", async () => {
+      await invoke("cancelar_espera", { id: item.id });
+      await paintQueue();
+    }));
+    head.appendChild(cancel);
+    const state = t(item.state === "failed" ? "queueFailed" : item.state === "sending" ? "queueSending" : "queueWaiting");
+    row.appendChild(head);
+    row.appendChild(element("p", "cifras", item.error ? state + " · " + clean(item.error) : state));
+    $("traslados").appendChild(row);
+  }
+  $("traslados").hidden = !$("traslados").firstChild;
+}
+
 // Lanza `command` y lo enseña en el panel. La fila sale con el primer aviso: si se cancela al
 // elegir archivos o carpeta, no hay fila. `ending` dice qué poner al acabar.
 async function transfer(title, command, args, ending, folder) {
@@ -640,6 +687,8 @@ async function transfer(title, command, args, ending, folder) {
     if (!r) return;
     if (!row) row = transferRow(id, title);
     let text = r.cancelado ? t("cancelled") : ending(r);
+    if (r.en_espera) paintQueue();
+    if (r.sin_comprobar) text += " " + t("unverified", { n: r.sin_comprobar });
     if (r.error) text += " " + clean(r.error);
     row.end(text, r.fallidos > 0, folder && r.hechos > 0);
   } catch (e) {
@@ -893,7 +942,7 @@ function paintRows(listing) {
   let note = "";
   if (listing && listing.lista) {
     const base = (r) => r.slice(r.lastIndexOf("/") + 1);
-    const hits = listing.lista.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[3] - b[3] : sort.col === "fecha" ? a[4] - b[4] : collate(base(a[2]), base(b[2]))));
+    const hits = listing.ordenado ? listing.lista : listing.lista.slice().sort((a, b) => sort.dir * (sort.col === "tamano" ? a[3] - b[3] : sort.col === "fecha" ? a[4] - b[4] : collate(base(a[2]), base(b[2]))));
     for (const [equipo, carpeta, ruta, size, mtime] of hits) {
       const slash = ruta.lastIndexOf("/");
       const name = ruta.slice(slash + 1);
@@ -911,6 +960,8 @@ function paintRows(listing) {
     }
     if (listing.total > listing.lista.length) note = t("narrow", { n: listing.total - listing.lista.length });
     else if (!listing.total) note = t("noHits");
+    if (listing.sin_mirar && listing.sin_mirar.length)
+      note += " " + t("notSearched", { names: listing.sin_mirar.map(clean).join(", ") });
   } else if (!at.equipo) {
     for (const d of devices)
     {
@@ -963,6 +1014,17 @@ function paintRows(listing) {
     th.setAttribute("aria-sort", th.dataset.col === sort.col ? (sort.dir > 0 ? "ascending" : "descending") : "none");
 }
 
+// Buscar dentro pregunta a todos los equipos: el reloj de `explore` no lo repite cada 5 s.
+let contents = null;
+async function searchContents(texto) {
+  if (!contents || contents.texto !== texto || Date.now() - contents.at > 30000) {
+    const listing = await invoke("buscar_contenido", { texto });
+    contents = { texto, listing, at: Date.now() };
+  }
+  return contents.listing;
+}
+$("en-contenido").addEventListener("change", () => { painted = ""; explore(); });
+
 let tried = false;
 let picked = null; // equipo elegido en el esquema de la red ("#hub" para el hub)
 
@@ -973,16 +1035,19 @@ async function explore() {
   try {
     // Sin hub (primera vez, o sin emparejar) no hay a quién preguntar ni contraseña que probar.
     const hubless = !state.hub_emparejado && !state.hub.instalado;
-    let found = hubless ? null : await invoke("equipos_hub");
+    let red = hubless ? null : await invoke("equipos_hub");
     // Con la contraseña recordada se entra solo. Un intento hasta que vuelva a haber sesión, para
     // no insistir contra un hub que la rechaza.
-    if (found === null && !tried) {
+    if (red === null && !tried) {
       tried = true;
-      if (await invoke("entrar_guardada")) found = await invoke("equipos_hub");
+      if (await invoke("entrar_guardada")) red = await invoke("equipos_hub");
     }
+    const found = red && red.equipos;
     if (found !== null) tried = false;
     if (mine !== visit) return;
     devices = found;
+    hubInfo = red && red.hub;
+    paintRequest();
     $("sin-hub").hidden = !hubless;
     $("sesion").hidden = found !== null || hubless;
     $("navegacion").hidden = found === null;
@@ -992,16 +1057,17 @@ async function explore() {
       // Los archivos solo se piden si se están mirando; el estado de los equipos, siempre.
       if (vista === "archivos") {
         const texto = $("q").value.trim();
-        if (texto.length >= 2) listing = await invoke("buscar_archivos", { equipos: found.map((d) => d.nombre), texto });
+        if (texto.length >= 2 && $("en-contenido").checked) listing = await searchContents(texto);
+        else if (texto.length >= 2) listing = await invoke("buscar_archivos", { equipos: found.map((d) => d.nombre), texto });
         else if (at.carpeta) listing = await invoke("listar", at);
       }
       if (mine !== visit) return;
     }
     const target = found && found.filter((d) => d.nombre === at.equipo)[0];
-    $("enviar").hidden = $("enviar-carpeta").hidden = !(target && target.recibe);
+    $("enviar").hidden = $("enviar-carpeta").hidden = !target;
     $("q").setAttribute("placeholder", t("searchFiles"));
     $("q").setAttribute("aria-label", t("searchFiles"));
-    const signature = JSON.stringify([lang, vista, at, sort, picked, found && found.map((d) => [d.nombre, d.conectado, d.carpetas, d.recibe, d.visto]), listing]);
+    const signature = JSON.stringify([lang, vista, at, sort, picked, found && found.map((d) => [d.nombre, d.conectado, d.carpetas, d.recibe, d.visto, d.en_hub, d.detalle && d.detalle.estado]), listing]);
     if (signature !== painted) {
       painted = signature;
       const here = $("q").value.trim().length >= 2 ? "" : JSON.stringify([at.equipo, at.carpeta, at.ruta]);
@@ -1014,6 +1080,12 @@ async function explore() {
       }
       if (vista === "mapa") paintMap();
       paintSelection();
+    }
+    // Las cifras del monitor cambian solas: se repinta la ficha, sin quitar el foco de un botón.
+    const figures = JSON.stringify([hubInfo, devices]);
+    if (vista === "mapa" && devices !== null && figures !== paintedNode && !$("nodo").contains(document.activeElement)) {
+      paintedNode = figures;
+      paintNodeInfo();
     }
   } catch (e) {
     if (mine === visit) say(String(e), true);
@@ -1032,6 +1104,7 @@ $("actualizar").addEventListener("click", async () => {
   button.classList.add("girando");
   painted = "";
   last = "";
+  contents = null;
   await Promise.all([refresh(), explore()]);
   setTimeout(() => button.classList.remove("girando"), 400);
 });
@@ -1045,6 +1118,8 @@ $("navegador").addEventListener("click", (e) => act(e.target, "", () => invoke("
 $("mostrar").addEventListener("click", (e) => act(e.target, "", () => invoke("mostrar_descarga")));
 $("bandeja-boton").addEventListener("click", (e) =>
   act(e.target, "", () => invoke("bandeja", { encender: !state.bandeja })));
+$("indice-boton").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("indexar", { encender: !state.indice })));
 $("bandeja-abrir").addEventListener("click", (e) => act(e.target, "", () => invoke("abrir_bandeja")));
 // Manda archivos a un equipo con la orden `command` ("enviar" pregunta cuáles; "enviar_soltado" usa lo soltado).
 function sendTo(equipo, command, carpetas) {
@@ -1062,7 +1137,7 @@ function dropTarget(x, y) {
   const name = device ? device.dataset.equipo : vista === "archivos" && at.equipo && el.closest("#explorador") ? at.equipo : null;
   if (name) {
     const target = devices && devices.filter((d) => d.nombre === name)[0];
-    return { kind: "equipo", name, node: device || document.querySelector(".tabla"), ok: Boolean(target && target.recibe) };
+    return { kind: "equipo", name, node: device || document.querySelector(".tabla"), ok: Boolean(target) };
   }
   if (vista === "equipo" && el.closest("#zona-carpetas")) return { kind: "carpetas", node: $("zona-carpetas"), ok: true };
   return null;
@@ -1073,7 +1148,7 @@ function markDrop(target) {
   if (target) target.node.classList.add(target.ok ? "suelta-si" : "suelta-no");
 }
 
-window.__TAURI__.event.listen("arrastre", (event) => {
+window.__TAURI__.event.listen("arrastre-main", (event) => {
   const p = event.payload;
   if (p.fase === "sale") return markDrop(null);
   const target = dropTarget(p.x, p.y);
@@ -1081,8 +1156,101 @@ window.__TAURI__.event.listen("arrastre", (event) => {
   markDrop(null);
   if (!target) say(t("dropNowhere"), true);
   else if (target.kind === "carpetas") act($("anadir"), "", () => invoke("anadir_soltado"));
-  else if (!target.ok) say(t("notReceiving", { device: clean(target.name) }), true);
+  else if (!target.ok) say(t("dropNowhere"), true);
   else sendTo(target.name, "enviar_soltado");
+});
+
+// Lo pedido desde el menú de un archivo: se enseña y no se hace nada hasta confirmarlo.
+let requestPainted = "";
+let shown = { enviar: 0, compartir: 0 };
+
+async function paintRequest() {
+  const p = await invoke("pedido").catch(() => null);
+  if (!p) return;
+  const names = (devices || []).map((d) => [d.nombre, d.conectado]);
+  const signature = JSON.stringify([lang, p, names]);
+  if (signature === requestPainted) return;
+  requestPainted = signature;
+  shown = { enviar: p.enviar.length, compartir: p.compartir.length };
+  for (const kind of ["enviar", "compartir"]) {
+    $("pedido-" + kind).hidden = !p[kind].length;
+    const ul = $("pedido-" + kind + "-lista");
+    ul.textContent = "";
+    for (const path of p[kind]) ul.appendChild(element("li", "", clean(path)));
+  }
+  $("pedido").hidden = !p.enviar.length && !p.compartir.length;
+  const select = $("pedido-equipo");
+  const chosen = select.value;
+  select.textContent = "";
+  for (const [name, online] of names) {
+    const option = element("option", "", online ? clean(name) : t("deviceWaits", { name: clean(name) }));
+    option.value = name;
+    select.appendChild(option);
+  }
+  if (names.some(([name]) => name === chosen)) select.value = chosen;
+  $("pedido-si").disabled = !names.length;
+  $("pedido-sesion").hidden = Boolean(names.length);
+}
+
+window.__TAURI__.event.listen("pedido", () => { explore(); paintRequest(); });
+$("pedido-si").addEventListener("click", async () => {
+  const equipo = $("pedido-equipo").value;
+  const n = shown.enviar;
+  $("pedido-enviar").hidden = true;
+  await transfer(t("sendingTitle", { device: clean(equipo) }), "pedido_enviar", { equipo, n }, sentText, false);
+  requestPainted = "";
+  paintRequest();
+});
+$("pedido-compartir-si").addEventListener("click", (e) =>
+  act(e.target, "", () => invoke("pedido_compartir", { n: shown.compartir })));
+for (const [button, compartir, kind] of [["pedido-no", false, "enviar"], ["pedido-compartir-no", true, "compartir"]]) {
+  $(button).addEventListener("click", async () => {
+    await invoke("pedido_descartar", { compartir, n: shown[kind] });
+    paintRequest();
+  });
+}
+
+// Menús contextuales y widget del escritorio.
+async function loadIntegrations() {
+  const found = await invoke("integraciones").catch((e) => say(String(e), true));
+  if (!found) return;
+  list("integraciones", found.lista, "", (i) => {
+    const button = element("button", "", t(i.instalada ? "uninstall" : "install"));
+    button.setAttribute("aria-label", button.textContent + " " + i.nombre);
+    button.addEventListener("click", () => act(button, "", async () => {
+      await invoke("integrar", { id: i.id, poner: !i.instalada });
+      await loadIntegrations();
+    }));
+    return [i.nombre, "", button];
+  });
+  $("integraciones-nota").textContent = found.nota || "";
+}
+$("abrir-panel").addEventListener("click", () => invoke("abrir_panel"));
+
+// Maletines: primero se enseña qué va a pasar y solo eso se aplica.
+async function lookAt(id) {
+  $("maletin-plan").hidden = true;
+  const v = await invoke("maletin_ver", { id });
+  list("maletin-lineas", v.lineas, t("bcSame"), (line) => [line]);
+  $("maletin-muchos").checked = false;
+  $("maletin-muchos-caja").hidden = !v.muchos;
+  $("maletin-plan").hidden = false;
+}
+$("maletin-si").addEventListener("click", (e) => act(e.target, t("bcApplying"), async () => {
+  const done = await invoke("maletin_aplicar", { muchos: $("maletin-muchos").checked });
+  $("maletin-plan").hidden = true;
+  return done;
+}));
+$("maletin-no").addEventListener("click", () => { $("maletin-plan").hidden = true; });
+$("maletin-nuevo").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.target;
+  act(form.querySelector("button"), "", async () => {
+    const code = await invoke("maletin_nuevo", { equipo: form.elements.equipo.value, codigo: form.elements.codigo.value });
+    $("maletin-codigo").textContent = code || "";
+    $("maletin-codigo").hidden = !code;
+    return code ? t("bcCreated") : "";
+  });
 });
 
 // De una vez: marcar casilla a casilla repintaba la de arriba a mitad y la desmarcaba.
@@ -1104,7 +1272,9 @@ function selection() {
 }
 
 const downloadedText = (r) => t("downloadedMany", { done: r.hechos, skipped: r.saltados, failed: r.fallidos, path: clean(r.carpeta) });
-const sentText = (r) => t("sentSummary", { done: r.hechos, skipped: r.saltados, failed: r.fallidos });
+const sentText = (r) => r.en_espera
+  ? t("queuedSummary", { n: r.en_espera })
+  : t("sentSummary", { done: r.hechos, skipped: r.saltados, failed: r.fallidos });
 
 $("bajar-varios").addEventListener("click", () =>
   transfer(t("downloadingTitle", { name: clean(at.carpeta) }), "descargar_varios", selection(), downloadedText, true));
@@ -1137,7 +1307,8 @@ setInterval(explore, 5000);
 for (const input of document.querySelectorAll("#ajustes input")) {
   input.addEventListener("change", async () => {
     const value = (name) => document.querySelector("input[name=" + name + "]:checked").value;
-    await act(input, "", () => invoke("ajustes", { idioma: value("idioma"), tema: value("tema") }));
+    const ajustes = { idioma: value("idioma"), tema: value("tema"), trozos: $("trozos").checked };
+    await act(input, "", () => invoke("ajustes", ajustes));
     input.focus();
   });
 }
@@ -1191,20 +1362,31 @@ function paintMap() {
   const [cx, cy, rx, ry] = [320, 200, 230, 135];
   const links = svg("g");
   const nodes = svg("g");
-  devices.forEach((d, i) => {
-    const angle = -Math.PI / 2 + (2 * Math.PI * i) / devices.length;
+  // El equipo que además es el hub no va aparte: es el nodo central.
+  const central = devices.find((d) => d.en_hub);
+  if (central && picked === "#hub") picked = central.nombre;
+  const others = devices.filter((d) => d !== central);
+  others.forEach((d, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / others.length;
     const [x, y] = [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)];
     links.appendChild(svg("line", { "class": "enlace" + (d.conectado ? " activo" : ""), x1: cx, y1: cy, x2: x, y2: y }));
-    const node = mapNode(d.nombre, clean(d.nombre), x, y, devices.length > 10 ? 18 : 24, "equipo", d.conectado, GLYPHS.equipo);
+    const node = mapNode(d.nombre, clean(d.nombre), x, y, others.length > 10 ? 18 : 24, "equipo", d.conectado, GLYPHS.equipo);
     node.dataset.equipo = d.nombre; // también se puede soltar archivos encima
     nodes.appendChild(node);
   });
   map.appendChild(links);
   map.appendChild(nodes);
-  map.appendChild(mapNode("#hub", t("hubNav"), cx, cy, 32, "hub", true, GLYPHS.hub));
+  const hubNode = mapNode(central ? central.nombre : "#hub", central ? clean(central.nombre) : t("hubNav"), cx, cy, 32, "hub", true, GLYPHS.hub);
+  if (central) hubNode.dataset.equipo = central.nombre;
+  map.appendChild(hubNode);
   const online = devices.filter((d) => d.conectado).length;
   $("mapa-nota").textContent = devices.length ? t("networkCount", { online: online, total: devices.length }) : t("networkEmpty");
   paintNodeInfo();
+}
+
+function span(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  return Math.floor(minutes / 60) + " h " + (minutes % 60) + " min";
 }
 
 function infoRow(dl, name, value) {
@@ -1224,18 +1406,27 @@ function paintNodeInfo() {
   }
   const dl = element("dl");
   const actions = element("div", "acciones-fila");
-  if (picked === "#hub") {
-    box.appendChild(element("h3", "", t("hubNav")));
+  const d = devices.filter((x) => x.nombre === picked)[0];
+  const isHub = picked === "#hub" || (d && d === devices.find((x) => x.en_hub));
+  box.appendChild(element("h3", "", d ? clean(d.nombre) : t("hubNav")));
+  if (isHub) {
+    if (d) box.appendChild(element("p", "ayuda", t("hubNav")));
     const online = devices.filter((d) => d.conectado).length;
     infoRow(dl, t("nodeAddress"), state.hub_emparejado ? clean(state.hub_emparejado) : t("onThisDevice"));
     infoRow(dl, t("nodeDevices"), t("networkCount", { online: online, total: devices.length }));
-    const web = element("button", "primario", t("openWebPage"));
+    if (hubInfo) {
+      infoRow(dl, t("nodeVersion"), clean(hubInfo.version));
+      infoRow(dl, t("nodeUptime"), span(hubInfo.uptime));
+      if (hubInfo.free !== null) infoRow(dl, t("nodeHubFree"), bytes(hubInfo.free));
+      infoRow(dl, t("nodeTransfers"), String(hubInfo.transfers));
+    }
+    const web = element("button", d ? "" : "primario", t("openWebPage"));
     web.addEventListener("click", () => act(web, "", () => invoke("abrir_archivos")));
     actions.appendChild(web);
-  } else {
-    const d = devices.filter((x) => x.nombre === picked)[0];
-    box.appendChild(element("h3", "", clean(d.nombre)));
-    const status = element("p", "estado" + (d.conectado ? " activo" : ""), t(d.conectado ? "online" : "offline"));
+  }
+  if (d) {
+    const state = d.detalle ? d.detalle.estado : d.conectado ? "online" : "off";
+    const status = element("p", "estado" + (d.conectado ? " activo" : ""), t({ online: "online", silent: "silent", old: "oldAgent", off: "offline" }[state]));
     box.appendChild(status);
     if (!d.conectado) infoRow(dl, t("nodeLastSeen"), d.visto ? new Date(d.visto * 1000).toLocaleString(lang) : t("never"));
     const shares = Object.keys(d.carpetas || {});
@@ -1244,16 +1435,27 @@ function paintNodeInfo() {
     if (shares.length > 8) list.appendChild(element("li", "", "…"));
     infoRow(dl, t("nodeFolders"), shares.length ? list : t("noShares"));
     infoRow(dl, t("nodeReceives"), t(d.recibe ? "yes" : "no"));
+    const x = d.detalle || {};
+    if (x.version) infoRow(dl, t("nodeVersion"), clean(x.version));
+    if (x.sistema) infoRow(dl, t("nodeSystem"), clean(x.sistema));
+    if (x.latencia != null) infoRow(dl, t("nodeLatency"), x.latencia + " ms");
+    if (x.libre != null) infoRow(dl, t("nodeFree"), bytes(x.libre));
+    if (x.encendido != null) infoRow(dl, t("nodeUptime"), span(x.encendido));
+    if (x.cola) infoRow(dl, t("nodeQueued"), String(x.cola));
+    if (x.historial && x.historial.length) {
+      const changes = element("ul");
+      for (const [when, up] of x.historial.slice(-6).reverse()) {
+        changes.appendChild(element("li", "", new Date(when * 1000).toLocaleTimeString(lang) + " · " + t(up ? "online" : "offline")));
+      }
+      infoRow(dl, t("nodeHistory"), changes);
+    }
     const files = element("button", "primario", t("viewFiles"));
     files.addEventListener("click", () => move(d.nombre));
     actions.appendChild(files);
     const send = element("button", "", t("sendFiles"));
-    send.disabled = !(d.conectado && d.recibe);
-    if (send.disabled) send.title = t("sendOff");
     send.addEventListener("click", () => sendTo(d.nombre, "enviar"));
     actions.appendChild(send);
     const sendFolder = element("button", "", t("sendFolder"));
-    sendFolder.disabled = send.disabled;
     sendFolder.addEventListener("click", () => sendTo(d.nombre, "enviar", true));
     actions.appendChild(sendFolder);
   }

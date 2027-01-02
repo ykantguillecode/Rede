@@ -42,8 +42,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: macOS mínimo 11.0
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
       - name: Pruebas
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         run: cargo test --locked
       - name: Empaquetar
         shell: bash
@@ -56,6 +59,17 @@ jobs:
           cp "target/${{ matrix.target }}/release/rede$ext" "crates/rede-app/binaries/rede-${{ matrix.target }}$ext"
           cd crates/rede-app
           npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.bundle.conf.json
+      # `minos` (o `version` en el formato antiguo) de cada ejecutable: si pasa de 11.0, Big Sur no lo abre.
+      - name: Comprobar el macOS mínimo
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          for bin in rede rede-app; do
+            vtool -show-build "target/${{ matrix.target }}/release/$bin" | tee /dev/stderr | awk '
+              $1 == "cmd" { old = $2 == "LC_VERSION_MIN_MACOSX" }
+              $1 == "minos" || (old && $1 == "version") { seen = 1; split($2, v, "."); if (v[1] > 11 || (v[1] == 11 && v[2] > 0)) bad = 1 }
+              END { exit bad || !seen }'
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}

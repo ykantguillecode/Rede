@@ -2,6 +2,7 @@
 //! saber si cabe y colocarlo sin pisar nada.
 
 use crate::path::win_part_ok;
+use crate::protocol::transfer_id_ok;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,32 @@ pub fn clean_name(name: &str) -> String {
     if out.is_empty() { "file".into() } else { out }
 }
 
+/// El nombre número `n` que prueba `place`: «name», «name (2)», «name (3)»...
+pub fn numbered(name: &str, n: u32) -> String {
+    let (stem, ext) = split_ext(name);
+    match n {
+        1 => name.to_owned(),
+        _ => format!("{stem} ({n}){ext}"),
+    }
+}
+
+/// Un temporal de un envío reanudable: (identificador, lo que va detrás del punto). `part`,
+/// `json` o `json.tmp.*`; cualquier otro nombre no es nuestro.
+pub fn transfer_temp(name: &str) -> Option<(&str, &str)> {
+    let (id, ext) = name.strip_prefix(".rede-")?.split_once('.')?;
+    let ours = ext == "part" || ext == "json" || ext.starts_with("json.tmp.");
+    (ours && transfer_id_ok(id)).then_some((id, ext))
+}
+
+/// Borra los envíos a medias de una carpeta que deja de ser la de entrada.
+pub fn forget_transfers(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().and_then(transfer_temp).is_some() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// `foto.jpg` -> (`foto`, `.jpg`).
 fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -71,13 +98,8 @@ pub fn mark_downloaded(path: &Path) {
 /// El nombre se reserva creándolo (`create_new` falla si hay algo, aunque sea un symlink o el
 /// mismo nombre escrito con otra forma Unicode) y el `rename` solo sustituye esa reserva.
 pub fn place(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
-    let (stem, ext) = split_ext(name);
     for n in 1..1000 {
-        let target = dir.join(if n == 1 {
-            name.to_owned()
-        } else {
-            format!("{stem} ({n}){ext}")
-        });
+        let target = dir.join(numbered(name, n));
         match OpenOptions::new()
             .write(true)
             .create_new(true)

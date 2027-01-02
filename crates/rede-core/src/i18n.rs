@@ -32,6 +32,8 @@ pub struct Settings {
     pub lang: String,
     /// "system", "light" o "dark".
     pub theme: String,
+    /// Bajar los archivos grandes en varios tramos a la vez.
+    pub parts: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +41,7 @@ impl Default for Settings {
         Settings {
             lang: "en".into(),
             theme: "system".into(),
+            parts: false,
         }
     }
 }

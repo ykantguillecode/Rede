@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rede_core::auth::{hex, random_bytes};
-use rede_core::protocol::{Fetch, HubMsg};
+use rede_core::protocol::{Fetch, HASH_HEADER, HubMsg};
 use rede_core::protocol::{STATUS_HEADER, UPLOAD_STATUSES};
 use rede_core::tr;
 use std::time::Duration;
@@ -242,6 +242,10 @@ pub(crate) async fn upload(
         res.headers_mut()
             .insert(header::CONTENT_RANGE, range.clone());
     }
+    // El hub no la calcula ni la comprueba: pasa tal cual.
+    if let Some(hash) = headers.get(HASH_HEADER).filter(|v| v.len() == 64) {
+        res.headers_mut().insert(HASH_HEADER, hash.clone());
+    }
     if reply.send(res).is_err() {
         return StatusCode::GONE.into_response();
     }
@@ -316,6 +320,8 @@ mod tests {
         let mut ws = ws(port, Some(&token)).await.unwrap();
         ws.send(Message::text(
             serde_json::to_string(&AgentMsg::Hello {
+                proto: 0,
+                info: None,
                 hash: "h".into(),
                 inbox: false,
                 direct: false,
@@ -378,6 +384,7 @@ mod tests {
                 hash: "h".into(),
                 last_seen: 0,
                 shares: Default::default(),
+                on_hub: false,
             };
             state.lock().await.devices.insert("pc".into(), device);
             let res = http(port, "GET", "/dl/pc/docs/a", &cookie, "").await;

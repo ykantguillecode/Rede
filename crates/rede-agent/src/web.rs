@@ -1,22 +1,28 @@
 //! Lo que la app usa para mirar los archivos del hub: las mismas rutas que la web, con la misma
 //! contraseña y sesión, y siempre por TLS con la huella fijada (nunca a un hub sin comprobar).
 
-use crate::tls;
+use crate::{hash, pool, upload};
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::{Method, Response, StatusCode, header};
-use hyper_util::rt::TokioIo;
 use rede_core::protocol;
 use rede_core::tr;
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
+
+mod bench;
+mod ranges;
+pub use bench::bench;
+pub use ranges::{MAX_WAYS, PARTS_FROM, download_ranges};
 
 /// Lo más que se espera sin recibir nada. El hub aguarda a que el otro equipo empiece a enviar.
 const SILENCE: Duration = Duration::from_secs(70);
@@ -70,7 +76,23 @@ fn refused(status: StatusCode) -> io::Error {
     io::Error::new(kind, message)
 }
 
-async fn request(
+/// Con qué se presenta quien envía: la sesión del dueño, o el pase del agente para lo encolado.
+#[derive(Clone, Copy)]
+pub(crate) enum Who<'a> {
+    Session(&'a str),
+    Agent(&'a str),
+}
+
+impl Who<'_> {
+    pub(crate) fn header(self) -> (header::HeaderName, String) {
+        match self {
+            Who::Session(cookie) => (header::COOKIE, cookie.to_owned()),
+            Who::Agent(token) => (header::AUTHORIZATION, format!("Bearer {token}")),
+        }
+    }
+}
+
+pub(crate) async fn request(
     target: &Target,
     method: Method,
     path: &str,
@@ -78,11 +100,6 @@ async fn request(
     body: String,
     extra: &[(header::HeaderName, String)],
 ) -> io::Result<Response<Incoming>> {
-    let (stream, _) = tls::connect(&target.addr, Some(target.pin)).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    tokio::spawn(connection);
     let mut request = hyper::Request::builder()
         .method(method)
         .uri(path)
@@ -96,13 +113,13 @@ async fn request(
     if !body.is_empty() {
         request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
     }
+    let body = Full::new(Bytes::from(body)).map_err(|never| match never {});
     let request = request
-        .body(Full::new(Bytes::from(body)))
+        .body(body.boxed_unsync())
         .map_err(io::Error::other)?;
-    timeout(SILENCE, sender.send_request(request))
+    timeout(SILENCE, pool::send(&target.addr, target.pin, request))
         .await
         .map_err(|_| silent())?
-        .map_err(io::Error::other)
 }
 
 /// Cada byte fuera de lo seguro va como `%XX`: los nombres de archivo pueden llevar de todo.
@@ -243,44 +260,267 @@ pub async fn send_file_as(
 }
 
 /// Como `send_file_as`, con el archivo ya abierto por quien ha comprobado de dónde sale.
+/// Si quien recibe sabe reanudar, un corte sigue por donde iba y el archivo se comprueba.
 pub async fn send_open(
     target: &Target,
     cookie: &str,
     device: &str,
     file: std::fs::File,
     name: &str,
-    progress: impl FnMut(u64) + Send,
+    mut progress: impl FnMut(u64) + Send,
 ) -> io::Result<String> {
-    let file = tokio::fs::File::from_std(file);
-    let meta = file.metadata().await?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             tr!("that is not a file", "eso no es un archivo"),
         ));
     }
-    let size = meta.len();
-    // Exactamente `size` bytes: si el archivo crece mientras tanto, lo nuevo no va.
-    let chunks = stream::try_unfold((file.take(size), 0u64), move |(mut file, sent)| {
-        let mut buf = vec![0u8; CHUNK];
-        async move {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                return if sent == size {
-                    Ok(None)
-                } else {
-                    Err(io::Error::from(ErrorKind::UnexpectedEof))
-                };
-            }
-            buf.truncate(n);
-            Ok(Some((
-                Frame::data(Bytes::from(buf)),
-                (file, sent + n as u64),
-            )))
+    let file = Arc::new(file);
+    let mut id = new_id()?;
+    let mut stamp = upload::etag(&meta);
+    let mut retries = RETRIES.iter();
+    // Con algo ya mandado, que el otro equipo se apague un momento no es el final.
+    let (mut started, mut damaged) = (false, false);
+    loop {
+        // Si el archivo ha cambiado, lo que haya llegado no sirve.
+        let meta = file.metadata()?;
+        let (size, now) = (meta.len(), upload::etag(&meta));
+        if now != stamp {
+            (id, stamp) = (new_id()?, now);
         }
-    });
-    let body = StreamBody::new(chunks);
-    send_body(target, cookie, device, name, size, body, progress).await
+        // Seguir uno pequeño no merece preguntar antes: si quien recibe ya ha dicho que sabe, se
+        // manda desde cero con su huella. Tras un corte sí se pregunta.
+        let known = (target.pin, device.to_owned());
+        let direct = !started && !damaged && size <= NO_OFFER && resumes().contains(&known);
+        let offered = protocol::Offer {
+            id: id.clone(),
+            name: name.to_owned(),
+            size,
+            stamp: stamp.clone(),
+        };
+        let asked = match direct {
+            true => Ok(Offered::From(0)),
+            false => offer(target, Who::Session(cookie), device, &offered).await,
+        };
+        let cut = match asked {
+            Ok(Offered::Old) => {
+                let body = StreamBody::new(chunks(file, 0, size, None));
+                let (who, to) = (Who::Session(cookie), protocol::SEND_PATH);
+                let response =
+                    send_body(target, who, to, device, name, size, &[], body, progress).await?;
+                return saved(response, name).await;
+            }
+            Ok(Offered::Saved(name)) => return Ok(name),
+            Ok(Offered::From(offset)) => {
+                if !direct {
+                    resumes().insert(known.clone());
+                }
+                let sent = push(
+                    target,
+                    Who::Session(cookie),
+                    device,
+                    &offered,
+                    offset,
+                    &file,
+                    &mut progress,
+                )
+                .await;
+                // Con la oferta hecha o el archivo a medio ir, un corte se reintenta.
+                let off = matches!(&sent, Ok(r) if r.status() == StatusCode::SERVICE_UNAVAILABLE);
+                if direct && off {
+                    return Err(not_sent(StatusCode::SERVICE_UNAVAILABLE));
+                }
+                started = true;
+                match sent {
+                    Ok(response) => match response.status().as_u16() {
+                        // El otro equipo (o el hub) es ahora de antes: se vuelve a preguntar.
+                        404 | 501 if direct => {
+                            resumes().remove(&known);
+                            started = false;
+                            continue;
+                        }
+                        422 if !damaged => {
+                            damaged = true;
+                            id = new_id()?;
+                            continue;
+                        }
+                        429 | 502..=504 => not_sent(response.status()),
+                        _ => return saved(response, name).await,
+                    },
+                    Err(e) => e,
+                }
+            }
+            Ok(Offered::No(status)) => {
+                if !(started && matches!(status.as_u16(), 429 | 502..=504)) {
+                    return Err(not_sent(status));
+                }
+                not_sent(status)
+            }
+            Err(e) if started && e.kind() != ErrorKind::PermissionDenied => e,
+            Err(e) => return Err(e),
+        };
+        match retries.next() {
+            Some(wait) => tokio::time::sleep(Duration::from_secs(*wait)).await,
+            None => return Err(cut),
+        }
+    }
+}
+
+/// Hasta este tamaño no se pregunta cuánto hay ya.
+const NO_OFFER: u64 = 8 << 20;
+
+/// (huella del hub, equipo).
+type Peer = ([u8; 32], String);
+
+/// Los que ya han contestado a una oferta: entienden un envío reanudable.
+fn resumes() -> std::sync::MutexGuard<'static, HashSet<Peer>> {
+    static KNOWN: LazyLock<Mutex<HashSet<Peer>>> = LazyLock::new(Default::default);
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_id() -> io::Result<String> {
+    Ok(rede_core::auth::hex(&rede_core::auth::random_bytes::<16>()?))
+}
+
+pub(crate) enum Offered {
+    /// El hub o quien recibe son de antes: se manda entero, como siempre.
+    Old,
+    /// Ya había llegado, con este nombre.
+    Saved(String),
+    /// Hay que mandar desde aquí.
+    From(u64),
+    /// No, con este código.
+    No(StatusCode),
+}
+
+pub(crate) async fn offer(
+    target: &Target,
+    who: Who<'_>,
+    device: &str,
+    offered: &protocol::Offer,
+) -> io::Result<Offered> {
+    let prefix = match who {
+        Who::Session(_) => protocol::OFFER_PATH,
+        Who::Agent(_) => protocol::AGENT_OFFER_PATH,
+    };
+    let path = format!("{prefix}/{}", encode(device));
+    let extra = [
+        (
+            header::HeaderName::from_static(protocol::SEND_HEADER),
+            "1".to_owned(),
+        ),
+        who.header(),
+    ];
+    let body = serde_json::to_string(offered)?;
+    let response = request(target, Method::POST, &path, "", body, &extra).await?;
+    let status = response.status();
+    if response.headers().contains_key(protocol::QUEUE_HEADER) {
+        return Ok(Offered::No(StatusCode::GONE));
+    }
+    match status.as_u16() {
+        404 | 501 => return Ok(Offered::Old),
+        200 | 208 => {}
+        _ => return Ok(Offered::No(status)),
+    }
+    let json = small_json(response).await?;
+    let bad = || io::Error::from(ErrorKind::InvalidData);
+    if status == StatusCode::OK {
+        let offset = json["offset"].as_u64().filter(|o| *o <= offered.size);
+        offset.map(Offered::From).ok_or_else(bad)
+    } else {
+        let name = json["name"].as_str();
+        name.map(|n| Offered::Saved(n.to_owned())).ok_or_else(bad)
+    }
+}
+
+async fn small_json(response: Response<Incoming>) -> io::Result<serde_json::Value> {
+    let body = timeout(SILENCE, Limited::new(response.into_body(), 4096).collect())
+        .await
+        .map_err(|_| silent())?
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(serde_json::from_slice(&body.to_bytes())?)
+}
+
+/// Manda desde `offset`, con la huella del archivo entero al final.
+pub(crate) async fn push(
+    target: &Target,
+    who: Who<'_>,
+    device: &str,
+    offered: &protocol::Offer,
+    offset: u64,
+    file: &Arc<std::fs::File>,
+    progress: &mut (impl FnMut(u64) + Send),
+) -> io::Result<Response<Incoming>> {
+    let size = offered.size;
+    let before = file.clone();
+    let hasher = tokio::task::spawn_blocking(move || {
+        let mut hasher = blake3::Hasher::new();
+        hash::feed(&mut hasher, &before, offset, || true)?;
+        Ok::<_, io::Error>(hasher)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let extra = [
+        (protocol::TRANSFER_HEADER, offered.id.clone()),
+        (protocol::OFFSET_HEADER, offset.to_string()),
+        (protocol::TOTAL_HEADER, size.to_string()),
+    ];
+    let body = StreamBody::new(chunks(file.clone(), offset, size, Some(hasher)));
+    let prefix = match who {
+        Who::Session(_) => protocol::RESUME_PATH,
+        Who::Agent(_) => protocol::AGENT_SEND_PATH,
+    };
+    send_body(
+        target,
+        who,
+        prefix,
+        device,
+        &offered.name,
+        size - offset + protocol::HASH_TAIL,
+        &extra,
+        body,
+        |moved| progress((offset + moved).min(size)),
+    )
+    .await
+}
+
+/// El archivo de `from` a `size` a trozos, exactamente eso (si crece, lo nuevo no va); con
+/// `hasher`, la huella al final. Lee por posición: dos intentos no se pisan el cursor.
+fn chunks(
+    file: Arc<std::fs::File>,
+    from: u64,
+    size: u64,
+    hasher: Option<blake3::Hasher>,
+) -> impl futures_util::Stream<Item = io::Result<Frame<Bytes>>> + Send + 'static {
+    stream::try_unfold((from, hasher), move |(at, mut hasher)| {
+        let file = file.clone();
+        async move {
+            if at == size {
+                return Ok(hasher.map(|h| {
+                    let tail = Bytes::copy_from_slice(h.finalize().as_bytes());
+                    (Frame::data(tail), (at, None))
+                }));
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; (size - at).min(CHUNK as u64) as usize];
+                let n = hash::read_at(&file, &mut buf, at)?;
+                if n == 0 {
+                    return Err(io::Error::from(ErrorKind::UnexpectedEof));
+                }
+                buf.truncate(n);
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&buf);
+                }
+                Ok(Some((
+                    Frame::data(Bytes::from(buf)),
+                    (at + n as u64, hasher),
+                )))
+            })
+            .await
+            .map_err(io::Error::other)?
+        }
+    })
 }
 
 /// Pasa un archivo del hub a otro equipo sin escribirlo en este.
@@ -304,18 +544,23 @@ pub async fn forward(
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
         .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let body = response.into_body();
-    send_body(target, cookie, device, name, size, body, progress).await
+    let (who, to) = (Who::Session(cookie), protocol::SEND_PATH);
+    let response = send_body(target, who, to, device, name, size, &[], body, progress).await?;
+    saved(response, name).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_body<B>(
     target: &Target,
-    cookie: &str,
+    who: Who<'_>,
+    prefix: &str,
     device: &str,
     name: &str,
     size: u64,
+    extra: &[(&str, String)],
     body: B,
     mut progress: impl FnMut(u64) + Send,
-) -> io::Result<String>
+) -> io::Result<Response<Incoming>>
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -328,26 +573,21 @@ where
         }
         frame
     });
-    let (stream, _) = tls::connect(&target.addr, Some(target.pin)).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    tokio::spawn(connection);
-    let path = format!(
-        "{}/{}/{}",
-        protocol::SEND_PATH,
-        encode(device),
-        encode(name)
-    );
-    let request = hyper::Request::post(path)
+    let path = format!("{prefix}/{}/{}", encode(device), encode(name));
+    let mut request = hyper::Request::post(path);
+    for (name, value) in extra {
+        request = request.header(*name, value);
+    }
+    let (name, value) = who.header();
+    let request = request
         .header(header::HOST, &target.addr)
-        .header(header::COOKIE, cookie)
+        .header(name, value)
         .header(header::CONTENT_LENGTH, size)
         .header(protocol::SEND_HEADER, "1")
-        .body(body)
+        .body(body.map_err(Into::into).boxed_unsync())
         .map_err(io::Error::other)?;
     progress(0);
-    let answer = sender.send_request(request);
+    let answer = pool::send(&target.addr, target.pin, request);
     tokio::pin!(answer);
     // La respuesta llega al final: lo que se vigila es que el archivo avance.
     let mut tick = tokio::time::interval(SILENCE);
@@ -356,7 +596,7 @@ where
     let mut waited = 0;
     let response = loop {
         tokio::select! {
-            r = &mut answer => break r.map_err(io::Error::other)?,
+            r = &mut answer => break r?,
             _ = tick.tick() => {
                 let now = moved.load(Ordering::Relaxed);
                 // Con todo enviado, el otro equipo aún está guardando: unos plazos más, para
@@ -373,18 +613,19 @@ where
         }
     };
     progress(moved.load(Ordering::Relaxed));
+    Ok(response)
+}
+
+/// El nombre con el que se ha guardado, o por qué no.
+async fn saved(response: Response<Incoming>, name: &str) -> io::Result<String> {
     if response.status() != StatusCode::CREATED {
         return Err(not_sent(response.status()));
     }
-    let body = timeout(SILENCE, Limited::new(response.into_body(), 4096).collect())
-        .await
-        .map_err(|_| silent())?
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let json: serde_json::Value = serde_json::from_slice(&body.to_bytes())?;
+    let json = small_json(response).await?;
     Ok(json["name"].as_str().unwrap_or(name).to_owned())
 }
 
-fn not_sent(status: StatusCode) -> io::Error {
+pub(crate) fn not_sent(status: StatusCode) -> io::Error {
     let (kind, message) = match status.as_u16() {
         404 => (
             ErrorKind::Other,
@@ -414,6 +655,10 @@ fn not_sent(status: StatusCode) -> io::Error {
                 "ese equipo está apagado u ocupado"
             ),
         ),
+        422 => (
+            ErrorKind::Other,
+            tr!("the file arrived damaged", "el archivo ha llegado dañado"),
+        ),
         502 | 504 => (
             ErrorKind::Other,
             tr!("the file did not arrive", "el archivo no ha llegado"),
@@ -427,7 +672,7 @@ fn not_sent(status: StatusCode) -> io::Error {
 const DIRECT_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(serde::Deserialize)]
-struct Offer {
+struct Presented {
     addr: std::net::SocketAddr,
     pin: String,
     token: String,
@@ -455,7 +700,7 @@ async fn direct_request(
     .await
     .map_err(|_| silent())?
     .map_err(|e| io::Error::other(e.to_string()))?;
-    let offer: Offer = serde_json::from_slice(&body.to_bytes())?;
+    let offer: Presented = serde_json::from_slice(&body.to_bytes())?;
     let agent = Target {
         addr: offer.addr.to_string(),
         pin: rede_core::auth::from_hex32(&offer.pin).ok_or_else(no)?,
@@ -473,6 +718,8 @@ async fn direct_request(
 const RETRIES: [u64; 3] = [1, 4, 15];
 
 enum Attempt {
+    /// Lo bajado no cuadra con la huella del otro equipo: otra vez desde cero, ya.
+    Redo,
     /// Un corte: merece la pena volver a intentarlo.
     Cut(io::Error),
     /// El hub ha dicho que no, o el problema es de este equipo.
@@ -491,6 +738,92 @@ fn beside(to: &Path, suffix: &str) -> PathBuf {
     to.with_file_name(name)
 }
 
+/// Una descarga terminada.
+#[derive(Debug, PartialEq)]
+pub struct Downloaded {
+    pub bytes: u64,
+    /// La huella coincide con la del equipo que lo tiene. `false`: no ha podido darla.
+    pub verified: bool,
+}
+
+/// Lo que se espera antes de volver a preguntar por una huella que se está calculando.
+const HASH_POLL: Duration = Duration::from_secs(2);
+
+/// Lo que se espera como mucho por la huella de un archivo de `len` bytes.
+fn hash_wait(len: u64) -> Duration {
+    Duration::from_secs(60 + len / 10_000_000)
+}
+
+/// (etiqueta, huella) que el equipo da del archivo de `url` (la dirección de su huella). La huella
+/// va vacía si el archivo cambia mientras se calcula. `None`: no puede decirlo.
+async fn remote_hash(target: Target, cookie: String, url: String) -> Option<(String, String)> {
+    let mut first = String::new();
+    loop {
+        let response = request(&target, Method::GET, &url, &cookie, String::new(), &[])
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        // 429: el hub tiene demasiadas preguntas a la vez.
+        if !matches!(status, 200 | 202 | 429) {
+            return None;
+        }
+        let json = small_json(response).await.unwrap_or_default();
+        let text = |key: &str| json[key].as_str().unwrap_or_default().to_owned();
+        let tag = text("etag");
+        if status == 200 {
+            return Some((tag, text("blake3")));
+        }
+        if first.is_empty() {
+            first = tag;
+        } else if !tag.is_empty() && tag != first {
+            return Some((tag, String::new()));
+        }
+        tokio::time::sleep(HASH_POLL).await;
+    }
+}
+
+/// La dirección de la huella de lo que se baja de `path`.
+fn hash_url(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(protocol::DOWNLOAD_PATH)?;
+    Some(format!("{}{rest}", protocol::HASH_PATH))
+}
+
+/// La huella de un archivo de este equipo.
+async fn local_hash(path: PathBuf, len: u64) -> io::Result<blake3::Hasher> {
+    tokio::task::spawn_blocking(move || {
+        let mut hasher = blake3::Hasher::new();
+        hash::feed(&mut hasher, &std::fs::File::open(path)?, len, || true)?;
+        Ok(hasher)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// ¿Alguno de `locals` (todos de `len` bytes) es igual que el archivo de `path`? `None`: no se
+/// puede saber.
+pub async fn same_file(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    locals: &[PathBuf],
+    len: u64,
+) -> io::Result<Option<bool>> {
+    let Some(url) = hash_url(path) else {
+        return Ok(None);
+    };
+    let asked = remote_hash(target.clone(), cookie.to_owned(), url);
+    let Ok(Some((_, theirs))) = timeout(hash_wait(len), asked).await else {
+        return Ok(None);
+    };
+    for local in locals {
+        let mine = local_hash(local.clone(), len).await?.finalize();
+        if mine.to_hex().as_str() == theirs {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
 /// Descarga a `to`, trozo a trozo y pasando por `to.part`: a medias no queda un archivo que
 /// parezca entero. Si se corta, sigue por donde iba (ahora o la próxima vez), siempre que el
 /// archivo del otro equipo no haya cambiado.
@@ -500,7 +833,7 @@ pub async fn download(
     path: &str,
     to: &Path,
     progress: impl FnMut(u64),
-) -> io::Result<u64> {
+) -> io::Result<Downloaded> {
     fetch_file(target, cookie, path, to, progress, None).await
 }
 
@@ -513,7 +846,7 @@ pub async fn download_direct(
     to: &Path,
     progress: impl FnMut(u64),
     on_direct: &mut (dyn FnMut() + Send),
-) -> io::Result<u64> {
+) -> io::Result<Downloaded> {
     fetch_file(target, cookie, path, to, progress, Some(on_direct)).await
 }
 
@@ -524,13 +857,15 @@ async fn fetch_file(
     to: &Path,
     mut progress: impl FnMut(u64),
     mut direct: Option<&mut (dyn FnMut() + Send)>,
-) -> io::Result<u64> {
+) -> io::Result<Downloaded> {
     let mut retries = RETRIES.iter();
+    let mut redone = false;
     loop {
         // Solo el primer intento va directo.
         let shortcut = direct.take();
-        match attempt(target, cookie, path, to, &mut progress, shortcut).await {
-            Ok(total) => return Ok(total),
+        match attempt(target, cookie, path, to, &mut progress, shortcut, redone).await {
+            Ok(done) => return Ok(done),
+            Err(Attempt::Redo) => redone = true,
             Err(Attempt::No(e)) => return Err(e),
             Err(Attempt::Cut(e)) => match retries.next() {
                 Some(wait) => tokio::time::sleep(Duration::from_secs(*wait)).await,
@@ -547,12 +882,15 @@ async fn attempt(
     to: &Path,
     progress: &mut impl FnMut(u64),
     direct: Option<&mut (dyn FnMut() + Send)>,
-) -> Result<u64, Attempt> {
+    redone: bool,
+) -> Result<Downloaded, Attempt> {
     let part = beside(to, ".part");
     let note = beside(to, ".part.etag");
     let discard = || {
         let _ = std::fs::remove_file(&part);
         let _ = std::fs::remove_file(&note);
+        // De una bajada por tramos anterior.
+        let _ = std::fs::remove_file(beside(to, ".part.map"));
     };
     let tag = std::fs::read_to_string(&note).unwrap_or_default();
     // Solo un archivo normal: nunca se continúa escribiendo a través de un enlace.
@@ -560,6 +898,11 @@ async fn attempt(
         .ok()
         .filter(|m| m.is_file() && !tag.is_empty())
         .map_or(0, |m| m.len());
+    // La huella de lo que ya había, antes de pedir: con la respuesta abierta no se puede parar.
+    let mut hasher = match have {
+        0 => blake3::Hasher::new(),
+        _ => local_hash(part.clone(), have).await?,
+    };
     let mut extra = Vec::new();
     if have > 0 {
         extra.push((header::RANGE, format!("bytes={have}-")));
@@ -595,6 +938,15 @@ async fn attempt(
         header_text(header::ETAG),
         header_text(header::CONTENT_RANGE),
     );
+    // Los pequeños la traen consigo. Para los demás se pide ya, mientras llega el archivo, y así
+    // no añade espera; al soltar `asking` se abandona.
+    let sent = header_text(header::HeaderName::from_static(protocol::HASH_HEADER));
+    let mut asking = JoinSet::new();
+    if sent.is_empty()
+        && let Some(url) = hash_url(path)
+    {
+        asking.spawn(remote_hash(target.clone(), cookie.to_owned(), url));
+    }
     let resumed = match response.status() {
         StatusCode::OK => false,
         StatusCode::PARTIAL_CONTENT
@@ -627,6 +979,7 @@ async fn attempt(
         options.custom_flags(libc::O_NOFOLLOW);
     } else {
         discard();
+        hasher.reset();
         // `create_new` no sigue un enlace que alguien haya dejado con ese nombre.
         options.write(true).create_new(true);
         if !etag.is_empty() {
@@ -652,6 +1005,7 @@ async fn attempt(
             };
             let frame = frame.map_err(|e| Attempt::Cut(io::Error::other(e)))?;
             if let Ok(data) = frame.into_data() {
+                hasher.update(&data);
                 file.write_all(&data).await?;
                 total += data.len() as u64;
                 progress(total);
@@ -669,7 +1023,37 @@ async fn attempt(
         return Err(e);
     }
     flushed?;
+    let mine = hasher.finalize().to_hex();
+    let theirs = match etag.is_empty() {
+        true => None,
+        false if !sent.is_empty() => Some((etag.clone(), sent)),
+        false => timeout(hash_wait(total), asking.join_next())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.ok().flatten()),
+    };
+    let verified = match theirs {
+        None => false,
+        Some((tag, hash)) if tag == etag && hash == mine.as_str() => true,
+        Some(_) if !redone => {
+            discard();
+            return Err(Attempt::Redo);
+        }
+        Some((tag, _)) if tag == etag => {
+            discard();
+            return Err(Attempt::No(io::Error::new(
+                ErrorKind::InvalidData,
+                tr!("the file arrived damaged", "el archivo ha llegado dañado"),
+            )));
+        }
+        // Cambia sin parar (un registro, por ejemplo): vale lo bajado, sin comprobar.
+        Some(_) => false,
+    };
     tokio::fs::rename(&part, to).await?;
     let _ = tokio::fs::remove_file(&note).await;
-    Ok(total)
+    Ok(Downloaded {
+        bytes: total,
+        verified,
+    })
 }

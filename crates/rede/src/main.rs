@@ -1,6 +1,9 @@
+mod briefcase;
 mod service;
 
+use rede_agent::outbox;
 use rede_agent::web::{self, Target};
+use rede_core::desktop::{self, Desktop};
 use rede_core::device;
 use rede_core::service::{HubArgs, Role};
 
@@ -8,6 +11,7 @@ use clap::{Parser, Subcommand};
 use rede_core::config::{self, Config};
 use rede_core::discover::{self, Kind};
 use rede_core::i18n;
+use rede_core::protocol::{self, DeviceView};
 use rede_core::tr;
 use std::io::{self, ErrorKind, IsTerminal};
 use std::path::PathBuf;
@@ -47,6 +51,52 @@ enum Cmd {
         device: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Time a download from another device with 1, 2 and 4 parts (asks for the hub password)
+    Bench {
+        /// Name of the device, as `rede devices` shows it on the hub
+        device: String,
+        /// Shared folder and file inside it, e.g. videos/trip/big.mp4
+        file: String,
+        /// Times each case is repeated; the median is reported
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=50))]
+        runs: u8,
+        /// Where to write the downloaded copies (each one is deleted right after)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Let other devices search inside your shared files (off by default)
+    Index {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Search inside the files of your devices that have indexing on (asks for the hub password)
+    Search {
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Keep a folder equal on two devices, updating when you say so
+    #[command(subcommand)]
+    Briefcase(BriefcaseCmd),
+    /// List the files waiting for a device that is off
+    Outbox {
+        /// Remove one of them from the queue
+        #[arg(long, value_name = "ID")]
+        cancel: Option<String>,
+    },
+    /// Add "Send with Rede" to the file manager (without a target: list them)
+    Integrate {
+        /// kde, plasmoid, nautilus or nemo on Linux; explorer on Windows; finder on macOS
+        target: Option<String>,
+        /// Uninstall it
+        #[arg(long, requires = "target")]
+        remove: bool,
+    },
+    /// Show the state of this device's agent
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
     /// Run the hub: it knows which devices exist and what they share
     Hub {
@@ -104,6 +154,46 @@ enum Cmd {
         /// Do not start the agent afterwards nor add it to startup
         #[arg(long)]
         no_autostart: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BriefcaseCmd {
+    /// On the device with the original: start a briefcase with another device
+    Add {
+        dir: PathBuf,
+        /// The other device, as `rede devices` shows it on the hub
+        device: String,
+    },
+    /// On the other device: choose where its copy goes, with the code `add` printed
+    Accept {
+        code: String,
+        dir: PathBuf,
+        /// The device with the original
+        device: String,
+    },
+    /// List the briefcases of this device
+    List,
+    /// Show what an update would do, without changing anything (asks for the hub password)
+    Status {
+        /// Its code (the first letters are enough) or its folder name
+        briefcase: String,
+    },
+    /// Make both folders equal, after showing what will happen (asks for the hub password)
+    Update {
+        /// Its code (the first letters are enough) or its folder name
+        briefcase: String,
+        /// Do not ask before applying
+        #[arg(long)]
+        yes: bool,
+        /// Confirm that many files may go to the trash
+        #[arg(long)]
+        allow_deletions: bool,
+    },
+    /// Stop keeping a folder equal (your files are not deleted)
+    Remove {
+        /// Its code (the first letters are enough) or its folder name
+        briefcase: String,
     },
 }
 
@@ -206,6 +296,13 @@ fn send_files(home: &std::path::Path, device: &str, files: Vec<PathBuf>) -> io::
     let password = secret(&tr!("Hub password: ", "Contraseña del hub: "))?;
     run_async(async {
         let cookie = web::login(&target, &password).await?;
+        let devices: Vec<DeviceView> =
+            web::get_json(&target, &cookie, protocol::DEVICES_PATH, 1 << 20).await?;
+        if devices.iter().any(|d| d.name == device && !d.online) {
+            let queued = queue_files(home, &target, &cookie, device, &files).await;
+            let _ = web::logout(&target, &cookie).await;
+            return queued;
+        }
         let mut failed = Ok(());
         for file in files {
             match web::send_file(&target, &cookie, device, &file, |_| {}).await {
@@ -226,6 +323,386 @@ fn send_files(home: &std::path::Path, device: &str, files: Vec<PathBuf>) -> io::
         let _ = web::logout(&target, &cookie).await;
         failed
     })
+}
+
+fn search(home: &std::path::Path, query: &str) -> io::Result<()> {
+    if rede_core::text::terms(query).is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            tr!(
+                "type a word of two letters or more (256 bytes at most)",
+                "escribe una palabra de dos letras o más (256 bytes como mucho)"
+            ),
+        ));
+    }
+    let key = device::Key::load(home)?;
+    let target = Target {
+        pin: key.pin()?,
+        addr: key.hub,
+    };
+    let password = secret(&tr!("Hub password: ", "Contraseña del hub: "))?;
+    run_async(async {
+        let cookie = web::login(&target, &password).await?;
+        let path = format!("{}?q={}", protocol::SEARCH_PATH, web::encode(query));
+        let found =
+            web::get_json::<protocol::SearchResults>(&target, &cookie, &path, 4 << 20).await;
+        let _ = web::logout(&target, &cookie).await;
+        let found = found?;
+        // Los nombres vienen de otros equipos: nada de órdenes para el terminal.
+        let clean = |s: &str| s.replace(char::is_control, "?");
+        for hit in &found.hits {
+            println!(
+                "{}\t{}/{}",
+                clean(&hit.device),
+                clean(&hit.share),
+                clean(&hit.path)
+            );
+        }
+        if found.hits.is_empty() {
+            println!("{}", tr!("nothing found", "no hay nada"));
+        }
+        if !found.skipped.is_empty() {
+            let names = clean(&found.skipped.join(", "));
+            println!(
+                "{}",
+                tr!(
+                    "not searched (off, old or not indexing): {names}",
+                    "sin mirar (apagados, antiguos o sin índice): {names}"
+                )
+            );
+        }
+        Ok(())
+    })
+}
+
+fn bench(
+    home: &std::path::Path,
+    device: &str,
+    file: &str,
+    runs: u8,
+    dir: &std::path::Path,
+) -> io::Result<()> {
+    let key = device::Key::load(home)?;
+    let target = Target {
+        pin: key.pin()?,
+        addr: key.hub,
+    };
+    let password = secret(&tr!("Hub password: ", "Contraseña del hub: "))?;
+    run_async(async {
+        let cookie = web::login(&target, &password).await?;
+        let done = measure(&target, &cookie, device, file, runs, dir).await;
+        let _ = web::logout(&target, &cookie).await;
+        done
+    })
+}
+
+async fn measure(
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    file: &str,
+    runs: u8,
+    dir: &std::path::Path,
+) -> io::Result<()> {
+    let missing = || {
+        io::Error::new(
+            ErrorKind::NotFound,
+            tr!(
+                "{device} does not share {file}",
+                "{device} no comparte {file}"
+            ),
+        )
+    };
+    let list = format!("{}/{}", protocol::FILES_PATH, web::encode(device));
+    let shares: protocol::Shares = web::get_json(target, cookie, &list, 64 << 20).await?;
+    let (share, path) = file.split_once('/').ok_or_else(missing)?;
+    let size = shares
+        .get(share)
+        .and_then(|files| files.iter().find(|f| f.path == path))
+        .map(|f| f.size)
+        .filter(|&size| size >= web::MAX_WAYS as u64)
+        .ok_or_else(missing)?;
+    let parts: Vec<String> = [device]
+        .into_iter()
+        .chain(file.split('/'))
+        .map(web::encode)
+        .collect();
+    let url = format!("{}/{}", protocol::DOWNLOAD_PATH, parts.join("/"));
+    // Que el otro equipo tenga ya la huella: si no, la primera vuelta pagaría el calcularla.
+    web::same_file(target, cookie, &url, &[], size).await?;
+    let copy = dir.join(format!(".rede-bench-{}", std::process::id()));
+
+    // (escribiendo, directo, tramos)
+    let mut cases: Vec<(bool, bool, usize, Vec<f64>)> = Vec::new();
+    for disk in [false, true] {
+        for direct in [false, true] {
+            cases.extend([1, 2, 4].map(|ways| (disk, direct, ways, Vec::new())));
+        }
+    }
+    let mut failed: Vec<Option<String>> = vec![None; cases.len()];
+    for run in 0..runs {
+        eprintln!(
+            "{}",
+            tr!("round {} of {runs}...", "vuelta {} de {runs}...", run + 1)
+        );
+        // Alternando el orden, para que ningún caso vaya siempre detrás del mismo.
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if run % 2 == 1 {
+            order.reverse();
+        }
+        for i in order {
+            if failed[i].is_some() {
+                continue;
+            }
+            let (disk, direct, ways, times) = &mut cases[i];
+            let to = disk.then_some(copy.as_path());
+            match web::bench(target, cookie, &url, size, *ways, *direct, to).await {
+                Ok(took) => times.push(size as f64 / 1e6 / took.as_secs_f64()),
+                Err(e) => failed[i] = Some(e.to_string()),
+            }
+        }
+    }
+
+    println!(
+        "{}",
+        tr!(
+            "{file}: {size} bytes, median of {runs} (MB/s, and against 1 part)",
+            "{file}: {size} bytes, mediana de {runs} (MB/s, y frente a 1 trozo)"
+        )
+    );
+    let mut one = 0.0;
+    for ((disk, direct, ways, mut times), error) in cases.into_iter().zip(failed) {
+        let disk = if disk {
+            tr!("to disk + check", "a disco + huella")
+        } else {
+            tr!("network only", "solo red")
+        };
+        let via = if direct {
+            tr!("direct", "directo")
+        } else {
+            tr!("through hub", "por el hub")
+        };
+        let label = format!(
+            "{disk:<16} {via:<11} {}",
+            tr!("parts: {ways}", "trozos: {ways}")
+        );
+        if ways == 1 {
+            one = 0.0;
+        }
+        match error {
+            Some(e) => println!("{label}  -  {e}"),
+            None => {
+                times.sort_by(f64::total_cmp);
+                let n = times.len();
+                let median = (times[(n - 1) / 2] + times[n / 2]) / 2.0;
+                if ways == 1 {
+                    one = median;
+                }
+                let against = match one > 0.0 {
+                    true => format!("{:+.0} %", (median / one - 1.0) * 100.0),
+                    false => String::new(),
+                };
+                println!("{label}  {median:>8.1}  {against}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// El destino está apagado: el agente de este equipo los mandará cuando se encienda.
+async fn queue_files(
+    home: &std::path::Path,
+    target: &Target,
+    cookie: &str,
+    device: &str,
+    files: &[PathBuf],
+) -> io::Result<()> {
+    let mut new = Vec::new();
+    for file in files {
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
+        let (source, size) = outbox::Source::file(file).map_err(failed)?;
+        let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            failed(io::Error::new(
+                ErrorKind::InvalidInput,
+                tr!("that is not a file", "eso no es un archivo"),
+            ))
+        })?;
+        new.push(outbox::New {
+            source,
+            name: name.to_owned(),
+            size,
+        });
+    }
+    outbox::queue(home, target, cookie, device, new).await?;
+    println!(
+        "{}",
+        tr!(
+            "{device} is off: {} file(s) queued, they will be sent when it is on (see `rede outbox`)",
+            "{device} está apagado: {} archivo(s) en espera, se mandarán cuando se encienda (ver `rede outbox`)",
+            files.len()
+        )
+    );
+    Ok(())
+}
+
+fn show_outbox(home: &std::path::Path, cancel: Option<String>) -> io::Result<()> {
+    if let Some(id) = cancel {
+        run_async(outbox::cancel(home, &id))?;
+        println!("{}", tr!("removed from the queue", "quitado de la cola"));
+        return Ok(());
+    }
+    let items = outbox::list(home);
+    if items.is_empty() {
+        println!("{}", tr!("nothing is waiting", "no hay nada en espera"));
+    }
+    for item in items {
+        let state = match item.state {
+            outbox::State::Waiting => tr!("waiting", "en espera"),
+            outbox::State::Sending => tr!("sending", "enviando"),
+            outbox::State::Failed => tr!("failed", "fallido"),
+        };
+        println!(
+            "{}  {} -> {} ({} bytes)  {state}  {}",
+            item.id, item.name, item.device, item.size, item.error
+        );
+    }
+    Ok(())
+}
+
+/// Lo mismo que Ajustes > Integración de la app. Los menús llaman a `rede-app`, que va al lado.
+fn integrate(target: Option<String>, remove: bool) -> io::Result<()> {
+    let user = config::user_home()?;
+    let app = std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name(format!("rede-app{}", std::env::consts::EXE_SUFFIX));
+    let Some(id) = target else {
+        for d in Desktop::here() {
+            let state = if desktop::installed(*d, &user) {
+                tr!("installed", "instalado")
+            } else {
+                "-".into()
+            };
+            println!("{}\t{state}\t{}", d.id(), d.name());
+        }
+        if cfg!(target_os = "linux") {
+            println!("{}", desktop::thunar(&app));
+        }
+        return Ok(());
+    };
+    let which = Desktop::from_id(&id).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            tr!("unknown target: {id}", "destino desconocido: {id}"),
+        )
+    })?;
+    if remove {
+        desktop::uninstall(which, &user)?;
+        println!("{}", tr!("removed", "quitado"));
+        return Ok(());
+    }
+    if !app.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            tr!("{} is not there", "no está {}", app.display()),
+        ));
+    }
+    desktop::install(which, &user, &app)?;
+    println!("{}", tr!("installed", "instalado"));
+    Ok(())
+}
+
+/// Solo lee lo que deja escrito el agente: no abre ningún puerto ni pide contraseña.
+fn show_status(home: &std::path::Path, json: bool) -> io::Result<()> {
+    let paired = device::paired(home);
+    let report: Option<device::Report> = std::fs::read(device::report_file(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    // Sin informe no se mira el cerrojo: la carpeta puede no existir todavía.
+    let running = report.is_some() && outbox::agent_running(home);
+    if json {
+        let all = serde_json::json!({ "paired": paired, "running": running, "agent": report });
+        println!("{all}");
+        return Ok(());
+    }
+    if !paired {
+        println!(
+            "{}",
+            tr!(
+                "not paired with a hub: run `rede join`",
+                "sin emparejar con ningún hub: `rede join`"
+            )
+        );
+        return Ok(());
+    }
+    let Some(r) = report.filter(|_| running) else {
+        println!(
+            "{}",
+            tr!(
+                "the agent is not running (or is old): run `rede agent`",
+                "el agente no está en marcha (o es antiguo): `rede agent`"
+            )
+        );
+        return Ok(());
+    };
+    if r.connected {
+        println!(
+            "{}",
+            tr!(
+                "connected to the hub at {}",
+                "conectado al hub en {}",
+                r.hub
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                "the hub at {} is not responding",
+                "el hub en {} no responde",
+                r.hub
+            )
+        );
+    }
+    println!(
+        "{}",
+        tr!(
+            "sharing {} folder(s), {} file(s)",
+            "compartiendo {} carpeta(s), {} archivo(s)",
+            r.shares,
+            r.files
+        )
+    );
+    match (r.inbox, r.free_inbox) {
+        (true, Some(free)) => println!(
+            "{}",
+            tr!(
+                "receiving files ({} MiB free)",
+                "recibe archivos ({} MiB libres)",
+                free >> 20
+            )
+        ),
+        (true, None) => println!("{}", tr!("receiving files", "recibe archivos")),
+        (false, _) => println!("{}", tr!("not receiving files", "no recibo archivos")),
+    }
+    println!(
+        "{}",
+        tr!("queued sends: {}", "envíos en cola: {}", r.queued)
+    );
+    let up = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(r.started);
+    println!(
+        "{}",
+        tr!(
+            "agent {} running for {} h {} min",
+            "agente {} en marcha desde hace {} h {} min",
+            r.version,
+            up / 3600,
+            up % 3600 / 60
+        )
+    );
+    Ok(())
 }
 
 fn run(cmd: Cmd) -> io::Result<()> {
@@ -272,6 +749,17 @@ fn run(cmd: Cmd) -> io::Result<()> {
             return run_async(rede_hub::run(hub));
         }
         Cmd::Send { device, files } => return send_files(&home, &device, files),
+        Cmd::Outbox { cancel } => return show_outbox(&home, cancel),
+        Cmd::Briefcase(cmd) => return briefcase::run(&home, cmd),
+        Cmd::Search { words } => return search(&home, &words.join(" ")),
+        Cmd::Bench {
+            device,
+            file,
+            runs,
+            dir,
+        } => return bench(&home, &device, &file, runs, &dir),
+        Cmd::Status { json } => return show_status(&home, json),
+        Cmd::Integrate { target, remove } => return integrate(target, remove),
         Cmd::Discover => return discover_all(&home),
         Cmd::Language { lang } => {
             let mut settings = i18n::load(&home);
@@ -511,10 +999,30 @@ fn run(cmd: Cmd) -> io::Result<()> {
                 println!("{name}\t{}", config::display_path(dir));
             }
         }
+        Cmd::Index { state } => {
+            cfg.set_index(&home, state == "on")?;
+            println!(
+                "{}",
+                if cfg.index {
+                    tr!(
+                        "indexing what you share: the agent does it in the background",
+                        "indexando lo que compartes: lo hace el agente en segundo plano"
+                    )
+                } else {
+                    tr!(
+                        "not indexing; the index has been deleted",
+                        "no indexo; el índice se ha borrado"
+                    )
+                }
+            );
+        }
         Cmd::Inbox { dir, off } => {
             if off || dir.is_some() {
-                cfg.set_inbox(&home, &user_home, dir.as_deref())?;
+                let old = cfg.set_inbox(&home, &user_home, dir.as_deref())?;
                 cfg.save(&home)?;
+                if let Some(old) = old {
+                    rede_core::incoming::forget_transfers(&old);
+                }
             }
             match &cfg.inbox {
                 Some(dir) => println!(
@@ -534,6 +1042,12 @@ fn run(cmd: Cmd) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    // El proceso hijo que abre un documento para indexarlo. Antes que nada: no lee la config.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == rede_agent::EXTRACT) {
+        let kind = args.next().unwrap_or_default();
+        return rede_agent::extract(&kind.to_string_lossy());
+    }
     if let Ok(home) = config::rede_home() {
         i18n::reload(&home);
     }
