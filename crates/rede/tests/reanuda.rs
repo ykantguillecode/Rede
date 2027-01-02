@@ -15,6 +15,8 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::rustls;
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
+// El agente aparta cada envío por su número en todo el proceso: estos tests van de uno en uno.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn until(what: impl Fn() -> bool) {
     timeout(Duration::from_secs(30), async {
@@ -136,6 +138,7 @@ async fn cut(w: &World, all: &[u8], dir: &Path) -> (PathBuf, usize) {
 
 #[tokio::test]
 async fn un_envio_cortado_sigue_por_donde_iba() {
+    let _turn = TURN.lock().await;
     let w = world().await;
     let dir = inbox(&w).await;
     let all = data(4_000_000);
@@ -153,6 +156,7 @@ async fn un_envio_cortado_sigue_por_donde_iba() {
 
 #[tokio::test]
 async fn un_temporal_estropeado_no_llega_a_la_bandeja() {
+    let _turn = TURN.lock().await;
     let w = world().await;
     let dir = inbox(&w).await;
     let all = data(4_000_000);
@@ -171,6 +175,7 @@ async fn un_temporal_estropeado_no_llega_a_la_bandeja() {
 
 #[tokio::test]
 async fn el_mismo_envio_dos_veces_a_la_vez_no() {
+    let _turn = TURN.lock().await;
     let w = world().await;
     let dir = inbox(&w).await;
     let all = data(4_000_000);
@@ -184,6 +189,7 @@ async fn el_mismo_envio_dos_veces_a_la_vez_no() {
 
 #[tokio::test]
 async fn send_file_reanuda_solo_si_se_cae_quien_recibe() {
+    let _turn = TURN.lock().await;
     let mut w = world().await;
     let dir = inbox(&w).await;
     let all = data(64 << 20);
@@ -226,6 +232,7 @@ async fn send_file_reanuda_solo_si_se_cae_quien_recibe() {
 
 #[tokio::test]
 async fn las_bajadas_se_comprueban_con_la_huella() {
+    let _turn = TURN.lock().await;
     let w = world().await;
     let all = data(3_000_000);
     fs::write(w.docs.join("a.bin"), &all).unwrap();
@@ -383,6 +390,7 @@ async fn una_sesion_reanudada_no_se_salta_la_huella() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repetir_uno_que_ya_llego_no_lo_guarda_otra_vez() {
+    let _turn = TURN.lock().await;
     let w = world().await;
     let dir = inbox(&w).await;
     let all = data(100_000);
