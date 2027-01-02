@@ -336,14 +336,15 @@ async fn cortar_tras_el_ultimo_byte_no_deja_el_identificador_abierto() {
     let all = vec![7u8; 100_000];
     let (otro, id, token) = queued_by_hand(&w, &all).await;
     // Con otro nombre que el autorizado, no.
-    let wrong = push(&w, &id, &token, "otro.bin", &all, all.len()).await;
+    // Rechazados: solo la cabecera; en macOS seguir escribiendo da "Broken pipe".
+    let wrong = push(&w, &id, &token, "otro.bin", &all, 0).await;
     assert_eq!(status(wrong).await, 403);
     // Se corta escribiendo (FIN) sin soltar la conexión: soltarla sin leer lo que manda TLS acaba
     // en RST, que puede tirar lo que el hub aún no ha leído.
     let mut cut = push(&w, &id, &token, "a.bin", &all, all.len()).await;
     cut.shutdown().await.unwrap();
     until(|| otro.received("a.bin").is_some() && waiting_on_hub(&w.home) == 0).await;
-    let again = push(&w, &id, &token, "a.bin", &all, all.len()).await;
+    let again = push(&w, &id, &token, "a.bin", &all, 0).await;
     assert_eq!(status(again).await, 403);
     // Pero quien perdió la respuesta se entera de que llegó, y al quitarlo se olvida.
     let json = format!(
