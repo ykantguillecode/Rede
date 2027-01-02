@@ -305,15 +305,20 @@ fn send_files(home: &std::path::Path, device: &str, files: Vec<PathBuf>) -> io::
         }
         let mut failed = Ok(());
         for file in files {
+            let start = std::time::Instant::now();
             match web::send_file(&target, &cookie, device, &file, |_| {}).await {
-                Ok(name) => println!(
-                    "{}",
-                    tr!(
-                        "sent {} -> {device}: {name}",
-                        "enviado {} -> {device}: {name}",
-                        file.display()
+                Ok(name) => {
+                    let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
+                    let speed = bytes as f64 / 1e6 / start.elapsed().as_secs_f64().max(0.001);
+                    println!(
+                        "{}",
+                        tr!(
+                            "sent {} -> {device}: {name} ({speed:.1} MB/s)",
+                            "enviado {} -> {device}: {name} ({speed:.1} MB/s)",
+                            file.display()
+                        )
                     )
-                ),
+                }
                 Err(e) => {
                     failed = Err(io::Error::new(e.kind(), format!("{}: {e}", file.display())));
                     break;

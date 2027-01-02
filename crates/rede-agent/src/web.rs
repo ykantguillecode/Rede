@@ -177,6 +177,34 @@ pub async fn get_json<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&body.to_bytes())?)
 }
 
+/// Añade o borra algo del tablón del hub.
+async fn write_note(
+    target: &Target,
+    cookie: &str,
+    method: Method,
+    path: &str,
+    text: String,
+) -> io::Result<()> {
+    let extra = [(
+        header::HeaderName::from_static(protocol::SEND_HEADER),
+        "1".to_owned(),
+    )];
+    let response = request(target, method, path, cookie, text, &extra).await?;
+    if !response.status().is_success() {
+        return Err(refused(response.status()));
+    }
+    Ok(())
+}
+
+pub async fn add_note(target: &Target, cookie: &str, text: String) -> io::Result<()> {
+    write_note(target, cookie, Method::POST, protocol::NOTES_PATH, text).await
+}
+
+pub async fn remove_note(target: &Target, cookie: &str, id: u64) -> io::Result<()> {
+    let path = format!("{}/{id}", protocol::NOTES_PATH);
+    write_note(target, cookie, Method::DELETE, &path, String::new()).await
+}
+
 /// Un trozo de un archivo del hub, para enseñarlo sin bajarlo.
 pub struct Piece {
     pub status: StatusCode,
@@ -282,6 +310,7 @@ pub async fn send_open(
     let mut retries = RETRIES.iter();
     // Con algo ya mandado, que el otro equipo se apague un momento no es el final.
     let (mut started, mut damaged) = (false, false);
+    let mut may_shortcut = true;
     loop {
         // Si el archivo ha cambiado, lo que haya llegado no sirve.
         let meta = file.metadata()?;
@@ -316,6 +345,8 @@ pub async fn send_open(
                 if !direct {
                     resumes().insert(known.clone());
                 }
+                // Los grandes, directos si se puede; una vez: si falla, sigue por el hub.
+                let mut shortcut = may_shortcut && size > NO_OFFER;
                 let sent = push(
                     target,
                     Who::Session(cookie),
@@ -323,9 +354,22 @@ pub async fn send_open(
                     &offered,
                     offset,
                     &file,
+                    &mut shortcut,
                     &mut progress,
                 )
                 .await;
+                if shortcut {
+                    may_shortcut = false;
+                    match &sent {
+                        Ok(r) if r.status() == StatusCode::CREATED => {
+                            SENT_DIRECT.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {
+                            started = true;
+                            continue;
+                        }
+                    }
+                }
                 // Con la oferta hecha o el archivo a medio ir, un corte se reintenta.
                 let off = matches!(&sent, Ok(r) if r.status() == StatusCode::SERVICE_UNAVAILABLE);
                 if direct && off {
@@ -366,6 +410,10 @@ pub async fn send_open(
         }
     }
 }
+
+/// Envíos que han llegado sin pasar por el hub (para las pruebas).
+#[doc(hidden)]
+pub static SENT_DIRECT: AtomicU64 = AtomicU64::new(0);
 
 /// Hasta este tamaño no se pregunta cuánto hay ya.
 const NO_OFFER: u64 = 8 << 20;
@@ -443,6 +491,7 @@ async fn small_json(response: Response<Incoming>) -> io::Result<serde_json::Valu
 }
 
 /// Manda desde `offset`, con la huella del archivo entero al final.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn push(
     target: &Target,
     who: Who<'_>,
@@ -450,6 +499,8 @@ pub(crate) async fn push(
     offered: &protocol::Offer,
     offset: u64,
     file: &Arc<std::fs::File>,
+    // Pide intentarlo sin pasar por el hub; sale diciendo si ha ido así.
+    shortcut: &mut bool,
     progress: &mut (impl FnMut(u64) + Send),
 ) -> io::Result<Response<Incoming>> {
     let size = offered.size;
@@ -467,9 +518,25 @@ pub(crate) async fn push(
         (protocol::TOTAL_HEADER, size.to_string()),
     ];
     let body = StreamBody::new(chunks(file.clone(), offset, size, Some(hasher)));
+    // Con la huella ya hecha: el otro equipo solo espera unos segundos.
+    let direct = match *shortcut {
+        true => introduced(target, who.header(), device, offered, &extra).await,
+        false => None,
+    };
+    *shortcut = direct.is_some();
     let prefix = match who {
         Who::Session(_) => protocol::RESUME_PATH,
         Who::Agent(_) => protocol::AGENT_SEND_PATH,
+    };
+    // La sesión nunca va al agente: allí solo va el pedido.
+    let (target, who, prefix, device) = match &direct {
+        Some((agent, token)) => (
+            agent,
+            Who::Session(""),
+            protocol::DIRECT_AGENT_PATH,
+            token.as_str(),
+        ),
+        None => (target, who, prefix, device),
     };
     send_body(
         target,
@@ -483,6 +550,42 @@ pub(crate) async fn push(
         |moved| progress((offset + moved).min(size)),
     )
     .await
+}
+
+/// Pide al hub que presente al equipo que recibe. `None`: no se puede, o no se llega a él.
+async fn introduced(
+    target: &Target,
+    who: (header::HeaderName, String),
+    device: &str,
+    offered: &protocol::Offer,
+    resume: &[(&'static str, String)],
+) -> Option<(Target, String)> {
+    let path = format!(
+        "{}/{}/{}",
+        protocol::DIRECT_SEND_PATH,
+        encode(device),
+        encode(&offered.name)
+    );
+    let mut extra = vec![
+        (
+            header::HeaderName::from_static(protocol::SEND_HEADER),
+            "1".to_owned(),
+        ),
+        who,
+    ];
+    for (name, value) in resume {
+        extra.push((header::HeaderName::from_static(name), value.clone()));
+    }
+    let response = request(target, Method::POST, &path, "", String::new(), &extra)
+        .await
+        .ok()?;
+    let (agent, token) = presented(response).await.ok()?;
+    // Un cortafuegos puede tragarse la conexión: se prueba antes de confiarle el archivo.
+    timeout(DIRECT_WAIT, tokio::net::TcpStream::connect(&agent.addr))
+        .await
+        .ok()?
+        .ok()?;
+    Some((agent, token))
 }
 
 /// El archivo de `from` a `size` a trozos, exactamente eso (si crece, lo nuevo no va); con
@@ -523,17 +626,80 @@ fn chunks(
     })
 }
 
+/// Pide al hub que copie un archivo (`path` = su ruta de descarga) a la bandeja de `device`.
+/// `None`: el hub es anterior y no sabe.
+async fn copy_by_hub(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    device: &str,
+    name: &str,
+    progress: &mut (impl FnMut(u64) + Send),
+) -> io::Result<Option<String>> {
+    let Some(file) = path.strip_prefix(protocol::DOWNLOAD_PATH) else {
+        return Ok(None);
+    };
+    let path = format!(
+        "{}{file}?to={}&name={}",
+        protocol::COPY_PATH,
+        encode(device),
+        encode(name)
+    );
+    let extra = [(
+        header::HeaderName::from_static(protocol::SEND_HEADER),
+        "1".to_owned(),
+    )];
+    let response = request(target, Method::POST, &path, cookie, String::new(), &extra).await?;
+    match response.status() {
+        StatusCode::OK => {}
+        // Un hub anterior no tiene la ruta. Si es el archivo el que falta, lo dirá la descarga.
+        StatusCode::NOT_FOUND => return Ok(None),
+        status => return Err(refused(status)),
+    }
+    let mut body = response.into_body();
+    let mut text = Vec::new();
+    progress(0);
+    loop {
+        while let Some(end) = text.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = text.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line[..end]);
+            if let Some(saved) = line.strip_prefix("ok ") {
+                return Ok(Some(saved.to_owned()));
+            }
+            if let Some(code) = line.strip_prefix("error ") {
+                let status = code.parse().ok().and_then(|c| StatusCode::from_u16(c).ok());
+                return Err(refused(status.unwrap_or(StatusCode::BAD_GATEWAY)));
+            }
+            if let Ok(moved) = line.parse() {
+                progress(moved);
+            }
+        }
+        let frame = timeout(SILENCE, body.frame())
+            .await
+            .map_err(|_| silent())?
+            .ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))?
+            .map_err(io::Error::other)?;
+        if let Some(data) = frame.data_ref() {
+            text.extend_from_slice(data);
+        }
+        if text.len() > 4096 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+}
+
 /// Pasa un archivo del hub a otro equipo sin escribirlo en este.
-// shortcut: los bytes vienen aquí y vuelven al hub; si molesta, que el hub copie él de equipo a
-// equipo.
 pub async fn forward(
     target: &Target,
     cookie: &str,
     path: &str,
     device: &str,
     name: &str,
-    progress: impl FnMut(u64) + Send,
+    mut progress: impl FnMut(u64) + Send,
 ) -> io::Result<String> {
+    if let Some(saved) = copy_by_hub(target, cookie, path, device, name, &mut progress).await? {
+        return Ok(saved);
+    }
     let response = request(target, Method::GET, path, cookie, String::new(), &[]).await?;
     if response.status() != StatusCode::OK {
         return Err(refused(response.status()));
@@ -678,18 +844,9 @@ struct Presented {
     token: String,
 }
 
-/// Pide al hub que presente al agente y le pide el archivo a él, con la huella que dé el hub. La
-/// sesión nunca va al agente.
-async fn direct_request(
-    target: &Target,
-    cookie: &str,
-    path: &str,
-    extra: &[(header::HeaderName, String)],
-) -> io::Result<Response<Incoming>> {
+/// Dónde espera el agente que presenta el hub, y con qué pedido.
+async fn presented(response: Response<Incoming>) -> io::Result<(Target, String)> {
     let no = || io::Error::from(ErrorKind::Unsupported);
-    let rest = path.strip_prefix(protocol::DOWNLOAD_PATH).ok_or_else(no)?;
-    let ask = format!("{}{rest}", protocol::DIRECT_PATH);
-    let response = request(target, Method::POST, &ask, cookie, String::new(), &[]).await?;
     if response.status() != StatusCode::OK {
         return Err(no());
     }
@@ -705,7 +862,23 @@ async fn direct_request(
         addr: offer.addr.to_string(),
         pin: rede_core::auth::from_hex32(&offer.pin).ok_or_else(no)?,
     };
-    let url = format!("{}/{}", protocol::DIRECT_AGENT_PATH, encode(&offer.token));
+    Ok((agent, offer.token))
+}
+
+/// Pide al hub que presente al agente y le pide el archivo a él, con la huella que dé el hub. La
+/// sesión nunca va al agente.
+async fn direct_request(
+    target: &Target,
+    cookie: &str,
+    path: &str,
+    extra: &[(header::HeaderName, String)],
+) -> io::Result<Response<Incoming>> {
+    let no = || io::Error::from(ErrorKind::Unsupported);
+    let rest = path.strip_prefix(protocol::DOWNLOAD_PATH).ok_or_else(no)?;
+    let ask = format!("{}{rest}", protocol::DIRECT_PATH);
+    let response = request(target, Method::POST, &ask, cookie, String::new(), &[]).await?;
+    let (agent, token) = presented(response).await?;
+    let url = format!("{}/{}", protocol::DIRECT_AGENT_PATH, encode(&token));
     let send = request(&agent, Method::GET, &url, "", String::new(), extra);
     let response = timeout(DIRECT_WAIT, send).await.map_err(|_| silent())??;
     match response.status() {

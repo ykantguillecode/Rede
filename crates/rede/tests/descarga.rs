@@ -357,6 +357,58 @@ async fn un_archivo_enviado_aparece_solo_en_la_carpeta_de_entrada() {
 }
 
 #[tokio::test]
+async fn un_archivo_grande_se_envia_directo_al_equipo() {
+    use rede_agent::web::{self, Target};
+    rede_hub::direct::ON_LOOPBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    let w = world().await;
+    let inbox = w.user.join("recibido");
+    fs::create_dir(&inbox).unwrap();
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, Some(&inbox)).unwrap();
+    cfg.save(&w.home).unwrap();
+    let target = Target {
+        addr: format!("127.0.0.1:{}", w.port),
+        pin: rede_hub::tls::pin(&w.home).unwrap(),
+    };
+    let cookie = web::login(&target, "correcta-123").await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let devices: Vec<rede_core::protocol::DeviceView> =
+                web::get_json(&target, &cookie, "/api/devices", 1 << 20)
+                    .await
+                    .unwrap();
+            if devices.iter().any(|d| d.inbox) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no anunció que recibe");
+
+    let out = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..9_000_000u32).map(|i| (i % 251) as u8).collect();
+    let from = out.path().join("grande.bin");
+    fs::write(&from, &data).unwrap();
+    let count = || web::SENT_DIRECT.load(std::sync::atomic::Ordering::Relaxed);
+    let before = count();
+    let saved = web::send_file(&target, &cookie, "pc", &from, |_| {})
+        .await
+        .unwrap();
+    assert!(count() > before, "no fue directo");
+    assert_eq!(fs::read(inbox.join(saved)).unwrap(), data);
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1, "sin temporales");
+
+    // Con la bandeja apagada no se abre ningún puerto ni se guarda nada.
+    let mut cfg = Config::load(&w.home, &w.user).unwrap();
+    cfg.set_inbox(&w.home, &w.user, None).unwrap();
+    cfg.save(&w.home).unwrap();
+    let sent = web::send_file(&target, &cookie, "pc", &from, |_| {}).await;
+    assert!(sent.is_err());
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn una_descarga_a_medias_sigue_por_donde_iba() {
     use rede_agent::web::{self, Target};
     let w = world().await;
@@ -684,6 +736,12 @@ async fn varios_a_la_vez_y_de_equipo_a_equipo() {
     .unwrap();
     assert_eq!((saved.as_str(), moved), ("Fotos - 7.bin", 100_000));
     assert_eq!(fs::read(inbox.join(saved)).unwrap(), vec![7u8; 100_000]);
+
+    // Sin la cabecera propia (lo que mandaría un formulario de otra web) no se copia nada.
+    let path = "/api/copy/pc/docs/7.bin?to=pc&name=x";
+    let (status, ..) = w.http("POST", path, "Content-Length: 0\r\n").await;
+    assert_eq!(status, 403);
+    assert!(!inbox.join("x").exists());
 }
 
 #[test]

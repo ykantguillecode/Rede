@@ -25,9 +25,11 @@ pub const UPLOAD_PATH: &str = "/upload";
 /// y entra en él por `{DIRECT_AGENT_PATH}/{pedido}`.
 pub const DIRECT_PATH: &str = "/api/direct";
 pub const DIRECT_AGENT_PATH: &str = "/direct";
+/// `POST /api/direct-send/{equipo}/{nombre}`: como `DIRECT_PATH`, para mandarle un archivo.
+pub const DIRECT_SEND_PATH: &str = "/api/direct-send";
 
 /// Versión del protocolo: 0 es 0.3.0 o anterior.
-pub const PROTO: u16 = 7;
+pub const PROTO: u16 = 8;
 
 /// Maletines: quien actualiza hace `POST {BRIEFCASE_PATH}/{equipo}` (sesión y pase a la vez); el
 /// otro equipo recoge la petición con `GET` en `{AGENT_BRIEFCASE_PATH}/{req_id}` y contesta con
@@ -100,6 +102,20 @@ pub fn transfer_id_ok(id: &str) -> bool {
 fn is_zero(n: &u16) -> bool {
     *n == 0
 }
+
+/// El tablón de textos del hub: `GET`, `POST` (cuerpo = el texto) y `DELETE {NOTES_PATH}/{id}`.
+pub const NOTES_PATH: &str = "/api/notes";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: u64,
+    pub text: String,
+    /// Segundos desde 1970.
+    pub at: u64,
+}
+
+/// `POST {COPY_PATH}/{equipo}/{carpeta}/{ruta}?to=…&name=…`: el hub copia a la bandeja de `to`.
+pub const COPY_PATH: &str = "/api/copy";
 
 /// Quien envía hace `POST {SEND_PATH}/{equipo}/{nombre}` con `SEND_HEADER`.
 pub const SEND_PATH: &str = "/api/send";
@@ -189,6 +205,9 @@ pub struct DeviceStatus {
     pub stats: Option<AgentStats>,
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    /// Apagado, y el hub sabe cómo intentar despertarlo (Wake-on-LAN).
+    #[serde(default)]
+    pub wake: bool,
     /// Cambios de las últimas 24 h: (cuándo, si quedó conectado).
     #[serde(default)]
     pub history: Vec<(u64, bool)>,
@@ -323,8 +342,12 @@ pub enum HubMsg {
     NeedIndex,
     /// "Súbeme este archivo a `/upload/{req_id}`".
     Fetch(Fetch),
+    /// Como `Fetch`, pero sube una miniatura JPEG de la foto. Solo a `proto >= 8`.
+    Thumb(Fetch),
     /// "Van a bajar esto de ti directamente": solo a quien anuncia `direct`.
     Direct(Fetch),
+    /// "Te van a mandar esto directamente": solo a quien admite, anuncia `direct` y `proto >= 8`.
+    Accept(Push),
     /// "Te mandan un archivo: recógelo en `{INBOX_PATH}/{req_id}`". Solo a quien admite.
     Push(Push),
     /// "¿Qué huella tiene este archivo?". Solo a quien anuncia `proto` 4 o más.

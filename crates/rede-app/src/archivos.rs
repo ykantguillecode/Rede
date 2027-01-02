@@ -403,6 +403,7 @@ pub async fn equipos_hub(sesion: State<'_, Sesion>) -> Answer<Option<Red>> {
                         info: None,
                         stats: None,
                         latency_ms: None,
+                        wake: false,
                         history: Vec::new(),
                     });
                     (list.collect(), None)
@@ -582,6 +583,35 @@ pub async fn buscar_contenido(sesion: State<'_, Sesion>, texto: String) -> Answe
         sin_mirar: found.skipped,
         ordenado: true,
     })
+}
+
+#[tauri::command]
+pub async fn notas(sesion: State<'_, Sesion>) -> Answer<Vec<protocol::Note>> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    web::get_json(
+        &entrada.target,
+        &entrada.cookie,
+        protocol::NOTES_PATH,
+        MAX_JSON,
+    )
+    .await
+    .map_err(|e| sesion.failed(e))
+}
+
+#[tauri::command]
+pub async fn nota_enviar(sesion: State<'_, Sesion>, texto: String) -> Answer<()> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    web::add_note(&entrada.target, &entrada.cookie, texto)
+        .await
+        .map_err(|e| sesion.failed(e))
+}
+
+#[tauri::command]
+pub async fn nota_borrar(sesion: State<'_, Sesion>, id: u64) -> Answer<()> {
+    let entrada = sesion.current().ok_or_else(not_signed_in)?;
+    web::remove_note(&entrada.target, &entrada.cookie, id)
+        .await
+        .map_err(|e| sesion.failed(e))
 }
 
 #[tauri::command]

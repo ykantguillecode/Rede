@@ -33,12 +33,8 @@ Goal: SwiftUI front ends (native Apple look and controls) on macOS and iOS, shar
 
 - Send while the receiver is off (needs the hub to store files; today it only relays).
 - Recreate folder structure in the inbox (today the path travels in the file name; it needs a rule change).
-- Device-to-device copy done by the hub, so the bytes of "Send to device" do not travel through the app.
 - Direct transfers for sends too, not only downloads; QUIC/NAT traversal as in
   [sendme](https://github.com/n0-computer/sendme) / [croc](https://github.com/schollz/croc).
-- Per-chunk checksums and resumable uploads, as in [copyparty](https://github.com/9001/copyparty).
-- Content hashes (BLAKE3) computed in the background, as in [Syncthing](https://github.com/syncthing/syncthing).
-- Reuse connections between files.
 - Check that same-name, same-size files in a batch download are really identical (it needs content fingerprints from the agent).
 - Retry saved-password sign-in when the hub becomes reachable again, without a manual sign-in.
 - Windows hardening noted in PLAN.md (junction swaps between check and open).

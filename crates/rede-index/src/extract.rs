@@ -174,6 +174,64 @@ fn run_child(kind: Kind, file: File, extractor: &Path, limit: Duration) -> io::R
     })
 }
 
+const THUMB: &str = "thumb";
+/// La foto más grande de la que se hace miniatura, en bytes y en puntos.
+const MAX_IMAGE: u64 = 64 << 20;
+const MAX_PIXELS: u64 = 64 << 20;
+/// Lado mayor de la miniatura, y lo que puede ocupar.
+const THUMB_SIDE: u32 = 320;
+pub const MAX_THUMB: u64 = 256 << 10;
+
+/// Miniatura JPEG de la foto abierta en `file`, hecha por el proceso hijo. `None`: no se puede
+/// (formato que no se entiende, como HEIC, archivo roto o demasiado grande).
+pub fn thumbnail(file: File, extractor: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut child = Command::new(extractor)
+        .args([COMMAND, THUMB])
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let out = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let read = out.take(MAX_THUMB + 1).read_to_end(&mut data);
+        let _ = done.send(read.map(|_| data));
+    });
+    let data = result.recv_timeout(TIMEOUT);
+    if data.is_err() {
+        let _ = child.kill();
+    }
+    let clean = child.wait()?.success();
+    Ok(match data {
+        Ok(Ok(data)) if clean && data.len() as u64 <= MAX_THUMB => Some(data),
+        _ => None,
+    })
+}
+
+fn shrink(file: File, out: &mut impl Write) -> io::Result<()> {
+    use image::{DynamicImage, ImageDecoder, ImageReader};
+    if file.metadata()?.len() > MAX_IMAGE {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    // Las fotos del móvil van giradas por una marca EXIF.
+    let turn = decoder.orientation().map_err(io::Error::other)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+    image.apply_orientation(turn);
+    let small = image.thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode_image(&small)
+        .map_err(io::Error::other)?;
+    out.write_all(&jpeg)
+}
+
 /// El proceso hijo: `{COMMAND} {tipo}`, con el archivo en la entrada y el texto a la salida.
 pub fn child(kind: &str) -> ExitCode {
     limit_myself();
@@ -183,6 +241,7 @@ pub fn child(kind: &str) -> ExitCode {
             "docx" => office(file, "word/document.xml", &mut out),
             "odt" => office(file, "content.xml", &mut out),
             "pdf" => pdf(file, &mut out),
+            THUMB => shrink(file, &mut out),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     });
@@ -318,6 +377,19 @@ fn pdf(file: File, out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_miniatura_es_pequena_y_lo_roto_se_rechaza() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("foto.png");
+        image::RgbImage::new(1000, 500).save(&path).unwrap();
+        let mut out = Vec::new();
+        shrink(File::open(&path).unwrap(), &mut out).unwrap();
+        let small = image::load_from_memory(&out).unwrap();
+        assert_eq!((small.width(), small.height()), (320, 160));
+        std::fs::write(&path, b"no es una foto").unwrap();
+        assert!(shrink(File::open(&path).unwrap(), &mut Vec::new()).is_err());
+    }
     use std::io::{Seek, SeekFrom};
     use zip::write::SimpleFileOptions;
 

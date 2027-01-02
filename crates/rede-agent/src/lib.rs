@@ -459,6 +459,8 @@ async fn connect_loop(
     };
     // Uno para todas las conexiones: una reconexión no reinicia la cuenta de subidas.
     let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
+    // Miniaturas de una en una: decodificar una foto grande ocupa cientos de MB.
+    let thumbs = Arc::new(Semaphore::new(1));
     let receiving = Arc::new(Semaphore::new(inbox::MAX_RECEIVING));
     let offers = Arc::new(Semaphore::new(MAX_OFFERS));
     // La dirección guardada no se toca: si el hub cambia de IP se le busca, pero quien emparejó por
@@ -504,7 +506,7 @@ async fn connect_loop(
                     &hub,
                     (&token, pin),
                     (&home, &user_home),
-                    (&uploads, &receiving, &offers),
+                    (&uploads, &thumbs, &receiving, &offers),
                     (&mut snap, &found),
                     &wake,
                 )
@@ -607,7 +609,12 @@ async fn session(
     hub: &str,
     (token, pin): (&str, [u8; 32]),
     (home, user_home): (&Path, &Path),
-    (uploads, receiving, offers): (&Arc<Semaphore>, &Arc<Semaphore>, &Arc<Semaphore>),
+    (uploads, thumbs, receiving, offers): (
+        &Arc<Semaphore>,
+        &Arc<Semaphore>,
+        &Arc<Semaphore>,
+        &Arc<Semaphore>,
+    ),
     (snap, found): (&mut watch::Receiver<Snapshot>, &search::Slot),
     wake: &mpsc::Sender<String>,
 ) -> String {
@@ -714,7 +721,20 @@ async fn session(
                                 user_home.to_owned(),
                                 fetch,
                                 permit,
+                                false,
                             ));
+                            Ok(())
+                        }
+                        Ok(HubMsg::Thumb(fetch)) => {
+                            // Esperan turno en su tarea.
+                            let turn = thumbs.clone();
+                            let (host, token) = (host_port(hub).to_owned(), token.to_owned());
+                            let (home, user_home) = (home.to_owned(), user_home.to_owned());
+                            sending.spawn(async move {
+                                let permit = turn.acquire_owned().await.ok();
+                                upload::run(host, token, pin, home, user_home, fetch, permit, true)
+                                    .await
+                            });
                             Ok(())
                         }
                         Ok(HubMsg::Direct(fetch)) => {
@@ -722,9 +742,21 @@ async fn session(
                                 local_ip,
                                 home.to_owned(),
                                 user_home.to_owned(),
-                                fetch,
+                                direct::Job::Give(fetch),
                                 offers.clone().try_acquire_owned().ok(),
                                 uploads.clone(),
+                                replies.clone(),
+                            ));
+                            Ok(())
+                        }
+                        Ok(HubMsg::Accept(push)) => {
+                            sending.spawn(direct::run(
+                                local_ip,
+                                home.to_owned(),
+                                user_home.to_owned(),
+                                direct::Job::Take(push),
+                                offers.clone().try_acquire_owned().ok(),
+                                receiving.clone(),
                                 replies.clone(),
                             ));
                             Ok(())

@@ -52,3 +52,12 @@ a.row:hover { background: var(--resalte); }
 .login button { width: 100%; background: var(--acento); border-color: var(--acento); color: var(--sobre-acento); font-weight: 600; }
 .login button:hover { filter: brightness(1.08); }
 button:focus, a:focus, input:focus { outline: 2px solid var(--acento); outline-offset: 2px; }
+textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: transparent; border: 1px solid #8888; border-radius: 6px; padding: 8px; margin: 8px 0; }
+.note .name { white-space: pre-wrap; overflow-wrap: anywhere; }
+.grid { display: flex; flex-wrap: wrap; margin: 0 -3px; }
+.tile { width: 25%; padding: 3px; box-sizing: border-box; position: relative; }
+@media (max-width: 600px) { .tile { width: 33.333%; } }
+.shot { display: block; position: relative; width: 100%; padding: 100% 0 0; border: 0; border-radius: 6px; background: #8882; overflow: hidden; cursor: pointer; }
+.shot img, .shot span { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+.shot span { display: flex; align-items: center; justify-content: center; font-size: 12px; overflow-wrap: anywhere; color: inherit; }
+.tile .get { position: absolute; right: 8px; bottom: 8px; background: #000a; color: #fff; border-radius: 6px; padding: 2px 8px; text-decoration: none; }

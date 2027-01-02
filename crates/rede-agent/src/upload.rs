@@ -4,7 +4,7 @@ use crate::hash;
 use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Empty, StreamBody};
+use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::Frame;
 use rede_core::config::Config;
 use rede_core::path::safe_open;
@@ -247,6 +247,7 @@ pub(crate) fn body_of(
     StreamBody::new(chunks).boxed_unsync()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send(
     host: &str,
     token: &str,
@@ -255,6 +256,7 @@ async fn send(
     user_home: PathBuf,
     fetch: Fetch,
     has_room: bool,
+    thumb: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Va dentro de una URL: solo se acepta lo que el hub genera de verdad.
     if fetch.req_id.is_empty() || !fetch.req_id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -271,10 +273,15 @@ async fn send(
             (Answer::refused(503, None), None)
         };
         let still_shared = watcher(h, u, share, root);
-        let hash = hashed(&mut answer, &still_shared);
+        let hash = (!thumb)
+            .then(|| hashed(&mut answer, &still_shared))
+            .flatten();
         (answer, still_shared, hash)
     })
     .await?;
+    if thumb {
+        return send_thumb(host, token, pin, uri, answer, still_shared).await;
+    }
     let length = answer.file.as_ref().map_or(0, |(_, len)| *len);
     let mut request = hyper::Request::post(uri)
         .header("host", host)
@@ -298,6 +305,41 @@ async fn send(
     Ok(())
 }
 
+/// En vez del archivo, su miniatura. Se vuelve a mirar `unshare` después de hacerla.
+async fn send_thumb(
+    host: &str,
+    token: &str,
+    pin: [u8; 32],
+    uri: String,
+    answer: Answer,
+    still_shared: StillShared,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut status = answer.status;
+    let mut data = Vec::new();
+    if let Some((file, _)) = answer.file {
+        let extractor = std::env::current_exe()?;
+        let small = tokio::task::spawn_blocking(move || {
+            rede_index::extract::thumbnail(file, &extractor)
+                .map(|small| small.filter(|_| still_shared()))
+        })
+        .await??;
+        match small {
+            Some(small) => data = small,
+            None => status = 404,
+        }
+    }
+    let body = Full::new(Bytes::from(data.clone())).map_err(|never| match never {});
+    let request = hyper::Request::post(uri)
+        .header("host", host)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-length", data.len())
+        .header(STATUS_HEADER, status)
+        .body(body.map_err(Into::into).boxed_unsync())?;
+    crate::pool::send(host, pin, request).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     host: String,
     token: String,
@@ -306,11 +348,12 @@ pub(crate) async fn run(
     user_home: PathBuf,
     fetch: Fetch,
     permit: Option<OwnedSemaphorePermit>,
+    thumb: bool,
 ) {
     let what = format!("{}/{}", fetch.share, fetch.path);
     // El permiso se queda aquí hasta que acaba la subida.
     let has_room = permit.is_some();
-    if let Err(e) = send(&host, &token, pin, home, user_home, fetch, has_room).await {
+    if let Err(e) = send(&host, &token, pin, home, user_home, fetch, has_room, thumb).await {
         eprintln!(
             "{}",
             tr!(

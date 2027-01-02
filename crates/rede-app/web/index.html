@@ -74,9 +74,16 @@
         <div class="acciones">
           <button id="enviar" class="primario" data-i18n="sendFiles" hidden>Send files…</button>
           <button id="enviar-carpeta" data-i18n="sendFolder" hidden>Send folder…</button>
+          <button id="tablon-boton" data-i18n="board" aria-expanded="false">Text and links</button>
           <button id="navegador" data-i18n="openBrowser">Open in browser</button>
           <button id="salir" class="plano" data-i18n="signOut">Sign out</button>
         </div>
+      </div>
+      <div id="tablon" hidden>
+        <textarea id="t-nota" rows="3" data-i18n-label="boardText"></textarea>
+        <button id="t-enviar" class="primario" data-i18n="boardShare">Share</button>
+        <p class="ayuda" data-i18n="boardHint">Anyone signed in to your hub can see it. It is deleted after 24 hours.</p>
+        <ul id="t-lista"></ul>
       </div>
       <div class="ruta">
         <button id="subir" class="icono" data-i18n-label="up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>

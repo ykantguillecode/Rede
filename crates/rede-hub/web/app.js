@@ -139,6 +139,10 @@
     // El equipo que además es el hub va el primero, como uno solo.
     var central = devices.filter(function (d) { return d.on_hub; })[0];
     var ordered = central ? [central].concat(devices.filter(function (d) { return d !== central; })) : devices;
+    var board = el('a', 'row');
+    board.href = '#notes';
+    board.appendChild(el('span', 'name', '📝 ' + tr('Text and links', 'Texto y enlaces')));
+    main.appendChild(board);
     ordered.forEach(function (d) {
       var n = Object.keys(d.shares).reduce(function (t, k) { return t + d.shares[k]; }, 0);
       var row = el('a', 'row' + (d.online ? '' : ' off'));
@@ -195,6 +199,22 @@
     return row;
   }
 
+  // Solo sirve si el equipo tiene activado despertar por la red (casi siempre, por cable).
+  function wakeRow(dev) {
+    var row = el('div', 'row');
+    var button = el('button', 'act', tr('Wake up', 'Despertar'));
+    button.type = 'button';
+    button.onclick = function () {
+      button.disabled = true;
+      fetch('/api/wake/' + enc(dev), { method: 'POST', credentials: 'same-origin', headers: { 'x-rede-send': '1' } }).then(function (r) {
+        if (r.status === 401) location.href = '/login';
+        say(r.ok ? tr('Wake-up signal sent. It may take a minute.', 'Señal enviada. Puede tardar un minuto.') : 'error ' + r.status);
+      }, function () { say(tr('the hub does not answer', 'el hub no contesta')); }).then(function () { button.disabled = false; });
+    };
+    row.appendChild(button);
+    return row;
+  }
+
   function viewShares(dev) {
     var d = devices.filter(function (x) { return x.name === dev; })[0];
     crumbsFor([dev]);
@@ -207,6 +227,7 @@
         return new Date(h[0] * 1000).toLocaleTimeString(ES ? 'es-ES' : 'en') + ' ' + (h[1] ? tr('online', 'conectado') : tr('offline', 'apagado'));
       }).join(', ')));
     }
+    if (d.wake) main.appendChild(wakeRow(dev));
     if (d.inbox) main.appendChild(sendBox(dev));
     Object.keys(d.shares).sort().forEach(function (share) {
       var row = el('a', 'row' + (d.online ? '' : ' off'));
@@ -215,6 +236,54 @@
       row.appendChild(el('span', 'meta', d.shares[share] + tr(' files', ' archivos')));
       main.appendChild(row);
     });
+  }
+
+  // La carpeta que se está mirando, entera, en un .zip que monta el hub.
+  function zipRow(dev, share, dir) {
+    var row = el('div', 'row');
+    var a = el('a', 'act', tr('Download folder (.zip)', 'Descargar carpeta (.zip)'));
+    a.href = '/zip/' + [dev, share].concat(dir).map(enc).join('/');
+    row.appendChild(a);
+    return row;
+  }
+
+  var PHOTO = /\.(jpe?g|png|webp)$/i;
+  var grid = false;
+  var watcher = null;
+  // La miniatura se pide cuando el cuadro está a la vista (Safari de Big Sur no tiene loading=lazy).
+  function lazy(img) {
+    if (!('IntersectionObserver' in window)) { img.src = img.getAttribute('data-src'); return; }
+    if (!watcher) {
+      watcher = new IntersectionObserver(function (seen) {
+        seen.forEach(function (s) {
+          if (!s.isIntersecting) return;
+          watcher.unobserve(s.target);
+          s.target.src = s.target.getAttribute('data-src');
+        });
+      }, { rootMargin: '200px' });
+    }
+    watcher.observe(img);
+  }
+  function tile(dev, share, x) {
+    var path = x[1].path;
+    var cell = el('div', 'tile');
+    var button = el('button', 'shot');
+    button.type = 'button';
+    button.setAttribute('aria-label', x[0]);
+    var img = document.createElement('img');
+    img.alt = '';
+    img.setAttribute('data-src', '/thumb/' + [dev, share].concat(path.split('/')).map(enc).join('/') + '?v=' + x[1].mtime);
+    // Agente antiguo, HEIC o foto rota: queda el nombre.
+    img.onerror = function () { img.parentNode && button.replaceChild(el('span', '', x[0]), img); };
+    button.appendChild(img);
+    button.onclick = function () { play(link(dev, share, path), path); };
+    var a = el('a', 'get', '⬇');
+    a.href = link(dev, share, path);
+    a.setAttribute('aria-label', tr('Download', 'Descargar') + ' ' + x[0]);
+    cell.appendChild(button);
+    cell.appendChild(a);
+    lazy(img);
+    return cell;
   }
 
   function viewDir(dev, share, dir) {
@@ -228,6 +297,7 @@
         if (i < 0) list.push([rest, e]); else folders[rest.slice(0, i)] = (folders[rest.slice(0, i)] || 0) + 1;
       });
       clear(main);
+      if (list.length || Object.keys(folders).length) main.appendChild(zipRow(dev, share, dir));
       Object.keys(folders).sort().forEach(function (name) {
         var row = el('a', 'row');
         row.href = hash([dev, share].concat(dir, [name]));
@@ -235,7 +305,23 @@
         row.appendChild(el('span', 'meta', folders[name] + tr(' files', ' archivos')));
         main.appendChild(row);
       });
-      list.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; }).forEach(function (x) {
+      list.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
+      var photos = list.filter(function (x) { return PHOTO.test(x[0]); });
+      if (photos.length) {
+        var bar = el('div', 'row');
+        var change = el('button', 'act', grid ? tr('Show as list', 'Ver en lista') : tr('Show photos', 'Ver fotos'));
+        change.type = 'button';
+        change.onclick = function () { grid = !grid; route(); };
+        bar.appendChild(change);
+        main.appendChild(bar);
+      }
+      if (grid && photos.length) {
+        var squares = el('div', 'grid');
+        photos.forEach(function (x) { squares.appendChild(tile(dev, share, x)); });
+        main.appendChild(squares);
+        list = list.filter(function (x) { return !PHOTO.test(x[0]); });
+      }
+      list.forEach(function (x) {
         main.appendChild(fileRow(dev, share, x[1].path, x[0], x[1].size));
       });
       if (!main.firstChild) main.appendChild(el('p', '', tr('Empty folder.', 'Carpeta vacía.')));
@@ -286,6 +372,62 @@
     });
   }
 
+  // Tablón del hub. Todo entra como texto; solo una dirección http(s) suelta se vuelve enlace.
+  function noteWrite(url, method, body) {
+    return fetch(url, { method: method, body: body, credentials: 'same-origin', headers: { 'x-rede-send': '1' } }).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; throw new Error('session'); }
+      if (!r.ok) throw new Error(r.status === 413 ? tr('that text is too long', 'ese texto es demasiado largo') : 'error ' + r.status);
+    });
+  }
+  function noteRow(note) {
+    var row = el('div', 'row note');
+    var trimmed = note.text.trim();
+    var body;
+    if (/^https?:\/\/\S+$/i.test(trimmed)) {
+      body = el('a', 'name', trimmed);
+      body.href = trimmed;
+      body.target = '_blank';
+      body.rel = 'noopener noreferrer';
+    } else body = el('span', 'name', note.text);
+    row.appendChild(body);
+    var copy = el('button', 'act', tr('Copy', 'Copiar'));
+    copy.type = 'button';
+    copy.onclick = function () {
+      navigator.clipboard.writeText(note.text).then(function () { say(tr('Copied.', 'Copiado.')); }, function () { say(tr('Could not copy.', 'No se ha podido copiar.')); });
+    };
+    row.appendChild(copy);
+    var gone = el('button', 'act', '✕');
+    gone.type = 'button';
+    gone.title = tr('Delete', 'Borrar');
+    gone.setAttribute('aria-label', gone.title);
+    gone.onclick = function () {
+      noteWrite('/api/notes/' + note.id, 'DELETE').then(route, function (e) { say(e.message); });
+    };
+    row.appendChild(gone);
+    return row;
+  }
+  function viewNotes() {
+    crumbsFor([]);
+    return api('/api/notes').then(function (notes) {
+      if (location.hash !== '#notes') return;
+      clear(main);
+      var area = document.createElement('textarea');
+      area.rows = 3;
+      area.setAttribute('aria-label', tr('Text or link', 'Texto o enlace'));
+      var send = el('button', 'act', tr('Share', 'Compartir'));
+      send.type = 'button';
+      send.onclick = function () {
+        if (!area.value.trim()) return;
+        send.disabled = true;
+        noteWrite('/api/notes', 'POST', area.value).then(route, function (e) { send.disabled = false; say(e.message); });
+      };
+      main.appendChild(area);
+      main.appendChild(send);
+      main.appendChild(el('p', 'meta', tr('Anyone signed in to this hub can see it. It is deleted after 24 hours.', 'Lo ve cualquiera con sesión en este hub. Se borra a las 24 horas.')));
+      notes.forEach(function (n) { main.appendChild(noteRow(n)); });
+    });
+  }
+
   function route() {
     say('');
     var q = box.value.trim();
@@ -293,6 +435,7 @@
     asked++;
     if (q.length >= 2 && contents.checked) work = searchContents(q);
     else if (q.length >= 2) work = search(q);
+    else if (location.hash === '#notes') work = viewNotes();
     else {
       var p = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
       if (!p.length) work = Promise.resolve(viewDevices());

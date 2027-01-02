@@ -1,10 +1,9 @@
 //! Recibir un archivo que manda otro equipo: solo si aquí se ha elegido una carpeta de entrada,
 //! siempre dentro de ella, sin pisar nada y sin dejar nada a medias.
 
-use crate::{hash, tls};
+use crate::{hash, pool};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
-use hyper_util::rt::TokioIo;
 use rede_core::config::Config;
 use rede_core::incoming::{clean_name, free_space, mark_downloaded, place, transfer_temp};
 use rede_core::protocol::{
@@ -268,6 +267,17 @@ fn decide(home: &Path, user_home: &Path, size: u64, has_room: bool) -> Result<Pa
     }
 }
 
+/// De dónde sale el cuerpo: se recoge del hub, o ya viene en la petición de quien envía.
+pub(crate) enum Source {
+    Hub(Link),
+    Direct(Incoming),
+}
+
+/// La bandeja está encendida.
+pub(crate) fn open(home: &Path, user_home: &Path) -> bool {
+    inbox(home, user_home).is_some()
+}
+
 /// Atiende un `Push` de principio a fin y devuelve lo que hay que contarle al hub.
 pub(crate) async fn receive(
     link: Link,
@@ -277,8 +287,25 @@ pub(crate) async fn receive(
     permit: Option<OwnedSemaphorePermit>,
 ) -> AgentMsg {
     let req_id = push.req_id.clone();
+    let source = Source::Hub(link);
+    let (status, name) = outcome(source, home, user_home, push, permit.is_some()).await;
+    AgentMsg::Received {
+        req_id,
+        status,
+        name,
+    }
+}
+
+/// (código, nombre con el que ha quedado).
+pub(crate) async fn outcome(
+    source: Source,
+    home: PathBuf,
+    user_home: PathBuf,
+    push: Push,
+    has_room: bool,
+) -> (u16, String) {
     let what = push.name.clone();
-    let (status, name) = match take(link, home, user_home, push, permit.is_some()).await {
+    match take(source, home, user_home, push, has_room).await {
         Ok(done) => done,
         Err(e) => {
             eprintln!(
@@ -290,31 +317,30 @@ pub(crate) async fn receive(
             );
             (500, String::new())
         }
-    };
-    AgentMsg::Received {
-        req_id,
-        status,
-        name,
     }
 }
 
-/// Pide el cuerpo del archivo al hub, diciendo si lo quiere.
-async fn pick_up(link: &Link, req_id: &str, status: u16) -> io::Result<Incoming> {
-    let (tcp, _) = tls::connect(&link.host, Some(link.pin)).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-        .await
-        .map_err(io::Error::other)?;
-    tokio::spawn(connection);
+/// El cuerpo del archivo. Al hub se le dice además si se quiere; a quien envía directo se lo dice
+/// la respuesta.
+async fn pick_up(source: Source, req_id: &str, status: u16) -> io::Result<Incoming> {
+    let link = match source {
+        Source::Hub(link) => link,
+        Source::Direct(body) => return Ok(body),
+    };
     let request = hyper::Request::get(format!("{INBOX_PATH}/{req_id}"))
         .header("host", &link.host)
         .header("authorization", format!("Bearer {}", link.token))
         .header(STATUS_HEADER, status)
-        .body(Empty::<Bytes>::new())
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .map_err(io::Error::other)?;
-    let response = timeout(IDLE, sender.send_request(request))
+    // Por una conexión guardada si la hay: con muchos archivos pequeños se nota.
+    let response = timeout(IDLE, pool::send(&link.host, link.pin, request))
         .await
-        .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
     if response.status() != hyper::StatusCode::OK {
         return Err(io::Error::other(format!(
             "the hub answered {}",
@@ -325,7 +351,7 @@ async fn pick_up(link: &Link, req_id: &str, status: u16) -> io::Result<Incoming>
 }
 
 async fn take(
-    link: Link,
+    source: Source,
     home: PathBuf,
     user_home: PathBuf,
     push: Push,
@@ -351,22 +377,22 @@ async fn take(
         Ok(dir) => dir,
         Err(status) => {
             // El hub tiene a alguien esperando: la respuesta negativa también se entrega.
-            let _ = pick_up(&link, &push.req_id, status).await;
+            let _ = pick_up(source, &push.req_id, status).await;
             return Ok((status, String::new()));
         }
     };
     let Some(active) = Active::new(&id) else {
-        let _ = pick_up(&link, &push.req_id, 429).await;
+        let _ = pick_up(source, &push.req_id, 429).await;
         return Ok((429, String::new()));
     };
     // Con el id ya apartado: si ya llegó entero, no se guarda otra vez.
     if push.resume.is_some()
         && let Some(done) = received(&home).into_iter().find(|d| d.id == id)
     {
-        let _ = pick_up(&link, &push.req_id, 429).await;
+        let _ = pick_up(source, &push.req_id, 429).await;
         return Ok((201, done.name));
     }
-    let body = pick_up(&link, &push.req_id, 200).await?;
+    let body = pick_up(source, &push.req_id, 200).await?;
     if let Some(resume) = &push.resume {
         let still_wanted = wanted(&home, &user_home, &dir);
         return resumed(body, &home, dir, &push, resume, active, still_wanted).await;

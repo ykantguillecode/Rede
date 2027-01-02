@@ -58,7 +58,7 @@ fn fail(status: StatusCode, message: String) -> Response {
 }
 
 /// Un envío reanudable, según las cabeceras. `Err`: vienen mal.
-fn resume_of(headers: &HeaderMap, size: u64) -> Result<Option<Resume>, ()> {
+pub(crate) fn resume_of(headers: &HeaderMap, size: u64) -> Result<Option<Resume>, ()> {
     let text = |name| headers.get(name).and_then(|v| v.to_str().ok()).ok_or(());
     if !headers.contains_key(TRANSFER_HEADER) {
         return Ok(None);

@@ -1,8 +1,9 @@
 //! Bajada directa: la app pide el archivo a este equipo sin pasar por el hub. Solo lo abre el hub
 //! (por su WebSocket), dura unos segundos, va por TLS con una clave que la app fija, y el pedido
 //! vale una vez. Lo que se puede mandar se comprueba igual que al subirlo al hub.
+//! Con la bandeja encendida, también recibe así los archivos que le mandan.
 
-use crate::upload;
+use crate::{inbox, upload};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -12,7 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rede_core::auth::{cert_pin, hex, same};
-use rede_core::protocol::{AgentMsg, DIRECT_AGENT_PATH, Fetch};
+use rede_core::protocol::{AgentMsg, DIRECT_AGENT_PATH, Fetch, Push};
 use std::convert::Infallible;
 use std::io;
 use std::net::IpAddr;
@@ -53,34 +54,47 @@ fn identity() -> Option<&'static (TlsAcceptor, [u8; 32])> {
         .as_ref()
 }
 
+/// Qué se hace con el pedido.
+pub(crate) enum Job {
+    /// Dar un archivo de una carpeta compartida.
+    Give(Fetch),
+    /// Guardar en la bandeja el que traen.
+    Take(Push),
+}
+
 struct Order {
     home: PathBuf,
     user_home: PathBuf,
-    fetch: Fetch,
+    job: Job,
     path: String,
     taken: AtomicBool,
-    /// Las plazas de subida del agente; la de esta bajada se guarda hasta que acaba.
-    uploads: Arc<Semaphore>,
+    /// Las plazas de subida (o de recepción) del agente; la de este pedido se guarda hasta que
+    /// acaba.
+    places: Arc<Semaphore>,
     slot: Mutex<Option<OwnedSemaphorePermit>>,
     /// Trozos que han salido.
     moved: Arc<AtomicU64>,
 }
 
-/// Abre un puerto en `ip` (la que se usa para hablar con el hub), lo cuenta y sirve el archivo a
-/// quien traiga el pedido. Ofrecer no gasta plaza de subida (la app puede no llegar hasta aquí), pero
+/// Abre un puerto en `ip` (la que se usa para hablar con el hub), lo cuenta y atiende a quien
+/// traiga el pedido. Ofrecer no gasta plaza de subida (la app puede no llegar hasta aquí), pero
 /// sí una de `offer`. Sin ella o sin puerto se contesta con el puerto 0: que vaya por el hub.
 pub(crate) async fn run(
     ip: Option<IpAddr>,
     home: PathBuf,
     user_home: PathBuf,
-    fetch: Fetch,
+    job: Job,
     offer: Option<OwnedSemaphorePermit>,
-    uploads: Arc<Semaphore>,
+    places: Arc<Semaphore>,
     replies: mpsc::Sender<AgentMsg>,
 ) {
-    let req_id = fetch.req_id.clone();
+    let (req_id, wanted) = match &job {
+        Job::Give(fetch) => (fetch.req_id.clone(), true),
+        // Con la bandeja apagada no se abre nada.
+        Job::Take(push) => (push.req_id.clone(), inbox::open(&home, &user_home)),
+    };
     let listener = match (ip, &offer, identity()) {
-        (Some(ip), Some(_), Some(_)) => TcpListener::bind((ip, 0)).await.ok(),
+        (Some(ip), Some(_), Some(_)) if wanted => TcpListener::bind((ip, 0)).await.ok(),
         _ => None,
     };
     let port = listener
@@ -88,17 +102,18 @@ pub(crate) async fn run(
         .and_then(|l| l.local_addr().ok())
         .map_or(0, |a| a.port());
     let pin = identity().map_or_else(String::new, |(_, pin)| hex(pin));
+    let path = format!("{DIRECT_AGENT_PATH}/{req_id}");
     let _ = replies.send(AgentMsg::Direct { req_id, port, pin }).await;
     let (Some(listener), Some((acceptor, _))) = (listener, identity()) else {
         return;
     };
     let order = Arc::new(Order {
-        path: format!("{DIRECT_AGENT_PATH}/{}", fetch.req_id),
+        path,
         home,
         user_home,
-        fetch,
+        job,
         taken: AtomicBool::new(false),
-        uploads,
+        places,
         slot: Mutex::new(None),
         moved: Arc::default(),
     });
@@ -106,9 +121,16 @@ pub(crate) async fn run(
     let deadline = tokio::time::sleep(WINDOW);
     tokio::pin!(deadline);
     let mut expired = false;
+    // Se suelta al caducar: el puerto no sigue abierto mientras dura la transferencia.
+    let mut listener = Some(listener);
     loop {
         tokio::select! {
-            accepted = listener.accept(), if !expired && connections.len() < MAX_CONNS => {
+            accepted = async {
+                match &listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if !expired && connections.len() < MAX_CONNS => {
                 if let Ok((tcp, _)) = accepted {
                     connections.spawn(serve(tcp, acceptor.clone(), order.clone()));
                 }
@@ -120,6 +142,7 @@ pub(crate) async fn run(
             }
             _ = &mut deadline, if !expired => {
                 expired = true;
+                listener = None;
                 // Si ya lo están bajando, se le deja acabar.
                 if !order.taken.load(SeqCst) {
                     break;
@@ -142,6 +165,7 @@ async fn serve(tcp: TcpStream, acceptor: TlsAcceptor, order: Arc<Order>) -> bool
     let mine = Arc::new(AtomicBool::new(false));
     let flag = mine.clone();
     let moved = order.moved.clone();
+    let giving = matches!(order.job, Job::Give(_));
     let service = service_fn(move |request| {
         let (order, mine) = (order.clone(), flag.clone());
         async move { Ok::<_, Infallible>(answer(request, order, &mine).await) }
@@ -151,7 +175,11 @@ async fn serve(tcp: TcpStream, acceptor: TlsAcceptor, order: Arc<Order>) -> bool
         .header_read_timeout(WINDOW)
         .keep_alive(false)
         .serve_connection(TokioIo::new(tls), service);
-    while_moving(connection, &moved, STALL).await;
+    // Al recibir, el silencio lo corta la bandeja, y guardar un archivo grande tarda.
+    match giving {
+        true => while_moving(connection, &moved, STALL).await,
+        false => drop(connection.await),
+    }
     mine.load(SeqCst)
 }
 
@@ -180,19 +208,29 @@ async fn answer(
         *response.status_mut() = status;
         response
     };
-    if request.method() != Method::GET
-        || !same(request.uri().path().as_bytes(), order.path.as_bytes())
+    // Al recibir, la ruta lleva detrás el nombre, que no se usa: vale el que dio el hub.
+    let path = request.uri().path().as_bytes();
+    let (method, path) = match order.job {
+        Job::Give(_) => (Method::GET, path),
+        Job::Take(_) => (Method::POST, &path[..path.len().min(order.path.len())]),
+    };
+    if request.method() != method
+        || !same(path, order.path.as_bytes())
         || order.taken.swap(true, SeqCst)
     {
         return nothing(StatusCode::NOT_FOUND);
     }
     mine.store(true, SeqCst);
-    let Ok(slot) = order.uploads.clone().try_acquire_owned() else {
+    let Ok(slot) = order.places.clone().try_acquire_owned() else {
         return nothing(StatusCode::SERVICE_UNAVAILABLE);
     };
     if let Ok(mut held) = order.slot.lock() {
         *held = Some(slot);
     }
+    let fetch = match &order.job {
+        Job::Give(fetch) => fetch,
+        Job::Take(push) => return keep(request, &order, push).await,
+    };
     let text = |name| {
         request
             .headers()
@@ -201,7 +239,7 @@ async fn answer(
             .filter(|v| v.len() <= 100)
             .map(str::to_owned)
     };
-    let mut fetch = order.fetch.clone();
+    let mut fetch = fetch.clone();
     fetch.if_range = text(header::IF_RANGE);
     fetch.range = text(header::RANGE)
         .filter(|_| fetch.if_range.is_some() || !request.headers().contains_key(header::IF_RANGE));
@@ -236,6 +274,35 @@ async fn answer(
     response
         .body(body.boxed_unsync())
         .unwrap_or_else(|_| nothing(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// Guarda en la bandeja lo que trae la petición, con las mismas comprobaciones que por el hub.
+async fn keep(request: Request<Incoming>, order: &Order, push: &Push) -> Response<Body> {
+    let length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let (status, name) = if length == Some(push.size) {
+        let push = Push {
+            req_id: push.req_id.clone(),
+            name: push.name.clone(),
+            size: push.size,
+            resume: push.resume.clone(),
+        };
+        let source = inbox::Source::Direct(request.into_body());
+        let (home, user_home) = (order.home.clone(), order.user_home.clone());
+        inbox::outcome(source, home, user_home, push, true).await
+    } else {
+        (400, String::new())
+    };
+    let json = Bytes::from(serde_json::json!({ "name": name }).to_string());
+    let mut response = Response::new(
+        http_body_util::Full::new(json)
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    response
 }
 
 #[cfg(test)]

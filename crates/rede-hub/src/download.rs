@@ -32,7 +32,7 @@ pub(crate) struct Pending {
     slot: OwnedSemaphorePermit,
 }
 
-fn disposition(path: &str) -> HeaderValue {
+pub(crate) fn disposition(path: &str) -> HeaderValue {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ascii: String = name
         .chars()
@@ -71,6 +71,131 @@ fn media_type(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Manda el pedido al equipo y espera la respuesta que entregue por `/upload`.
+async fn ask(
+    state: &Shared,
+    device: &str,
+    fetch: Fetch,
+    thumb: bool,
+) -> Result<Response, Response> {
+    let req_id = fetch.req_id.clone();
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut hub = state.lock().await;
+        hub.pending.retain(|_, p| !p.tx.is_closed());
+        let Some((orders, conn_id, proto)) = hub
+            .conns
+            .get(device)
+            .map(|c| (c.orders.clone(), c.id, c.proto))
+        else {
+            return Err(if hub.devices.contains_key(device) {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    tr!("that device is off", "ese equipo está apagado"),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            });
+        };
+        // Un agente anterior no entiende el pedido de miniatura.
+        if thumb && proto < 8 {
+            return Err(StatusCode::NOT_IMPLEMENTED.into_response());
+        }
+        let slots = if thumb { &hub.thumb_slots } else { &hub.slots };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                tr!(
+                    "too many downloads at once",
+                    "demasiadas descargas a la vez"
+                ),
+            )
+                .into_response());
+        };
+        let pending = Pending {
+            device: device.to_owned(),
+            conn_id,
+            tx,
+            slot,
+        };
+        hub.pending.insert(req_id.clone(), pending);
+        let msg = if thumb {
+            HubMsg::Thumb(fetch)
+        } else {
+            HubMsg::Fetch(fetch)
+        };
+        if orders.try_send(msg).is_err() {
+            hub.pending.remove(&req_id);
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+    }
+    // Una miniatura puede tener que esperar turno en el equipo.
+    let wait = if thumb { AGENT_WAIT * 3 } else { AGENT_WAIT };
+    let Ok(Ok(res)) = timeout(wait, rx).await else {
+        state.lock().await.pending.remove(&req_id);
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            tr!("that device does not answer", "ese equipo no contesta"),
+        )
+            .into_response());
+    };
+    Ok(res)
+}
+
+/// La miniatura de una foto, hecha por el equipo que la tiene.
+pub(crate) async fn thumbnail(
+    State(state): State<Shared>,
+    Path((device, share, path)): Path<(String, String, String)>,
+) -> Response {
+    if validate_name(&device).is_err() || validate_share_name(&share).is_err() || !rel_ok(&path) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Aquí se espera turno: la cuadrícula pide muchas a la vez.
+    let gate = state.lock().await.thumb_gate.clone();
+    let Ok(_turn) = gate.acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let fetch = Fetch {
+        req_id,
+        share,
+        path,
+        range: None,
+        if_range: None,
+    };
+    let res = match ask(&state, &device, fetch, true).await {
+        Ok(res) => res,
+        Err(res) => return res,
+    };
+    if res.status() != StatusCode::OK {
+        return res.status().into_response();
+    }
+    // Lo que manda el equipo no es de fiar: con tope y solo si de verdad empieza como un JPEG.
+    let Ok(data) = axum::body::to_bytes(res.into_body(), 256 << 10).await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'",
+            ),
+            // Sin caché: `unshare` y salir tienen que cortar también las miniaturas.
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        data,
+    )
+        .into_response()
+}
+
 pub(crate) async fn download(
     State(state): State<Shared>,
     Path((device, share, path)): Path<(String, String, String)>,
@@ -95,58 +220,16 @@ pub(crate) async fn download(
     let Some(req_id) = random_bytes::<16>().ok().map(|b| hex(&b)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut hub = state.lock().await;
-        hub.pending.retain(|_, p| !p.tx.is_closed());
-        let Some((orders, conn_id)) = hub.conns.get(&device).map(|c| (c.orders.clone(), c.id))
-        else {
-            return if hub.devices.contains_key(&device) {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    tr!("that device is off", "ese equipo está apagado"),
-                )
-                    .into_response()
-            } else {
-                StatusCode::NOT_FOUND.into_response()
-            };
-        };
-        let Ok(slot) = hub.slots.clone().try_acquire_owned() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                tr!(
-                    "too many downloads at once",
-                    "demasiadas descargas a la vez"
-                ),
-            )
-                .into_response();
-        };
-        let pending = Pending {
-            device: device.clone(),
-            conn_id,
-            tx,
-            slot,
-        };
-        hub.pending.insert(req_id.clone(), pending);
-        let fetch = Fetch {
-            req_id: req_id.clone(),
-            share,
-            path: path.clone(),
-            range,
-            if_range: if_range.clone(),
-        };
-        if orders.try_send(HubMsg::Fetch(fetch)).is_err() {
-            hub.pending.remove(&req_id);
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
-    let Ok(Ok(mut res)) = timeout(AGENT_WAIT, rx).await else {
-        state.lock().await.pending.remove(&req_id);
-        return (
-            StatusCode::GATEWAY_TIMEOUT,
-            tr!("that device does not answer", "ese equipo no contesta"),
-        )
-            .into_response();
+    let fetch = Fetch {
+        req_id,
+        share,
+        path: path.clone(),
+        range,
+        if_range: if_range.clone(),
+    };
+    let mut res = match ask(&state, &device, fetch, false).await {
+        Ok(res) => res,
+        Err(res) => return res,
     };
     // Un agente anterior ignora el If-Range pero cumple el Range: ese trozo puede ser de otra
     // versión del archivo, y pegarlo lo estropearía.
@@ -252,7 +335,12 @@ pub(crate) async fn upload(
 
     let mut data = body.into_data_stream();
     let mut checked = tokio::time::Instant::now();
-    while let Ok(Some(item)) = timeout(STALL, data.next()).await {
+    let complete = loop {
+        let item = match timeout(STALL, data.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break true,
+            Err(_) => break false,
+        };
         // Si el equipo se olvida (o se reconecta) a mitad de descarga, se corta aquí.
         if checked.elapsed() >= Duration::from_secs(1) {
             checked = tokio::time::Instant::now();
@@ -263,16 +351,21 @@ pub(crate) async fn upload(
                 .get(&device)
                 .is_none_or(|c| c.id != conn_id)
             {
-                break;
+                break false;
             }
         }
         let failed = item.is_err();
         if !matches!(timeout(STALL, tx.send(item)).await, Ok(Ok(()))) || failed {
-            break;
+            break false;
         }
-    }
+    };
     // Si hemos parado antes de tiempo, cerrar la conexión hace que el agente deje de leer el disco.
-    ([(header::CONNECTION, "close")], StatusCode::NO_CONTENT).into_response()
+    // Si no, se queda abierta para el siguiente archivo.
+    if complete {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        ([(header::CONNECTION, "close")], StatusCode::NO_CONTENT).into_response()
+    }
 }
 
 #[cfg(test)]
