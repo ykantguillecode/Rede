@@ -5,7 +5,7 @@ Architecture, phases and decisions: `docs/PLAN.md` (read it before implementing 
 
 ## Working with this user
 
-The user does not know servers or network programming and does this project to learn. Talk in Spanish, explain each new concept the first time (what it is and why), and end each phase with a command they can run to see it work.
+Talk in Spanish, explain each new concept the first time (what it is and why), and end each phase with a command they can run to see it work.
 
 ## Model split (Claude Code; ignore with other assistants)
 
